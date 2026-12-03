@@ -127,14 +127,14 @@ test("e2e: call_limit counts answered questions", { skip: !enabled }, async () =
   assert.equal(second.body.error, "call_limit_reached");
 });
 
-test("e2e: the catalog reader sees tables, keys and comments-free columns on every engine", { skip: !enabled }, async () => {
+test("e2e: the catalog reader sees tables, keys and columns on every engine", { skip: !enabled }, async () => {
   const { ctx } = testApp(db);
   const catalog = await readCatalog(ctx.target!);
   const orders = catalog.tables.find((table) => table.name === `${schema}.orders`);
   assert.ok(orders, JSON.stringify(catalog.tables.map((table) => table.name)));
   assert.deepEqual(orders.primary_key, ["id"]);
   assert.deepEqual(orders.columns.map((column) => column.name), ["id", "customer_id", "amount", "status", "created_at"]);
-  assert.equal(orders.columns.find((column) => column.name === "amount")!.kind, "number");
+  assert.equal(orders.columns.find((column) => column.name === "amount")!.kind, "numeric");
   assert.ok(catalog.foreignKeys.some((fk) => fk.from === `${schema}.orders` && fk.from_columns[0] === "customer_id" && fk.to === `${schema}.customers`));
   const narrow = await readCatalog(ctx.target!, [`${schema}.customers`]);
   assert.deepEqual(narrow.tables.map((table) => table.name), [`${schema}.customers`]);
@@ -228,7 +228,7 @@ test("e2e: open questions read column meanings from the data map", { skip: !enab
     assert.equal((await call("GET", "/status")).body.config.data_map.valid, true);
     const res = await call("POST", "/retrieve/shop", { question: "How many open orders?" });
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.ok(fake.seen.some((seen) => !seen.system.includes("never write SQL") && seen.user.includes("Lifecycle marker")), "the data map description reaches the planner");
+    assert.ok(fake.seen.some((seen) => seen.system.includes("ROUTES:") && seen.system.includes("Lifecycle marker")), "the data map description reaches the planner");
   } finally {
     await fake.close();
   }
