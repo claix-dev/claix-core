@@ -3,7 +3,7 @@
 Controlled database access for AI agents, self-hosted in one container.
 
 - **Guard** decides whether a write an agent proposes (`INSERT`, `UPDATE`, `DELETE`) is allowed, denied, or needs a person, against rules you keep in YAML. The check is deterministic: no model is called, and Claix never runs the write. It reads the rows the statement would touch, as a read-only role, and evaluates your rules on them.
-- **Retrieve** (next release) answers agent questions through routes and scopes you define.
+- **Retrieve** answers agent reads through routes you define: fixed SQL templates the agent fills with values, or open routes where a model writes a `SELECT` limited to the tables and columns you list. A row scope can pin every query of an agent to one tenant.
 
 No metadata database, no account. Configuration is a folder of YAML files you keep in Git; decisions are appended to a local `traces.jsonl`.
 
@@ -36,6 +36,20 @@ curl -s localhost:8787/check-sql \
 ```
 
 Try `delete from orders where id = 2` (allowed), `update orders set amount = 1 where id = 1` (denied: paid orders keep their amount) or `update orders set status = 'cancelled' where id = 2` (`needs_approval`).
+
+Reads go through an agent. A fixed route needs no model key:
+
+```sh
+curl -s localhost:8787/retrieve/shop \
+  -H "x-api-key: quickstart-key-change-me" -H "content-type: application/json" \
+  -d '{"route": "order-status", "variables": {"order_id": 3}}'
+```
+
+```json
+{ "route": "order-status", "rows": [{ "id": 3, "status": "paid", "amount": "15400.00", "customer": "Initech Labs" }], "truncated": false, "trace_id": "..." }
+```
+
+The `acme-portal` agent reads the same routes under a row scope: ask it for order 3 and you get `"rows": []`, because that order belongs to another customer. To ask questions in plain language, start it with a key (`USER_LLM_KEY=sk-ant-... docker compose up -d`) and send `{"question": "How many open orders does each customer have?"}`.
 
 ## Use it with your database
 
@@ -112,6 +126,76 @@ Other rule fields:
 
 A table no guard watches is allowed (`no_matching_guard`). Statements Guard cannot reason about (DDL, `DO`, `COPY`, writable CTEs, several statements at once) are denied as soon as any guard exists.
 
+## Retrieve
+
+Retrieve has two kinds of files: routes say what can be read, and agents say who reads which routes and how they get the answer.
+
+### Routes
+
+`claix/routes/<name>.yaml`. A **fixed** route is a `SELECT` template with `:name` placeholders. Values are bound as SQL literals token by token (never inside strings or comments), and the agent can only choose the values.
+
+```yaml
+description: Status, amount and customer of one order, by order id.
+fixed_sql: |
+  select o.id, o.status, o.amount, c.name as customer
+  from orders o join customers c on c.id = o.customer_id
+  where o.id = :order_id
+fixed_variables:
+  - name: order_id
+    description: The order number.
+trigger_questions:          # optional, helps the model pick this route for a question
+  - What is the status of order 2?
+```
+
+An **open** route lists tables and columns. For a question, your model writes a `SELECT`, and Claix only runs it when it reads nothing but those columns (no `*`, no other tables, no functions that touch files or the server, no writes, one statement).
+
+```yaml
+kind: open
+description: Orders and the customers who placed them.
+rules: Amounts are in euros.        # extra guidance for the model
+tables:
+  - name: orders
+    columns: [id, customer_id, amount, status, created_at]
+  - name: customers
+    columns: [id, name, { name: country, description: ISO 3166 code }]
+```
+
+Column types come from the live database, so a bare list of names is enough. Every query runs in a read-only transaction with a 5 second timeout and returns at most 100 rows.
+
+### Agents
+
+`claix/agents/<name>.yaml`. The file name is the agent id in `/retrieve/<agent>`.
+
+```yaml
+description: Answers questions about orders for the support team.
+business_prompt: You help the support team of a small hardware shop.
+routes: [order-status, orders]
+response_mode: bruto               # bruto: rows. razonada: one typed value
+call_limit: { period: day, limit: 500 }   # day | week | month (UTC), counts answered questions
+scope:                             # optional row scope
+  rules:
+    - tables: [orders]
+      any_of:
+        - customer_id: 1
+    - tables: [customers]
+      any_of:
+        - id: 1
+```
+
+With a `scope`, every table in every query (fixed or written by the model) is replaced by `(SELECT * FROM table WHERE <rule>)`, so no `OR` in the outer query can widen it. A route that reads a table missing from the scope is not available to that agent.
+
+`razonada` sends the rows to your model so it can type the answer (`int`, `string`, `boolean`, `date`, `timestamp`, `timestamptz`, `json`, `array:string`, `array:int`). Use it only when your model provider may see that data.
+
+### Calls
+
+| Body | Needs a model | Returns |
+| --- | --- | --- |
+| `{ "route": "order-status", "variables": { "order_id": 3 } }` | No (bruto) | `{ route, rows, truncated, trace_id }` |
+| `{ "question": "...", "format": "int" }` | Yes | `{ user_ask, ia_response, trace_id }` |
+| `{ "questions": ["...", { "question": "...", "format": "date" }] }` | Yes | Up to 5 questions, answered in order |
+
+For a question, fixed routes are tried first: the model only picks a route and fills its variables. Open routes come next, and the model gets up to 3 attempts, each told why the previous one was rejected. Add `"explain": true` to see the route, the SQL that ran and the row count.
+
 ## HTTP API
 
 Every route except `/health` needs the API key as `x-api-key: <key>` or `Authorization: Bearer <key>`.
@@ -119,8 +203,11 @@ Every route except `/health` needs the API key as `x-api-key: <key>` or `Authori
 | Route | Purpose |
 | --- | --- |
 | `GET /health` | Liveness, no key needed |
-| `GET /status` | What is configured: database, guards, traces. Never secrets |
+| `GET /status` | What is configured: database, model, routes, agents, guards, traces. Never secrets |
 | `POST /check-sql` | `{ "sql": "...", "params": [...] }`. Returns `allowed`, `needs_approval`, `verdict`, `code`, `reason`, `violations`, `decision_id` |
+| `POST /retrieve/<agent>` | A fixed route call or questions, see [Retrieve](#retrieve) |
+
+Errors are `{ "error": "<code>", "message": "..." }` with a matching status, for example `400 user_llm_key_required`, `404 agent_not_found`, `429 call_limit_reached` or `503 database_not_configured`.
 
 `params` binds `$1`, `$2`, ... on PostgreSQL and `?` on MySQL/MariaDB, exactly as your driver would.
 
@@ -143,20 +230,22 @@ Every route except `/health` needs the API key as `x-api-key: <key>` or `Authori
 | `CLAIX_ALLOW_PRIVATE_DB` | `true` | Allow private and loopback database addresses |
 | `CLAIX_ALLOW_DB_METADATA_IP` | `false` | Cloud metadata addresses stay blocked unless set |
 | `USER_LLM_KEY` / `USER_LLM_KEY_FILE` | | Optional, see below |
-| `USER_LLM_BASE_URL`, `USER_LLM_MODEL` | | Optional, for Ollama, LiteLLM or another OpenAI-compatible endpoint |
+| `USER_LLM_MODEL` | `claude-haiku-4-5`, `gemini-3.6-flash` or `gpt-4.1-mini` | Override the default model of the detected provider |
+| `USER_LLM_BASE_URL` | | Ollama, LiteLLM or another OpenAI-compatible endpoint; then `USER_LLM_MODEL` is required |
+| `USER_LLM_PROVIDER` | detected | `anthropic`, `gemini` or `openai`, for keys without a known prefix |
 
-The server starts without a database (Guard then denies any guarded write and says why) and without a model key. A key is only needed for features that call a model: open questions and reasoned answers in Retrieve, guard authoring from plain language, and data-map generation. The provider is detected from the key prefix: `sk-ant-` Anthropic, `AIza` Gemini, `sk-` OpenAI.
+The server starts without a database (Guard then denies any guarded write and says why) and without a model key. A key is only needed for features that call a model: questions and `razonada` answers in Retrieve, guard authoring from plain language, and data-map generation. The provider is detected from the key prefix: `sk-ant-` Anthropic, `AIza` Gemini, `sk-` OpenAI. `GET /status` shows which model would be used.
 
 ## Traces
 
-Each decision is one line in `CLAIX_DATA_DIR/traces.jsonl` with its `decision_id`, verdict, code, operation, table, affected row count and latency. Traces never contain SQL text, parameters, row values or keys.
+Each Guard decision is one line in `CLAIX_DATA_DIR/traces.jsonl` with its `decision_id`, verdict, code, operation, table, affected row count and latency. Each Retrieve call adds one line with the agent, routes used, how many questions were answered and latency; `call_limit` counts from these lines, so limits survive restarts. Traces never contain SQL text, parameters, questions, row values or keys.
 
 ## CLI
 
 ```
 claix init       Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
 claix serve      Start the HTTP server (default)
-claix validate   Check config files, and every guard rule against the live database
+claix validate   Check config files, then every route and guard rule against the live database
 claix version
 ```
 

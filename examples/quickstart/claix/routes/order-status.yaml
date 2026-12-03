@@ -1,0 +1,13 @@
+kind: fixed
+description: Status, amount and customer of one order, by order id.
+fixed_sql: |
+  select o.id, o.status, o.amount, c.name as customer
+  from orders o
+  join customers c on c.id = o.customer_id
+  where o.id = :order_id
+fixed_variables:
+  - name: order_id
+    description: The order number, for example 2.
+trigger_questions:
+  - What is the status of order 2?
+  - How much was order 3?

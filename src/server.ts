@@ -3,6 +3,8 @@ import { Hono } from "hono";
 import type { CoreContext } from "./context.ts";
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { errorBody, HttpError, readJsonObject } from "./http.ts";
+import { resolveLlm } from "./llm.ts";
+import { findAgent, parseRetrieveRequest, retrieve, RETRIEVE_MAX_BODY_BYTES } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
 
 function digest(value: string) {
@@ -18,6 +20,13 @@ export function apiKeyOf(header: (name: string) => string | undefined): string |
     if (token) return token;
   }
   return null;
+}
+
+/** What /status reports about the model: never the key. */
+export function llmStatus(ctx: CoreContext) {
+  const state = resolveLlm(ctx.env.llm);
+  if (state.ok) return { configured: true, provider: state.llm.custom ? "openai-compatible" : state.llm.provider, model: state.llm.model, host: new URL(state.llm.baseUrl).host };
+  return { configured: false, code: state.code, message: state.message };
 }
 
 export function createApp(ctx: CoreContext) {
@@ -47,9 +56,12 @@ export function createApp(ctx: CoreContext) {
     database: ctx.target
       ? { configured: true, engine: ctx.target.settings.engine, host: ctx.target.settings.host, database: ctx.target.settings.database }
       : { configured: false, issues: ctx.env.dbIssues },
+    llm: llmStatus(ctx),
     config: {
       dir: ctx.config.dir,
       found: ctx.config.exists,
+      routes: ctx.config.routes.map((route) => ({ name: route.name, kind: route.kind, tables: route.tables.map((table) => table.name), variables: route.variables.map((item) => item.name) })),
+      agents: ctx.config.agents.map((agent) => ({ name: agent.name, active: agent.active, response_mode: agent.responseMode, routes: agent.routes.map((route) => route.name), scoped: agent.scope !== null })),
       guards: ctx.config.guards.map((guard) => ({ name: guard.name, operation: guard.operation, enabled: guard.enabled, rules: guard.rules.length })),
     },
     traces: ctx.env.traces,
@@ -58,6 +70,12 @@ export function createApp(ctx: CoreContext) {
   app.post("/check-sql", async (c) => {
     const body = await readJsonObject(c, CHECK_MAX_BODY_BYTES);
     return c.json(await checkSql(ctx, parseCheckRequest(body)));
+  });
+
+  app.post("/retrieve/:agent", async (c) => {
+    const agent = findAgent(ctx, c.req.param("agent"));
+    const body = await readJsonObject(c, RETRIEVE_MAX_BODY_BYTES);
+    return c.json(await retrieve(ctx, agent, parseRetrieveRequest(body, agent)));
   });
 
   return app;

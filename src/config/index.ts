@@ -1,13 +1,17 @@
 import { existsSync, statSync } from "node:fs";
 import type { CoreEnv } from "../env.ts";
+import { type AgentConfig, loadAgents } from "./agents.ts";
 import { type ConfigIssue, readDocuments } from "./files.ts";
 import { type GuardConfig, loadGuards } from "./guards.ts";
+import { loadRoutes, type RouteConfig } from "./routes.ts";
 
 export type CoreConfig = {
   dir: string;
   exists: boolean;
   /** Schema that unqualified table names resolve to. */
   defaultSchema: string;
+  routes: RouteConfig[];
+  agents: AgentConfig[];
   guards: GuardConfig[];
 };
 
@@ -26,7 +30,11 @@ export function defaultSchemaFor(db: CoreEnv["db"]): string {
 export function loadConfig(dir: string, defaultSchema = "public"): CoreConfig {
   const issues: ConfigIssue[] = [];
   const exists = existsSync(dir) && statSync(dir).isDirectory();
-  const guards = exists ? loadGuards(readDocuments(dir, "guards", issues), issues, defaultSchema) : [];
+  if (!exists) return { dir, exists, defaultSchema, routes: [], agents: [], guards: [] };
+  const routeDocs = readDocuments(dir, "routes", issues);
+  const routes = loadRoutes(routeDocs, issues, defaultSchema);
+  const agents = loadAgents(readDocuments(dir, "agents", issues), routes, new Set(routeDocs.map((doc) => doc.name)), issues, defaultSchema);
+  const guards = loadGuards(readDocuments(dir, "guards", issues), issues, defaultSchema);
   if (issues.length > 0) throw new ConfigError(issues);
-  return { dir, exists, defaultSchema, guards };
+  return { dir, exists, defaultSchema, routes, agents, guards };
 }

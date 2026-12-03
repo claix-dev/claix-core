@@ -38,6 +38,8 @@ const ruleSchema = z.object({
 const guardSchema = z.object({
   description: z.string().max(600).optional(),
   operation: z.enum(GUARD_OPERATIONS),
+  /** Informational, as in Cloud. Each rule's applies_to decides what it watches. */
+  tables: z.array(z.string().min(1).max(129)).max(50).optional(),
   enabled: z.boolean().optional(),
   prompt: z.string().max(2000).optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),

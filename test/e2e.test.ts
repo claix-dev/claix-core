@@ -3,8 +3,13 @@
 // PostgreSQL, MySQL and MariaDB).
 import assert from "node:assert/strict";
 import test from "node:test";
+import { cpSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { validateGuards } from "../src/guard/validate.ts";
-import { testApp } from "./helpers.ts";
+import { validateRoutes } from "../src/retrieve/validate.ts";
+import { quickstartBrain, startFakeModel } from "./fake-model.ts";
+import { QUICKSTART, testApp } from "./helpers.ts";
 
 const enabled = process.env.CLAIX_E2E === "1";
 const db = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
@@ -53,4 +58,70 @@ test("e2e: the guard never writes", { skip: !enabled }, async () => {
   await call("POST", "/check-sql", { sql: "delete from orders where id = 4" });
   const again = await call("POST", "/check-sql", { sql: "delete from orders where id = 4" });
   assert.equal(again.body.affected_rows, 1, "the row is still there after an allowed check");
+});
+
+const schema = mysql ? process.env.CLAIX_DB_NAME : "public";
+
+test("e2e: routes fit the live schema", { skip: !enabled }, async () => {
+  const { ctx } = testApp(db);
+  const reports = await validateRoutes(ctx.target!, ctx.config.routes);
+  assert.deepEqual(reports.filter((report) => !report.ok), []);
+  assert.equal(reports.length, 2);
+});
+
+test("e2e: direct fixed route, no model", { skip: !enabled }, async () => {
+  const { call } = testApp(db);
+  const res = await call("POST", "/retrieve/shop", { route: "order-status", variables: { order_id: 3 }, explain: true });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.rows.length, 1);
+  assert.equal(res.body.rows[0].customer, "Initech Labs");
+  assert.equal(res.body.truncated, false);
+  assert.match(res.body.explain.sql, /o\.id = 3/);
+
+  const hostile = await call("POST", "/retrieve/shop", { route: "order-status", variables: { order_id: "1 or 1=1" } });
+  assert.ok(hostile.status === 502 || (hostile.status === 200 && hostile.body.rows.length <= 1), "a hostile value never widens the result");
+});
+
+test("e2e: a scoped agent only sees its own rows", { skip: !enabled }, async () => {
+  const { call } = testApp(db);
+  const other = await call("POST", "/retrieve/acme-portal", { route: "order-status", variables: { order_id: 3 } });
+  assert.equal(other.status, 200, JSON.stringify(other.body));
+  assert.deepEqual(other.body.rows, []);
+  assert.ok(other.body.scope_notice);
+  const own = await call("POST", "/retrieve/acme-portal", { route: "order-status", variables: { order_id: 1 } });
+  assert.equal(own.body.rows[0].customer, "Acme Tools");
+});
+
+test("e2e: an open question through an OpenAI-compatible model", { skip: !enabled }, async () => {
+  const fake = await startFakeModel(quickstartBrain({
+    plan: () => ({ route_id: "orders", sql: `select c.name, count(*) as orders from ${schema}.orders o join ${schema}.customers c on c.id = o.customer_id group by c.name order by c.name`, reasoning: "per customer" }),
+    reason: () => ({ value: 2 }),
+  }));
+  try {
+    const llm = { USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" };
+    const { call } = testApp({ ...db, ...llm });
+    const res = await call("POST", "/retrieve/shop", { question: "Orders per customer?", explain: true });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.deepEqual(res.body.user_ask, [{ question: "Orders per customer?", format: null }]);
+    const rows = res.body.ia_response[0].rows;
+    assert.deepEqual(rows.map((row: any) => row.name), ["Acme Tools", "Initech Labs"]);
+    assert.equal(res.body.explain[0].mode, "open");
+    assert.ok(fake.seen.some((seen) => seen.system.includes("FIXED_ROUTES")), "fixed routes are tried first");
+
+    const scoped = await testApp({ ...db, ...llm }).call("POST", "/retrieve/acme-portal", { question: "Orders per customer?" });
+    assert.deepEqual(scoped.body.ia_response[0].rows.map((row: any) => row.name), ["Acme Tools"], "the scope applies to model SQL too");
+  } finally {
+    await fake.close();
+  }
+});
+
+test("e2e: call_limit counts answered questions", { skip: !enabled }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-limit-"));
+  cpSync(QUICKSTART, dir, { recursive: true });
+  writeFileSync(path.join(dir, "agents", "limited.yaml"), "routes: [order-status]\ncall_limit:\n  period: day\n  limit: 1\n");
+  const { call } = testApp(db, dir);
+  assert.equal((await call("POST", "/retrieve/limited", { route: "order-status", variables: { order_id: 1 } })).status, 200);
+  const second = await call("POST", "/retrieve/limited", { route: "order-status", variables: { order_id: 1 } });
+  assert.equal(second.status, 429);
+  assert.equal(second.body.error, "call_limit_reached");
 });

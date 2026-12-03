@@ -542,7 +542,7 @@ class Parser {
       if (this.is("(")) deny("function_not_allowed", "Functions in backticks are not allowed.");
       return { k: "col", parts: [this.column(parts)] };
     }
-    if (tok.t !== "word") deny("parse_error", `No se esperaba "${tok.v}".`);
+    if (tok.t !== "word") deny("parse_error", `Unexpected "${tok.v}".`);
     const word = tok.up;
     if (word === "NULL") {
       this.i += 1;
@@ -633,7 +633,7 @@ class Parser {
       this.args();
       return { k: "other" };
     }
-    if (RESERVED.has(word)) deny("parse_error", `No se esperaba ${word}.`);
+    if (RESERVED.has(word)) deny("parse_error", `Unexpected ${word}.`);
     const parts = this.name();
     if (this.is("(")) deny("function_not_allowed", "Functions with a database in front are not allowed.");
     return { k: "col", parts: [this.column(parts)] };

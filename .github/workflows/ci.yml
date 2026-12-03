@@ -110,6 +110,12 @@ jobs:
           check "delete from orders" | tee /dev/stderr | grep -q '"code":"rule_denied"'
           check "delete from orders where id = 2" | tee /dev/stderr | grep -q '"allowed":true'
           check "update orders set status = 'cancelled' where id = 2" | tee /dev/stderr | grep -q '"verdict":"needs_approval"'
+          ask() {
+            curl -sS "localhost:8787/retrieve/$1" -H "x-api-key: $KEY" -H 'content-type: application/json' -d "$2"
+          }
+          ask shop '{"route":"order-status","variables":{"order_id":3}}' | tee /dev/stderr | grep -q '"customer":"Initech Labs"'
+          ask acme-portal '{"route":"order-status","variables":{"order_id":3}}' | tee /dev/stderr | grep -q '"rows":\[\]'
+          ask shop '{"question":"How many open orders?"}' | tee /dev/stderr | grep -q '"error":"user_llm_key_required"'
           docker compose exec -T claix node /app/dist/cli.js validate
           docker compose exec -T claix sh -c 'test -s /data/traces.jsonl && ! grep -qi "delete from" /data/traces.jsonl'
           docker image inspect ghcr.io/claix-dev/claix-core:latest --format 'image size: {{.Size}}'

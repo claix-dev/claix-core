@@ -8,6 +8,7 @@ import { ConfigError, defaultSchemaFor, loadConfig } from "./config/index.ts";
 import { createContext, createLogger } from "./context.ts";
 import { EnvError, readEnv } from "./env.ts";
 import { validateGuards } from "./guard/validate.ts";
+import { validateRoutes } from "./retrieve/validate.ts";
 import { createApp } from "./server.ts";
 import { Tracer } from "./trace.ts";
 import { VERSION } from "./version.ts";
@@ -17,7 +18,7 @@ const HELP = `claix ${VERSION}: controlled database access for AI agents
 Usage:
   claix init              Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
   claix serve             Start the HTTP server
-  claix validate          Check config files, and every guard rule against the live database
+  claix validate          Check config files, then every route and guard rule against the live database
   claix version           Print the version
 
 Configuration comes from the environment. A .env file in the current directory is
@@ -96,22 +97,27 @@ function init(cwd: string) {
 
 async function validate() {
   const { env, config } = boot();
-  process.stdout.write(`config ok: ${config.guards.length} guard(s) in ${config.dir}${config.exists ? "" : " (folder not found, nothing loaded)"}\n`);
+  const counts = `${config.routes.length} route(s), ${config.agents.length} agent(s), ${config.guards.length} guard(s)`;
+  process.stdout.write(`config ok: ${counts} in ${config.dir}${config.exists ? "" : " (folder not found, nothing loaded)"}\n`);
   if (!env.db) {
     process.stdout.write(`database: not configured (${env.dbIssues.join(" ")}). Skipping live checks.\n`);
     return;
   }
-  const reports = await validateGuards({ settings: env.db, policy: env.ssrf }, config.guards);
+  const target = { settings: env.db, policy: env.ssrf };
+  const lines = [
+    ...(await validateRoutes(target, config.routes)).map((report) => ({ label: `route ${report.route}`, ...report })),
+    ...(await validateGuards(target, config.guards)).map((report) => ({ label: `rule ${report.rule}`, ...report })),
+  ];
   let failed = 0;
-  for (const report of reports) {
-    if (!report.ok) failed++;
-    process.stdout.write(`${report.ok ? "ok  " : "FAIL"} ${report.rule}${report.issues.length ? `: ${report.issues.join("; ")}` : ""}\n`);
+  for (const line of lines) {
+    if (!line.ok) failed++;
+    process.stdout.write(`${line.ok ? "ok  " : "FAIL"} ${line.label}${line.issues.length ? `: ${line.issues.join("; ")}` : ""}\n`);
   }
   if (failed > 0) {
-    process.stderr.write(`${failed} rule(s) do not fit the live schema.\n`);
+    process.stderr.write(`${failed} check(s) do not fit the live schema.\n`);
     process.exit(1);
   }
-  process.stdout.write(`database ok: ${reports.length} rule(s) checked against ${env.db.engine}://${env.db.host}/${env.db.database}\n`);
+  process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${env.db.host}/${env.db.database}\n`);
 }
 
 function start() {
