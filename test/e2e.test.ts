@@ -6,10 +6,11 @@ import test from "node:test";
 import { cpSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { readCatalog } from "../src/db/catalog.ts";
 import { validateGuards } from "../src/guard/validate.ts";
 import { validateRoutes } from "../src/retrieve/validate.ts";
 import { quickstartBrain, startFakeModel } from "./fake-model.ts";
-import { QUICKSTART, testApp } from "./helpers.ts";
+import { API_KEY, QUICKSTART, testApp } from "./helpers.ts";
 
 const enabled = process.env.CLAIX_E2E === "1";
 const db = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
@@ -124,4 +125,111 @@ test("e2e: call_limit counts answered questions", { skip: !enabled }, async () =
   const second = await call("POST", "/retrieve/limited", { route: "order-status", variables: { order_id: 1 } });
   assert.equal(second.status, 429);
   assert.equal(second.body.error, "call_limit_reached");
+});
+
+test("e2e: the catalog reader sees tables, keys and comments-free columns on every engine", { skip: !enabled }, async () => {
+  const { ctx } = testApp(db);
+  const catalog = await readCatalog(ctx.target!);
+  const orders = catalog.tables.find((table) => table.name === `${schema}.orders`);
+  assert.ok(orders, JSON.stringify(catalog.tables.map((table) => table.name)));
+  assert.deepEqual(orders.primary_key, ["id"]);
+  assert.deepEqual(orders.columns.map((column) => column.name), ["id", "customer_id", "amount", "status", "created_at"]);
+  assert.equal(orders.columns.find((column) => column.name === "amount")!.kind, "number");
+  assert.ok(catalog.foreignKeys.some((fk) => fk.from === `${schema}.orders` && fk.from_columns[0] === "customer_id" && fk.to === `${schema}.customers`));
+  const narrow = await readCatalog(ctx.target!, [`${schema}.customers`]);
+  assert.deepEqual(narrow.tables.map((table) => table.name), [`${schema}.customers`]);
+});
+
+test("e2e: an authored guard is saved and enforced by the next check", { skip: !enabled }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-author-e2e-"));
+  cpSync(QUICKSTART, dir, { recursive: true });
+  const fake = await startFakeModel(() => JSON.stringify({
+    name: "Credit limits",
+    summary: "Credit limits stay at or below 10000.",
+    rules: [{
+      title: "Credit limit up to 10000",
+      explanation: "Agents may set a credit limit up to 10000.",
+      applies_to: [`${schema}.customers`],
+      deny_when: { op: "lte", left: { op: "col", row: "new", column: "credit_limit" }, right: { op: "lit", type: "number", value: "10000" } },
+      on_unknown: "deny",
+      deny_message: "Credit limits above 10000 need finance.",
+      examples: { denied: ["update customers set credit_limit = 50000 where id = 1"], allowed: ["update customers set credit_limit = 2000 where id = 1"] },
+      source_text: "up to 10000",
+      effect: "allow",
+    }],
+    unsupported: [],
+    questions: [],
+  }));
+  try {
+    const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
+    assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "no_matching_guard");
+    const preview = await call("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit" });
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    assert.equal(preview.body.saved, false, "a draft is only returned until save is true");
+    assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "no_matching_guard");
+    const authored = await call("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit", save: true });
+    assert.equal(authored.body.status, "ok");
+    assert.equal(authored.body.saved, true, authored.body.save_error);
+    const big = await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" });
+    assert.equal(big.body.allowed, false, JSON.stringify(big.body));
+    const small = await call("POST", "/check-sql", { sql: "update customers set credit_limit = 2000 where id = 1" });
+    assert.equal(small.body.allowed, true, JSON.stringify(small.body));
+  } finally {
+    await fake.close();
+  }
+});
+
+test("e2e: a data map from the live catalog", { skip: !enabled }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-map-e2e-"));
+  cpSync(QUICKSTART, dir, { recursive: true });
+  const fake = await startFakeModel(() => JSON.stringify({
+    tables: [{ name: `${schema}.orders`, description: "Orders.", columns: [{ name: "amount", description: "Total.", sensitivity_hint: "none" }] }],
+    relations: [],
+    glossary: [],
+  }));
+  try {
+    const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
+    const res = await call("POST", "/data-map", {});
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.tables, 2);
+    assert.ok(res.body.relations >= 1, "the foreign key becomes a relation");
+    assert.equal(res.body.saved, true);
+  } finally {
+    await fake.close();
+  }
+});
+
+test("e2e: MCP tools reach the database", { skip: !enabled }, async () => {
+  const { app } = testApp(db);
+  const rpc = async (name: string, args: unknown) => {
+    const res = await app.request("/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${API_KEY}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+    return (await res.json() as any).result;
+  };
+  const read = await rpc("claix_retrieve_ask", { agent: "shop", route: "order-status", variables: { order_id: 3 } });
+  assert.equal(read.isError, false, JSON.stringify(read));
+  assert.equal(read.structuredContent.rows[0].customer, "Initech Labs");
+  const check = await rpc("claix_guard_check", { sql: "delete from orders" });
+  assert.equal(check.structuredContent.allowed, false);
+  assert.equal(check.structuredContent.violations[0].rule_id, "orders-delete#one-at-a-time");
+});
+
+test("e2e: open questions read column meanings from the data map", { skip: !enabled }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-map-retrieve-"));
+  cpSync(QUICKSTART, dir, { recursive: true });
+  const brain = quickstartBrain({
+    plan: () => ({ route_id: "orders", sql: `select count(*) as n from ${schema}.orders o where o.status = 'open'`, reasoning: "count" }),
+  });
+  const fake = await startFakeModel((prompt) => prompt.system.includes("never write SQL")
+    ? JSON.stringify({ tables: [{ name: `${schema}.orders`, description: "Orders.", columns: [{ name: "status", description: "Lifecycle marker: open, paid or cancelled." }] }], relations: [], glossary: [] })
+    : brain(prompt));
+  try {
+    const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
+    assert.equal((await call("POST", "/data-map", { tables: ["orders"] })).body.saved, true);
+    assert.equal((await call("GET", "/status")).body.config.data_map.valid, true);
+    const res = await call("POST", "/retrieve/shop", { question: "How many open orders?" });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.ok(fake.seen.some((seen) => !seen.system.includes("never write SQL") && seen.user.includes("Lifecycle marker")), "the data map description reaches the planner");
+  } finally {
+    await fake.close();
+  }
 });

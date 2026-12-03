@@ -1,6 +1,7 @@
 // POST /retrieve/:agent. Two bodies:
 //   { "route": "<fixed route>", "variables": { ... } }   no model in bruto mode
 //   { "question": "...", "format": "int" }  or  { "questions": [ ... ] }   needs USER_LLM_KEY
+import { loadDataMap } from "../datamap/document.ts";
 import type { AgentConfig } from "../config/agents.ts";
 import type { RouteConfig } from "../config/routes.ts";
 import type { CoreContext } from "../context.ts";
@@ -100,15 +101,18 @@ async function routeCatalog(ctx: CoreContext, target: Target, route: RouteConfig
       ctx.log.warn("retrieve.catalog_failed", { route: route.name, detail: error instanceof Error ? error.message.slice(0, 200) : "unknown" });
     }
   }
+  const mapped = new Map((loadDataMap(ctx.config.dir).map?.tables ?? []).map((table) => [table.name.toLowerCase(), table]));
   return route.tables.map((table) => {
     const live = cache.get(table.name.toLowerCase())?.columns;
+    const described = mapped.get(table.name.toLowerCase());
+    const columnNotes = new Map((described?.columns ?? []).map((column) => [column.name.toLowerCase(), column.description ?? ""]));
     return {
       name: table.name,
-      description: table.description,
+      description: table.description || described?.description || "",
       columns: table.columns.map((column) => ({
         name: column.name,
         type: column.type ?? live?.get(column.name.toLowerCase()) ?? "unknown",
-        description: column.description,
+        description: column.description || columnNotes.get(column.name.toLowerCase()) || "",
         nullable: column.nullable ?? true,
         ...(column.enumValues.length ? { enum_values: column.enumValues } : {}),
       })),

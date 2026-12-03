@@ -1,7 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import type { CoreContext } from "./context.ts";
+import { loadDataMap } from "./datamap/document.ts";
+import { DATA_MAP_MAX_BODY_BYTES, generateDataMap, parseDataMapRequest } from "./datamap/generate.ts";
+import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/author/handler.ts";
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
+import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readJsonObject } from "./http.ts";
 import { resolveLlm } from "./llm.ts";
 import { findAgent, parseRetrieveRequest, retrieve, RETRIEVE_MAX_BODY_BYTES } from "./retrieve/handler.ts";
@@ -9,6 +13,13 @@ import { VERSION } from "./version.ts";
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest();
+}
+
+function dataMapStatus(dir: string) {
+  const { map, issue } = loadDataMap(dir);
+  if (issue) return { found: true, valid: false, issue };
+  if (!map) return { found: false };
+  return { found: true, valid: true, tables: map.tables.length, relations: map.relations.length, generated_at: map.generated_at ?? null };
 }
 
 export function apiKeyOf(header: (name: string) => string | undefined): string | null {
@@ -63,6 +74,7 @@ export function createApp(ctx: CoreContext) {
       routes: ctx.config.routes.map((route) => ({ name: route.name, kind: route.kind, tables: route.tables.map((table) => table.name), variables: route.variables.map((item) => item.name) })),
       agents: ctx.config.agents.map((agent) => ({ name: agent.name, active: agent.active, response_mode: agent.responseMode, routes: agent.routes.map((route) => route.name), scoped: agent.scope !== null })),
       guards: ctx.config.guards.map((guard) => ({ name: guard.name, operation: guard.operation, enabled: guard.enabled, rules: guard.rules.length })),
+      data_map: dataMapStatus(ctx.config.dir),
     },
     traces: ctx.env.traces,
   }));
@@ -77,6 +89,30 @@ export function createApp(ctx: CoreContext) {
     const body = await readJsonObject(c, RETRIEVE_MAX_BODY_BYTES);
     return c.json(await retrieve(ctx, agent, parseRetrieveRequest(body, agent)));
   });
+
+  app.post("/guards/author", async (c) => {
+    const body = await readJsonObject(c, AUTHOR_MAX_BODY_BYTES);
+    return c.json(await authorGuard(ctx, parseAuthorRequest(body)));
+  });
+
+  app.post("/data-map", async (c) => {
+    const body = await readJsonObject(c, DATA_MAP_MAX_BODY_BYTES);
+    return c.json(await generateDataMap(ctx, parseDataMapRequest(body, ctx.config.defaultSchema)));
+  });
+
+  app.post("/mcp", async (c) => {
+    const buffer = await c.req.arrayBuffer();
+    if (buffer.byteLength > MCP_MAX_BODY_BYTES) throw new HttpError(413, "body_too_large", `The body is larger than ${MCP_MAX_BODY_BYTES} bytes.`);
+    let body: unknown;
+    try {
+      body = JSON.parse(new TextDecoder().decode(buffer));
+    } catch {
+      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error." } }, 400);
+    }
+    const response = await handleMcpBody(ctx, body);
+    return response ? c.json(response) : c.body(null, 202);
+  });
+  app.on(["GET", "DELETE"], "/mcp", (c) => c.json({ error: "method_not_allowed", message: "This MCP endpoint is stateless: send JSON-RPC with POST." }, 405, { allow: "POST" }));
 
   return app;
 }
