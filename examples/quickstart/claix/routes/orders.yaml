@@ -1,0 +1,16 @@
+kind: open
+description: Orders and the customers who placed them.
+rules: |
+  Amounts are in euros. "Open" orders are not paid yet.
+  Never reveal credit limits or whether a customer is blocked: those columns are not listed here.
+tables:
+  - name: orders
+    description: One row per order.
+    columns: [id, customer_id, amount, status, created_at]
+  - name: customers
+    description: Companies that buy from the shop.
+    columns:
+      - id
+      - name
+      - name: country
+        description: ISO 3166 two-letter code.

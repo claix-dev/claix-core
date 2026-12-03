@@ -32,7 +32,15 @@ test("status reports what is configured without secrets", async () => {
   const res = await call("GET", "/status");
   assert.equal(res.body.database.engine, "postgres");
   assert.equal(res.body.config.guards.length, 3);
+  assert.deepEqual(res.body.config.agents.map((agent: any) => [agent.name, agent.scoped]).sort(), [["acme-portal", true], ["shop", false]]);
+  assert.deepEqual(res.body.config.routes.find((route: any) => route.name === "order-status").variables, ["order_id"]);
+  assert.equal(res.body.llm.configured, false);
+  assert.equal(res.body.llm.code, "user_llm_key_required");
   assert.ok(!JSON.stringify(res.body).includes("secret-pw"));
+
+  const withModel = await testApp({ USER_LLM_KEY: "sk-ant-secret-llm-key" }).call("GET", "/status");
+  assert.deepEqual(withModel.body.llm, { configured: true, provider: "anthropic", model: "claude-haiku-4-5", host: "api.anthropic.com" });
+  assert.ok(!JSON.stringify(withModel.body).includes("secret-llm-key"));
 });
 
 test("bad bodies get clear errors", async () => {
@@ -71,4 +79,26 @@ test("reads and session statements are allowed without touching the database", a
   const { call } = testApp();
   assert.equal((await call("POST", "/check-sql", { sql: "select * from orders" })).body.code, "read_only");
   assert.equal((await call("POST", "/check-sql", { sql: "BEGIN" })).body.code, "session_statement");
+});
+
+test("retrieve: agent lookup, body checks, and the model is only required when used", async () => {
+  const { call } = testApp();
+  const missing = await call("POST", "/retrieve/nobody", { question: "hi" });
+  assert.equal(missing.status, 404);
+  assert.match(missing.body.message, /acme-portal, shop|shop, acme-portal/);
+
+  assert.equal((await call("POST", "/retrieve/shop", {})).body.error, "missing_question");
+  assert.equal((await call("POST", "/retrieve/shop", { questions: [] })).body.error, "invalid_questions");
+  assert.equal((await call("POST", "/retrieve/shop", { questions: ["a", "b", "c", "d", "e", "f"] })).body.error, "too_many_questions");
+  assert.equal((await call("POST", "/retrieve/shop", { question: "x", format: "float" })).body.error, "invalid_format");
+  assert.equal((await call("POST", "/retrieve/shop", { route: "order-status", variables: [1] })).body.error, "invalid_variables");
+  assert.equal((await call("POST", "/retrieve/shop", { question: "x" }, null)).status, 401);
+
+  const question = await call("POST", "/retrieve/shop", { question: "How many open orders?" });
+  assert.equal(question.status, 400);
+  assert.equal(question.body.error, "user_llm_key_required", "a question without a key says what to set, before anything else");
+
+  const direct = await call("POST", "/retrieve/shop", { route: "order-status", variables: { order_id: 1 } });
+  assert.equal(direct.status, 503, "a direct fixed route needs no key, only the database");
+  assert.equal(direct.body.error, "database_not_configured");
 });

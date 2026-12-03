@@ -1,0 +1,5 @@
+display_name: Shop assistant
+description: Answers questions about orders for the support team.
+business_prompt: You help the support team of a small hardware shop.
+routes: [order-status, orders]
+response_mode: bruto

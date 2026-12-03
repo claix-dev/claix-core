@@ -1,6 +1,6 @@
 // Local traces: one JSON object per line in CLAIX_DATA_DIR/traces.jsonl. Never SQL
 // text, row payloads, prompts or keys. Writes are best effort and never fail a request.
-import { appendFileSync, existsSync, mkdirSync, openSync, readSync, closeSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 
 export type TraceEvent =
@@ -20,9 +20,10 @@ export type TraceEvent =
     agent: string;
     status: "success" | "error";
     questions: number;
-    mode: "fixed" | "model";
+    /** Questions that got an answer; call limits count these. */
+    answered: number;
+    mode: "direct" | "model";
     routes: (string | null)[];
-    errors: number;
     latency_ms: number;
   }
   | { kind: "guard.author"; guard: string | null; operation: string; status: string; rules: number; latency_ms: number }
@@ -30,12 +31,14 @@ export type TraceEvent =
 
 type Stamped = TraceEvent & { id: string; at: string };
 
-const TAIL_BYTES = 4 * 1_048_576;
-const RECENT_KEEP_MS = 7 * 24 * 3_600_000;
+const TAIL_BYTES = 8 * 1_048_576;
+const KEEP_MS = 32 * 24 * 3_600_000;
+const MAX_KEPT = 50_000;
 
 export class Tracer {
   private file: string | null;
   private readonly allowedWrites: { at: number; operation: string; table: string | null }[] = [];
+  private readonly answered: { at: number; agent: string; count: number }[] = [];
 
   constructor(dataDir: string, enabled: boolean, private readonly log: (message: string) => void) {
     this.file = enabled ? path.join(dataDir, "traces.jsonl") : null;
@@ -49,7 +52,7 @@ export class Tracer {
     }
   }
 
-  /** Reloads recent allowed writes so recent_actions survives a restart. */
+  /** Reloads recent allowed writes and answered questions so recent_actions and call limits survive a restart. */
   private seed() {
     if (!this.file || !existsSync(this.file)) return;
     const size = statSync(this.file).size;
@@ -63,27 +66,30 @@ export class Tracer {
     }
     const lines = buffer.toString("utf8").split("\n");
     if (start > 0) lines.shift();
-    const cutoff = Date.now() - RECENT_KEEP_MS;
+    const cutoff = Date.now() - KEEP_MS;
     for (const line of lines) {
-      if (!line.includes("\"guard.check\"")) continue;
+      if (!line) continue;
       try {
         const event = JSON.parse(line) as Stamped;
-        if (event.kind !== "guard.check" || !event.allowed) continue;
         const at = Date.parse(event.at);
-        if (at >= cutoff) this.allowedWrites.push({ at, operation: event.operation, table: event.table });
+        if (!(at >= cutoff)) continue;
+        this.remember(event, at);
       } catch {
         // A torn last line after a crash is expected.
       }
     }
   }
 
+  private remember(event: TraceEvent, at: number) {
+    if (event.kind === "guard.check" && event.allowed) this.allowedWrites.push({ at, operation: event.operation, table: event.table });
+    if (event.kind === "retrieve" && event.answered > 0) this.answered.push({ at, agent: event.agent, count: event.answered });
+  }
+
   write(event: TraceEvent): string {
     const id = crypto.randomUUID();
     const stamped: Stamped = { id, at: new Date().toISOString(), ...event };
-    if (event.kind === "guard.check" && event.allowed) {
-      this.allowedWrites.push({ at: Date.now(), operation: event.operation, table: event.table });
-      this.prune();
-    }
+    this.remember(event, Date.now());
+    this.prune();
     if (this.file) {
       try {
         appendFileSync(this.file, JSON.stringify(stamped) + "\n");
@@ -100,10 +106,17 @@ export class Tracer {
     return this.allowedWrites.filter((item) => item.at >= since && item.operation === operation && (!sameTable || item.table === table)).length;
   }
 
+  /** Answered questions of an agent since a moment, for call_limit. */
+  answeredSince(agent: string, since: number): number {
+    return this.answered.reduce((sum, item) => item.agent === agent && item.at >= since ? sum + item.count : sum, 0);
+  }
+
   private prune() {
-    if (this.allowedWrites.length < 10_000) return;
-    const cutoff = Date.now() - RECENT_KEEP_MS;
-    const keep = this.allowedWrites.filter((item) => item.at >= cutoff);
-    this.allowedWrites.splice(0, this.allowedWrites.length, ...keep.slice(-10_000));
+    for (const list of [this.allowedWrites, this.answered] as { at: number }[][]) {
+      if (list.length < MAX_KEPT) continue;
+      const cutoff = Date.now() - KEEP_MS;
+      const keep = list.filter((item) => item.at >= cutoff).slice(-MAX_KEPT / 2);
+      list.splice(0, list.length, ...keep);
+    }
   }
 }

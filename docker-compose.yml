@@ -2,6 +2,7 @@
 #   docker compose up -d
 #   curl -s localhost:8787/check-sql -H "x-api-key: quickstart-key-change-me" \
 #     -H "content-type: application/json" -d '{"sql":"delete from orders"}'
+# Questions in plain language need a model: USER_LLM_KEY=... docker compose up -d
 # For your own database, drop sample-db and point CLAIX_DB_* at it (see README).
 services:
   claix:
@@ -18,6 +19,8 @@ services:
       CLAIX_DB_PASSWORD: claix_agent_dev
       CLAIX_DB_SSL: disable
       USER_LLM_KEY: ${USER_LLM_KEY:-}
+      USER_LLM_MODEL: ${USER_LLM_MODEL:-}
+      USER_LLM_BASE_URL: ${USER_LLM_BASE_URL:-}
     volumes:
       - ./examples/quickstart/claix:/claix:ro
       - claix-data:/data
