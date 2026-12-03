@@ -1,5 +1,5 @@
 {
-  "name": "@claix/core",
+  "name": "@claix-dev/core",
   "version": "0.1.0",
   "description": "Self-hosted controlled database access for AI agents: Guard checks writes, Retrieve answers reads.",
   "license": "Apache-2.0",

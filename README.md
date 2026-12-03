@@ -69,7 +69,7 @@ The `acme-portal` agent reads the same routes under a row scope: ask it for orde
    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work ghcr.io/claix-dev/claix-core init
    ```
 
-   Or with Node 22+: `npx @claix/core init`, then `npx @claix/core validate` and `npx @claix/core serve`.
+   Or with Node 22+: `npx @claix-dev/core init`, then `npx @claix-dev/core validate` and `npx @claix-dev/core serve`.
 
    This writes `.env` with a random `CLAIX_API_KEY` and creates `claix/routes`, `claix/agents` and `claix/guards`.
 
