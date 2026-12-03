@@ -1,0 +1,166 @@
+// MCP for agents: two tools over the same handlers as REST. POST /mcp is stateless
+// Streamable HTTP (one JSON response per request, no SSE stream); `claix mcp` speaks
+// the same JSON-RPC over stdio for clients that launch a local process.
+import type { CoreContext } from "./context.ts";
+import { checkSql, parseCheckRequest } from "./guard/handler.ts";
+import { errorBody, HttpError } from "./http.ts";
+import { findAgent, parseRetrieveRequest, retrieve } from "./retrieve/handler.ts";
+import { VERSION } from "./version.ts";
+
+export const MCP_MAX_BODY_BYTES = 262_144;
+const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+type JsonRpcId = string | number | null;
+type Message = { jsonrpc?: unknown; id?: JsonRpcId; method?: unknown; params?: unknown };
+export type JsonRpcResponse = { jsonrpc: "2.0"; id: JsonRpcId; result?: unknown; error?: { code: number; message: string } };
+
+const RETRIEVE_TOOL = "claix_retrieve_ask";
+const GUARD_TOOL = "claix_guard_check";
+
+function tools(ctx: CoreContext) {
+  const agents = ctx.config.agents.filter((agent) => agent.active);
+  const catalog = agents.map((agent) => {
+    const fixed = agent.routes.filter((route) => route.kind === "fixed")
+      .map((route) => `${route.name}(${route.variables.map((item) => item.name).join(", ")})${route.description ? `: ${route.description}` : ""}`);
+    return `- ${agent.name}${agent.description ? `: ${agent.description}` : ""}${fixed.length ? `\n  fixed routes: ${fixed.join("; ")}` : ""}`;
+  }).join("\n");
+  return [
+    {
+      name: RETRIEVE_TOOL,
+      title: "Ask the database through a Claix agent",
+      description: [
+        "Read data through a Claix Retrieve agent. Either call a fixed route with its variables (fast, exact),",
+        "or ask up to 5 questions in plain language. Results are rows (bruto agents) or typed values (razonada agents, which need a format per question).",
+        agents.length ? `Agents:\n${catalog}` : "No agent is configured yet.",
+      ].join(" "),
+      inputSchema: {
+        type: "object",
+        properties: {
+          agent: { type: "string", ...(agents.length ? { enum: agents.map((agent) => agent.name) } : {}), description: "Agent id." },
+          route: { type: "string", description: "A fixed route of that agent. Use with variables instead of a question." },
+          variables: { type: "object", description: "Values for the fixed route placeholders.", additionalProperties: true },
+          question: { type: "string", description: "One question in plain language." },
+          questions: { type: "array", maxItems: 5, items: { type: "string" }, description: "Several questions, answered in order." },
+          format: { type: "string", description: "Answer type for razonada agents: string, int, boolean, date, timestamp, timestamptz, json, array:string, array:int." },
+        },
+        required: ["agent"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    {
+      name: GUARD_TOOL,
+      title: "Check a write before running it",
+      description: "Ask Claix Guard whether an INSERT, UPDATE or DELETE is allowed by the operator's rules, before running it. Run the statement only when allowed is true; when needs_approval is true, ask a person first. Claix never runs the statement.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          sql: { type: "string", description: "The exact statement you intend to run." },
+          params: { type: "array", description: "Bound parameters ($1.. on PostgreSQL, ? on MySQL), as your driver would send them." },
+        },
+        required: ["sql"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+  ];
+}
+
+async function callTool(ctx: CoreContext, name: unknown, args: unknown) {
+  const input = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {};
+  try {
+    let result: Record<string, unknown>;
+    if (name === RETRIEVE_TOOL) {
+      if (typeof input.agent !== "string") throw new HttpError(400, "missing_agent", "Send \"agent\": the id of a Claix agent.");
+      const agent = findAgent(ctx, input.agent);
+      const { agent: _agent, ...body } = input;
+      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent));
+    } else if (name === GUARD_TOOL) {
+      result = await checkSql(ctx, parseCheckRequest(input)) as Record<string, unknown>;
+    } else {
+      return null;
+    }
+    return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, isError: false };
+  } catch (error) {
+    if (!(error instanceof HttpError)) throw error;
+    const body = errorBody(error);
+    return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError: true };
+  }
+}
+
+/** One JSON-RPC message in, its response out (null for notifications). */
+export async function handleMcpMessage(ctx: CoreContext, message: Message): Promise<JsonRpcResponse | null> {
+  const id = message.id ?? null;
+  const fail = (code: number, text: string): JsonRpcResponse => ({ jsonrpc: "2.0", id, error: { code, message: text } });
+  if (message.jsonrpc !== "2.0" || typeof message.method !== "string") return message.id === undefined ? null : fail(-32600, "Invalid JSON-RPC request.");
+  if (message.id === undefined) return null;
+  const params = message.params && typeof message.params === "object" ? message.params as Record<string, unknown> : {};
+  try {
+    switch (message.method) {
+      case "initialize": {
+        const asked = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "claix-core", title: "Claix Core", version: VERSION },
+            instructions: "Use claix_retrieve_ask to read data through the operator's agents and claix_guard_check before any INSERT, UPDATE or DELETE.",
+          },
+        };
+      }
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} };
+      case "tools/list":
+        return { jsonrpc: "2.0", id, result: { tools: tools(ctx) } };
+      case "tools/call": {
+        const result = await callTool(ctx, params.name, params.arguments);
+        return result ? { jsonrpc: "2.0", id, result } : fail(-32602, `Unknown tool: ${String(params.name)}. Tools: ${RETRIEVE_TOOL}, ${GUARD_TOOL}.`);
+      }
+      default:
+        return fail(-32601, `Method not found: ${message.method}.`);
+    }
+  } catch (error) {
+    ctx.log.warn("mcp.internal_error", { method: message.method, detail: error instanceof Error ? error.message.slice(0, 200) : "unknown" });
+    return fail(-32603, "Internal error.");
+  }
+}
+
+/** A body may be one message or a batch (older clients). */
+export async function handleMcpBody(ctx: CoreContext, body: unknown): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
+  if (Array.isArray(body)) {
+    const out = (await Promise.all(body.map((item) => handleMcpMessage(ctx, item ?? {})))).filter((item): item is JsonRpcResponse => item !== null);
+    return out.length ? out : null;
+  }
+  return await handleMcpMessage(ctx, (body ?? {}) as Message);
+}
+
+/** `claix mcp`: newline-delimited JSON-RPC on stdin/stdout. Logs go to stderr. */
+export function serveMcpStdio(ctx: CoreContext) {
+  let buffer = "";
+  let queue = Promise.resolve();
+  const send = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline: number;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (!line) continue;
+      queue = queue.then(async () => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error." } });
+          return;
+        }
+        const response = await handleMcpBody(ctx, parsed);
+        if (response) send(response);
+      });
+    }
+  });
+  process.stdin.on("end", () => void queue.then(() => process.exit(0)));
+}

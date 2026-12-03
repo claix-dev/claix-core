@@ -4,6 +4,7 @@ Controlled database access for AI agents, self-hosted in one container.
 
 - **Guard** decides whether a write an agent proposes (`INSERT`, `UPDATE`, `DELETE`) is allowed, denied, or needs a person, against rules you keep in YAML. The check is deterministic: no model is called, and Claix never runs the write. It reads the rows the statement would touch, as a read-only role, and evaluates your rules on them.
 - **Retrieve** answers agent reads through routes you define: fixed SQL templates the agent fills with values, or open routes where a model writes a `SELECT` limited to the tables and columns you list. A row scope can pin every query of an agent to one tenant.
+- **Authoring helpers** turn a sentence into guard rules and describe your schema in a data map, using your own model key. Agents reach Guard and Retrieve over HTTP or as **MCP** tools.
 
 No metadata database, no account. Configuration is a folder of YAML files you keep in Git; decisions are appended to a local `traces.jsonl`.
 
@@ -65,15 +66,17 @@ The `acme-portal` agent reads the same routes under a row scope: ask it for orde
 2. Generate a config folder and an API key:
 
    ```sh
-   npx claix-core init      # or: docker run --rm -v "$PWD:/work" -w /work ghcr.io/claix-dev/claix-core init
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work ghcr.io/claix-dev/claix-core init
    ```
+
+   (From a clone without Docker: `npm ci && npx tsx src/cli.ts init`.)
 
    This writes `.env` with a random `CLAIX_API_KEY` and creates `claix/routes`, `claix/agents` and `claix/guards`.
 
 3. Fill in `CLAIX_DB_*` in `.env`, write guards (below), and check them against the live schema:
 
    ```sh
-   claix validate
+   docker run --rm --env-file .env -v "$PWD/claix:/claix:ro" ghcr.io/claix-dev/claix-core validate
    ```
 
 4. Run it:
@@ -83,6 +86,8 @@ The `acme-portal` agent reads the same routes under a row scope: ask it for orde
      -e CLAIX_BIND=0.0.0.0 -v "$PWD/claix:/claix:ro" -v claix-data:/data \
      ghcr.io/claix-dev/claix-core
    ```
+
+   With `:ro` the config is read-only: authoring helpers return the YAML for you to commit, with `saved: false`. To let them write files, mount it read-write and run as the folder owner (`--user "$(id -u):$(id -g)"`, `-v "$PWD/claix:/claix"`).
 
 Your agent calls `POST /check-sql` before every write and only runs it when `allowed` is `true`. With `needs_approval: true`, route it to a person.
 
@@ -196,6 +201,83 @@ With a `scope`, every table in every query (fixed or written by the model) is re
 
 For a question, fixed routes are tried first: the model only picks a route and fills its variables. Open routes come next, and the model gets up to 3 attempts, each told why the previous one was rejected. Add `"explain": true` to see the route, the SQL that ran and the row count.
 
+## Write guards in plain language
+
+With `USER_LLM_KEY` set, describe what agents may do and Claix drafts the guard. The model only proposes rules; each one is checked against the rule language and the live schema before you see it, and Guard enforcement stays deterministic.
+
+```sh
+curl -s localhost:8787/guards/author -H "x-api-key: $KEY" -H "content-type: application/json" \
+  -d '{"operation": "update", "prompt": "Agents may raise a credit limit up to 10000, never above.", "name": "customers-credit"}'
+```
+
+```json
+{
+  "status": "ok",
+  "guard": "customers-credit",
+  "summary": "Credit limits stay at or below 10000.",
+  "rules": [{ "id": "credit-limit-up-to-10000", "title": "Credit limit up to 10000", "effect": "allow", "...": "..." }],
+  "unsupported": [],
+  "questions": [],
+  "yaml": "description: ...\noperation: update\nrules:\n  ...",
+  "saved": false
+}
+```
+
+Nothing is enforced until you save. Review `yaml`, then send the same body with `"save": true` (the guard is written to `claix/guards/<name>.yaml` and takes effect on the next check, no restart) or commit the YAML yourself. Parts of the prompt that rules cannot express come back in `unsupported` with a reason; nothing is silently dropped.
+
+| Field | |
+| --- | --- |
+| `prompt` | What agents may do, up to 2000 characters |
+| `operation` | `insert`, `update` or `delete`, for a new guard |
+| `guard` | Edit this existing guard instead: its rules are the starting point, rule ids are kept, disabled rules stay |
+| `name` | File name for a new guard (default: derived from the model's title) |
+| `needs_approval` | What should wait for a person instead of being denied |
+| `language` | Language of titles and messages (default `English`) |
+| `save` | Write the file (default `false`) |
+
+Authored rules are permissions (`effect: allow`): what they do not cover is denied as `not_permitted`.
+
+## Data map
+
+The data map describes your schema in plain words: what each table and column means, how tables relate, and a short glossary. Guard authoring and open Retrieve questions read it (a route's own descriptions win), so the model knows that `status` holds "open, paid or cancelled". It lives in `claix/data-map.yaml`, the same format Claix Cloud uses.
+
+```sh
+curl -s localhost:8787/data-map -H "x-api-key: $KEY" -H "content-type: application/json" \
+  -d '{"tables": ["orders", "customers"], "language": "English"}'
+```
+
+Claix reads the catalog (columns, types, keys, comments; never rows) and asks the model for descriptions, at most 40 tables per call. Omit `tables` to map every table the role can see; beyond 40, list the ones agents use. Foreign keys become relations without asking the model. Edit the file freely: a table or column you mark `review_status: approved` (or `description_source: user`) keeps your description when you regenerate. The response has `saved` and `yaml` like guard authoring; send `"save": false` for a dry run. `GET /status` shows whether a data map is loaded.
+
+## MCP
+
+Agents that speak the Model Context Protocol get two tools:
+
+- `claix_retrieve_ask`: read through an agent, by fixed route or question. Its description lists your agents and their fixed routes, so the model knows what to call.
+- `claix_guard_check`: check an `INSERT`, `UPDATE` or `DELETE` before running it.
+
+Over HTTP (Streamable HTTP, stateless JSON), point the client at `/mcp` with the API key:
+
+```json
+{
+  "mcpServers": {
+    "claix": { "type": "http", "url": "http://localhost:8787/mcp", "headers": { "Authorization": "Bearer <CLAIX_API_KEY>" } }
+  }
+}
+```
+
+Or let the client launch Claix as a local process over stdio, reading the same `.env` and config:
+
+```json
+{
+  "mcpServers": {
+    "claix": {
+      "command": "docker",
+      "args": ["run", "--rm", "-i", "--env-file", "/path/to/.env", "-v", "/path/to/claix:/claix:ro", "ghcr.io/claix-dev/claix-core", "mcp"]
+    }
+  }
+}
+```
+
 ## HTTP API
 
 Every route except `/health` needs the API key as `x-api-key: <key>` or `Authorization: Bearer <key>`.
@@ -206,6 +288,9 @@ Every route except `/health` needs the API key as `x-api-key: <key>` or `Authori
 | `GET /status` | What is configured: database, model, routes, agents, guards, traces. Never secrets |
 | `POST /check-sql` | `{ "sql": "...", "params": [...] }`. Returns `allowed`, `needs_approval`, `verdict`, `code`, `reason`, `violations`, `decision_id` |
 | `POST /retrieve/<agent>` | A fixed route call or questions, see [Retrieve](#retrieve) |
+| `POST /guards/author` | Draft or edit a guard from plain language, see [Write guards in plain language](#write-guards-in-plain-language) |
+| `POST /data-map` | Generate or refresh `data-map.yaml`, see [Data map](#data-map) |
+| `POST /mcp` | MCP JSON-RPC, see [MCP](#mcp) |
 
 Errors are `{ "error": "<code>", "message": "..." }` with a matching status, for example `400 user_llm_key_required`, `404 agent_not_found`, `429 call_limit_reached` or `503 database_not_configured`.
 
@@ -245,9 +330,14 @@ Each Guard decision is one line in `CLAIX_DATA_DIR/traces.jsonl` with its `decis
 ```
 claix init       Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
 claix serve      Start the HTTP server (default)
+claix mcp        Serve the MCP tools over stdin/stdout
 claix validate   Check config files, then every route and guard rule against the live database
 claix version
 ```
+
+## Releases
+
+Pushing a tag `vX.Y.Z` that matches `package.json` and `src/version.ts` runs the tests, publishes `ghcr.io/claix-dev/claix-core:X.Y.Z` (and `X.Y`, `latest`) for linux/amd64 and linux/arm64, and creates a GitHub release.
 
 ## Development
 

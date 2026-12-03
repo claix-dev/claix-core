@@ -9,6 +9,7 @@ import { createContext, createLogger } from "./context.ts";
 import { EnvError, readEnv } from "./env.ts";
 import { validateGuards } from "./guard/validate.ts";
 import { validateRoutes } from "./retrieve/validate.ts";
+import { serveMcpStdio } from "./mcp.ts";
 import { createApp } from "./server.ts";
 import { Tracer } from "./trace.ts";
 import { VERSION } from "./version.ts";
@@ -18,6 +19,7 @@ const HELP = `claix ${VERSION}: controlled database access for AI agents
 Usage:
   claix init              Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
   claix serve             Start the HTTP server
+  claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
   claix validate          Check config files, then every route and guard rule against the live database
   claix version           Print the version
 
@@ -130,6 +132,8 @@ function start() {
     log.info("server.listening", {
       url: `http://${env.bind.includes(":") ? `[${env.bind}]` : env.bind}:${info.port}`,
       version: VERSION,
+      routes: config.routes.length,
+      agents: config.agents.length,
       guards: config.guards.length,
       database: env.db ? `${env.db.engine}://${env.db.host}:${env.db.port}/${env.db.database}` : "not configured",
     });
@@ -144,6 +148,15 @@ function start() {
   process.on("SIGTERM", stop);
 }
 
+/** stdio MCP: the client owns the process, so there is no HTTP key to check and stdout is the protocol. */
+function startMcp() {
+  process.env.CLAIX_API_KEY ??= `stdio-${randomBytes(16).toString("hex")}`;
+  const { env, config } = boot();
+  const log = createLogger(env.logLevel, (line) => process.stderr.write(line + "\n"));
+  const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
+  serveMcpStdio(createContext(env, config, tracer, log));
+}
+
 async function main(argv: string[]) {
   const command = argv[0] ?? "serve";
   const cwd = process.cwd();
@@ -152,6 +165,7 @@ async function main(argv: string[]) {
   if (command === "init") return init(cwd);
   loadDotEnv(cwd);
   if (command === "serve") return start();
+  if (command === "mcp") return startMcp();
   if (command === "validate") return await validate();
   process.stderr.write(`Unknown command "${command}".\n\n${HELP}\n`);
   process.exit(2);

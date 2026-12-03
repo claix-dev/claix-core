@@ -116,6 +116,15 @@ jobs:
           ask shop '{"route":"order-status","variables":{"order_id":3}}' | tee /dev/stderr | grep -q '"customer":"Initech Labs"'
           ask acme-portal '{"route":"order-status","variables":{"order_id":3}}' | tee /dev/stderr | grep -q '"rows":\[\]'
           ask shop '{"question":"How many open orders?"}' | tee /dev/stderr | grep -q '"error":"user_llm_key_required"'
+          mcp() {
+            curl -sS localhost:8787/mcp -H "authorization: Bearer $KEY" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "$1"
+          }
+          mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' | tee /dev/stderr | grep -q '"name":"claix-core"'
+          mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | tee /dev/stderr | grep -q '"name":"claix_guard_check"'
+          mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"claix_guard_check","arguments":{"sql":"delete from orders"}}}' | tee /dev/stderr | grep -q 'one-at-a-time'
+          mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"claix_retrieve_ask","arguments":{"agent":"shop","route":"order-status","variables":{"order_id":3}}}}' | tee /dev/stderr | grep -q 'Initech Labs'
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | docker compose exec -T claix node /app/dist/cli.js mcp | grep -q '"claix_retrieve_ask"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/guards/author -H "x-api-key: $KEY" -H 'content-type: application/json' -d '{"operation":"insert","prompt":"orders up to 10"}')" = 400
           docker compose exec -T claix node /app/dist/cli.js validate
           docker compose exec -T claix sh -c 'test -s /data/traces.jsonl && ! grep -qi "delete from" /data/traces.jsonl'
           docker image inspect ghcr.io/claix-dev/claix-core:latest --format 'image size: {{.Size}}'

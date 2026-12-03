@@ -42,6 +42,7 @@ const guardSchema = z.object({
   tables: z.array(z.string().min(1).max(129)).max(50).optional(),
   enabled: z.boolean().optional(),
   prompt: z.string().max(2000).optional(),
+  needs_approval_prompt: z.string().max(2000).nullable().optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),
 }).strict();
 
