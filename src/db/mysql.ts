@@ -2,6 +2,7 @@
 // Parameters go through server-side prepared statements (execute), never client-side
 // string formatting, so NO_BACKSLASH_ESCAPES and other sql_mode settings cannot change
 // how a value is read. Array parameters expand to one placeholder per element.
+import { isIP } from "node:net";
 import mysql from "mysql2/promise";
 
 export type MysqlDial = {
@@ -111,7 +112,7 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
     ? undefined
     : dial.ssl === "require"
     ? { rejectUnauthorized: false }
-    : { rejectUnauthorized: true, ...(dial.ca ? { ca: dial.ca } : {}), servername: dial.host };
+    : { rejectUnauthorized: true, ...(dial.ca ? { ca: dial.ca } : {}), ...(isIP(dial.host) ? {} : { servername: dial.host }) };
   const conn = await mysql.createConnection({
     host: dial.address,
     port: dial.port,
@@ -119,6 +120,10 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
     password: dial.password,
     database: dial.database,
     ssl,
+    // MySQL 8 caching_sha2_password without TLS needs the server RSA key. disable is
+    // only accepted for localhost and compose service names, a network already trusted
+    // with the plaintext session.
+    allowPublicKeyRetrieval: dial.ssl === "disable",
     connectTimeout: CONNECT_TIMEOUT_MS,
     multipleStatements: false,
     supportBigNumbers: true,
