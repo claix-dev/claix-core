@@ -1,0 +1,118 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: node dist/cli.js version
+
+  e2e:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: postgres
+            image: postgres:17-alpine
+            port: 5432
+          - engine: mysql
+            image: mysql:8.4
+            port: 3306
+          - engine: mariadb
+            image: mariadb:11
+            port: 3306
+    services:
+      db:
+        image: ${{ matrix.image }}
+        ports:
+          - ${{ matrix.port }}:${{ matrix.port }}
+        env:
+          POSTGRES_DB: shop
+          POSTGRES_USER: shop_owner
+          POSTGRES_PASSWORD: shop_owner_dev
+          MYSQL_ROOT_PASSWORD: root_dev
+          MYSQL_DATABASE: shop
+          MARIADB_ROOT_PASSWORD: root_dev
+          MARIADB_DATABASE: shop
+    env:
+      CLAIX_E2E: "1"
+      CLAIX_DB_ENGINE: ${{ matrix.engine }}
+      CLAIX_DB_HOST: 127.0.0.1
+      CLAIX_DB_PORT: ${{ matrix.port }}
+      CLAIX_DB_NAME: shop
+      CLAIX_DB_USER: claix_agent
+      CLAIX_DB_PASSWORD: claix_agent_dev
+      CLAIX_DB_SSL: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Seed PostgreSQL
+        if: matrix.engine == 'postgres'
+        env:
+          PGPASSWORD: shop_owner_dev
+        run: |
+          for i in $(seq 1 30); do pg_isready -h 127.0.0.1 -U shop_owner -d shop && break; sleep 2; done
+          psql -h 127.0.0.1 -U shop_owner -d shop -v ON_ERROR_STOP=1 -f examples/quickstart/seed/postgres.sql
+      - name: Seed MySQL / MariaDB
+        if: matrix.engine != 'postgres'
+        run: |
+          for i in $(seq 1 60); do mysql -h 127.0.0.1 -uroot -proot_dev -e "select 1" shop >/dev/null 2>&1 && break; sleep 2; done
+          mysql -h 127.0.0.1 -uroot -proot_dev shop < examples/quickstart/seed/mysql.sql
+      - run: npx tsx --test test/e2e.test.ts
+      - name: claix validate against the live schema
+        run: |
+          export CLAIX_API_KEY=ci-key-0123456789abcdef CLAIX_CONFIG_DIR=examples/quickstart/claix
+          npx tsx src/cli.ts validate
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image and start the quickstart
+        run: docker compose up -d --build --wait --wait-timeout 120
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          KEY=quickstart-key-change-me
+          curl -fsS localhost:8787/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/status)" = 401
+          check() {
+            curl -fsS localhost:8787/check-sql -H "x-api-key: $KEY" -H 'content-type: application/json' -d "{\"sql\":\"$1\"}"
+          }
+          check "delete from orders" | tee /dev/stderr | grep -q '"code":"rule_denied"'
+          check "delete from orders where id = 2" | tee /dev/stderr | grep -q '"allowed":true'
+          check "update orders set status = 'cancelled' where id = 2" | tee /dev/stderr | grep -q '"verdict":"needs_approval"'
+          docker compose exec -T claix node /app/dist/cli.js validate
+          docker compose exec -T claix sh -c 'test -s /data/traces.jsonl && ! grep -qi "delete from" /data/traces.jsonl'
+          docker image inspect ghcr.io/claix-dev/claix-core:latest --format 'image size: {{.Size}}'
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color

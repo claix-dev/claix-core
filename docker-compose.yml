@@ -1,0 +1,43 @@
+# Quickstart: Claix Core next to a sample PostgreSQL shop.
+#   docker compose up -d
+#   curl -s localhost:8787/check-sql -H "x-api-key: quickstart-key-change-me" \
+#     -H "content-type: application/json" -d '{"sql":"delete from orders"}'
+# For your own database, drop sample-db and point CLAIX_DB_* at it (see README).
+services:
+  claix:
+    build: .
+    image: ghcr.io/claix-dev/claix-core:latest
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      CLAIX_API_KEY: ${CLAIX_API_KEY:-quickstart-key-change-me}
+      CLAIX_DB_ENGINE: postgres
+      CLAIX_DB_HOST: sample-db
+      CLAIX_DB_NAME: shop
+      CLAIX_DB_USER: claix_agent
+      CLAIX_DB_PASSWORD: claix_agent_dev
+      CLAIX_DB_SSL: disable
+      USER_LLM_KEY: ${USER_LLM_KEY:-}
+    volumes:
+      - ./examples/quickstart/claix:/claix:ro
+      - claix-data:/data
+    depends_on:
+      sample-db:
+        condition: service_healthy
+
+  sample-db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: shop_owner
+      POSTGRES_PASSWORD: shop_owner_dev
+    volumes:
+      - ./examples/quickstart/seed/postgres.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop_owner -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  claix-data:

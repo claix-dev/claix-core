@@ -1,0 +1,26 @@
+description: New orders stay within what an agent may place on its own.
+operation: insert
+rules:
+  - id: max-amount
+    title: Orders above 10000 are placed by a person
+    applies_to: orders
+    deny_when:
+      op: gt
+      left: { op: col, row: new, column: amount }
+      right: { op: lit, type: number, value: "10000" }
+    deny_message: Orders above 10000 must be placed by a person.
+
+  - id: blocked-customer
+    title: No orders for blocked customers
+    applies_to: orders
+    deny_when:
+      op: exists
+      from:
+        table: customers
+        alias: c
+        where:
+          op: and
+          args:
+            - { op: eq, left: { op: ref, alias: c, column: id }, right: { op: col, row: new, column: customer_id } }
+            - { op: eq, left: { op: ref, alias: c, column: blocked }, right: { op: lit, type: boolean, value: true } }
+    deny_message: This customer is blocked; do not create orders for it.

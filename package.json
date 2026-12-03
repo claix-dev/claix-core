@@ -1,0 +1,41 @@
+{
+  "name": "claix-core",
+  "version": "0.1.0",
+  "description": "Self-hosted controlled database access layer for AI agents: Retrieve (read) and Guard (write policy).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "claix": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test \"test/**/*.test.ts\"",
+    "dev": "tsx src/cli.ts serve",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@supabase/pg-parser": "0.1.7",
+    "hono": "4.13.23",
+    "mysql2": "3.26.1",
+    "postgres": "3.4.10",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.1",
+    "@types/node": "26.6.11",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  }
+}
