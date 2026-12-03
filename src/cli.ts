@@ -102,7 +102,7 @@ async function validate() {
   const counts = `${config.routes.length} route(s), ${config.agents.length} agent(s), ${config.guards.length} guard(s)`;
   process.stdout.write(`config ok: ${counts} in ${config.dir}${config.exists ? "" : " (folder not found, nothing loaded)"}\n`);
   if (!env.db) {
-    process.stdout.write(`database: not configured (${env.dbIssues.join(" ")}). Skipping live checks.\n`);
+    process.stdout.write(`database: not configured. ${env.dbIssues.join(" ")} Skipping live checks.\n`);
     return;
   }
   const target = { settings: env.db, policy: env.ssrf };

@@ -29,6 +29,8 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: node dist/cli.js version
+      - name: npm package contents
+        run: npm pack --dry-run 2>&1 | tee /dev/stderr | grep -q 'dist/cli.js'
 
   e2e:
     runs-on: ubuntu-latest

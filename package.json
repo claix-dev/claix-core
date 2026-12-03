@@ -1,26 +1,47 @@
 {
-  "name": "claix-core",
+  "name": "@claix/core",
   "version": "0.1.0",
-  "description": "Self-hosted controlled database access layer for AI agents: Retrieve (read) and Guard (write policy).",
+  "description": "Self-hosted controlled database access for AI agents: Guard checks writes, Retrieve answers reads.",
   "license": "Apache-2.0",
   "type": "module",
+  "homepage": "https://github.com/claix-dev/claix-core#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/claix-dev/claix-core.git"
+  },
+  "bugs": {
+    "url": "https://github.com/claix-dev/claix-core/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "database",
+    "guardrails",
+    "sql",
+    "postgres",
+    "mysql",
+    "mcp"
+  ],
   "bin": {
     "claix": "dist/cli.js"
   },
   "files": [
-    "dist",
+    "dist/cli.js",
     "LICENSE",
     "README.md"
   ],
   "engines": {
     "node": ">=22"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test \"test/**/*.test.ts\"",
     "dev": "tsx src/cli.ts serve",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "prepack": "node scripts/build.mjs"
   },
   "dependencies": {
     "@hono/node-server": "2.1.11",
