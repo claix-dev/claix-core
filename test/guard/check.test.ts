@@ -115,12 +115,13 @@ const APPROVE_BIG = rule("insert", "approve_big", lit("boolean", false), {
 const INSERTS = [BIG, BLOCKED, VIP];
 const ALL = [BIG, BLOCKED, VIP, PAID_AMOUNT, MASS_DELETE, PAID_DELETE];
 
-async function run(sql: string, rules: StoredRule[], params: unknown[] = []) {
+async function run(sql: string, rules: StoredRule[], params: unknown[] = [], unmatched: "allow" | "deny" = "allow") {
   return await check({
     dialect: "postgres",
     sql,
     params,
     rules,
+    unmatched,
     sessionSchema: "public",
     now: "2026-11-04T12:00:00.000Z",
     recent: () => Promise.resolve(0),
@@ -220,21 +221,29 @@ const cases: Case[] = [
   ["unknown table guarded by star", "delete from nope where id = 1", [ANY_TABLE_DELETE], "table_not_found"],
   ["no rules", "drop table orders", [], "no_guards"],
   ["other table not watched", "delete from customers where id = 2", ALL, "no_matching_guard"],
+  ["unwatched table strict", "delete from customers where id = 2", ALL, "no_matching_guard", [], "deny"],
   ["allow small insert", "insert into orders (customer_id, amount) values (1, 10)", [permit("insert", "amount_upto_1000", { op: "lte", left: col("new", "amount"), right: lit("number", "1000") })], "allowed"],
   ["allow rejects a larger insert", "insert into orders (customer_id, amount) values (1, 1001)", [permit("insert", "amount_upto_1000", { op: "lte", left: col("new", "amount"), right: lit("number", "1000") })], "not_permitted"],
   ["allow insert does not open deletes", "delete from customers where id = 2", [permit("insert", "amount_upto_1000", { op: "lte", left: col("new", "amount"), right: lit("number", "1000") })], "not_permitted"],
   ["garbage sql", "updte orders set", ALL, "parse_error"],
 ];
 
-for (const [name, sql, rules, expect, params] of cases) {
+for (const row of cases) {
+  const name = row[0] as string;
+  const sql = row[1] as string;
+  const rules = row[2] as StoredRule[];
+  const expect = row[3] as string;
+  const params = (row[4] as unknown[] | undefined) ?? [];
+  const unmatched = (row[5] as "allow" | "deny" | undefined) ?? "allow";
   test(name, async () => {
-    const d = await run(sql, rules, params);
+    const d = await run(sql, rules, params, unmatched);
     const ruleTitle = d.violations[0]?.rule_title;
     const got = ruleTitle && d.code !== "unsupported_statement" ? `${d.code}:${ruleTitle}` : d.code;
     if (got !== expect) {
       throw new Error(`expected ${expect}, got ${got} (${d.allowed ? "allowed" : "denied"}): ${d.reason}\n${JSON.stringify(d.violations)}`);
     }
-    const allowed = ["allowed", "read_only", "session_statement", "no_guards", "no_matching_guard"].includes(expect);
+    let allowed = ["allowed", "read_only", "session_statement", "no_guards", "no_matching_guard"].includes(expect);
+    if (expect === "no_matching_guard" && unmatched === "deny") allowed = false;
     if (d.allowed !== allowed) throw new Error(`allowed=${d.allowed} for ${expect}`);
     const pending = expect.startsWith("needs_approval");
     if (d.needsApproval !== pending) throw new Error(`needsApproval=${d.needsApproval} for ${expect}`);

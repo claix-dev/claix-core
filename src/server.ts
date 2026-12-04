@@ -77,6 +77,7 @@ export function createApp(ctx: CoreContext) {
       data_map: dataMapStatus(ctx.config.dir),
     },
     traces: ctx.env.traces,
+    guard: { unmatched: ctx.env.guardUnmatched },
   }));
 
   app.post("/check-sql", async (c) => {

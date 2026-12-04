@@ -16,6 +16,8 @@ ask() { curl -fsS "$BASE/retrieve/$1" "${auth[@]}" -d "$2"; }
 ask shop '{"route":"order-status","variables":{"order_id":3}}' | grep -q Initech
 ask acme-portal '{"route":"order-status","variables":{"order_id":3}}' | grep -q '"rows":\[\]'
 
+check "delete from customers where id = 3" | grep -q '"allowed":false'
+
 curl -fsS "$BASE/mcp" -H "authorization: Bearer $KEY" -H "content-type: application/json" \
   -H "accept: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q claix_guard_check
 

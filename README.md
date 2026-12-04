@@ -55,7 +55,9 @@ curl -s localhost:8787/retrieve/shop \
   -d '{"route": "order-status", "variables": {"order_id": 3}}'
 ```
 
-The scoped agent `acme-portal` returns no rows for order 3 (another tenant). Plain-language questions need `USER_LLM_KEY=sk-ant-... docker compose up -d` and `{"question": "How many open orders?"}`. **Razonada** mode sends row data to your model provider — only use it when that is acceptable.
+The scoped agent `acme-portal` returns no rows for order 3 (another tenant). With `CLAIX_GUARD_UNMATCHED=deny`, `DELETE` on `customers` (no guard file) is **denied**, not allowed.
+
+Plain-language questions need `USER_LLM_KEY=sk-ant-... docker compose up -d` and `{"question": "How many open orders?"}`. Example agent `shop-summary` (`response_mode: razonada`) ships **paused** in the quickstart; remove `status: paused` and set a model key to try typed answers. **Razonada** sends row data to your model provider — only use when that is acceptable.
 
 ---
 
@@ -101,7 +103,21 @@ Agents must call `POST /check-sql` before writes and run SQL only when `allowed`
 
 ## Guards
 
-One YAML file per guard: `claix/guards/<name>.yaml` (the file name is the id). Each guard handles one operation (`insert` | `update` | `delete`). Rules use a portable JSON predicate language (same document shape as hosted Claix products, so rules can move between deployments).
+Guards are **plain YAML files** you edit, version in Git, add, and remove yourself. `POST /guards/author` is an optional helper that drafts YAML; enforcement always comes from the files under `claix/guards/`, not from the model.
+
+One file per guard: `claix/guards/<name>.yaml` (the file name is the id). Each guard handles one operation (`insert` | `update` | `delete`). Rules use a portable JSON predicate language (same document shape as hosted Claix products, so rules can move between deployments).
+
+**How a write is decided**
+
+1. Reads and session statements always pass.
+2. If any rule uses `effect: allow` (permission mode), the write must match at least one active permission on that table or it gets `not_permitted` — same as hosted Claix.
+3. Otherwise Claix evaluates deny rules on guards that watch the table and operation.
+4. **Unwatched tables:** controlled by `CLAIX_GUARD_UNMATCHED`:
+   - `deny` (recommended, quickstart default): no guard file for that table/operation → **denied** (`no_matching_guard`).
+   - `allow`: unwatched tables pass (hosted default when a table has no guard file).
+5. Unsupported SQL (DDL, multi-statement, writable CTEs, …) is **denied** whenever at least one guard exists.
+
+Run `claix validate` after editing guards; changes load on the next request (no restart).
 
 ```yaml
 description: New orders agents may place without a person.
@@ -126,7 +142,7 @@ rules:
 | `exists`, `count`, `agg` | Subqueries on related rows |
 | `row_count`, `batch`, `recent_actions` | Batch size and rate limits |
 
-Notable fields: `effect: allow` (allowlist), `on_unknown`, `needs_approval_when`, `enabled: false`. Unqualified tables resolve to `public` (Postgres) or `CLAIX_DB_NAME` (MySQL/MariaDB). Tables with no guard file are allowed (`no_matching_guard`). Unsafe shapes (DDL, multi-statement, writable CTEs, etc.) are denied when any guard exists.
+Notable fields: `effect: allow` (permission / allowlist), `on_unknown`, `needs_approval_when`, `enabled: false`. Unqualified tables resolve to `public` (Postgres) or `CLAIX_DB_NAME` (MySQL/MariaDB).
 
 ---
 
@@ -178,7 +194,7 @@ scope:
 | Request | `USER_LLM_KEY` | Response |
 | --- | --- | --- |
 | `{ "route", "variables" }` (bruto) | Not used | `{ route, rows, truncated, trace_id }` |
-| `{ "question" }` or open / razonada | Required | `{ user_ask, ia_response, trace_id }` |
+| `{ "question" }` or open / razonada | Required | `{ user_ask, … answers …, trace_id }` (one entry per question) |
 | Up to 5 `questions` | Required | Answered in order |
 
 Fixed routes are matched first. Open SQL gets up to 3 attempts with rejection feedback. `"explain": true` adds route, SQL, and row counts.
@@ -240,6 +256,7 @@ Errors: `{ "error": "<code>", "message": "..." }` — e.g. `user_llm_key_require
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address (`127.0.0.1` default; `0.0.0.0` in image) |
 | `CLAIX_CONFIG_DIR`, `CLAIX_DATA_DIR` | YAML config; `traces.jsonl` |
 | `CLAIX_TRACES`, `CLAIX_LOG_LEVEL` | Tracing and logs |
+| `CLAIX_GUARD_UNMATCHED` | `allow` (hosted parity) or `deny` (fail-closed; quickstart uses `deny`) |
 | `CLAIX_DB_ENGINE` | `postgres`, `mysql`, `mariadb` |
 | `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | Customer database |
 | `CLAIX_DB_PASSWORD` / `_FILE` | |

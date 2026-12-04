@@ -57,9 +57,10 @@ function deps(script: Script | null): RetrieveDeps & { calls: Completion[]; ran:
 const isFixed = (call: Completion) => call.system.includes("FIXED_ROUTES");
 const noFixed = { route_id: null, variables: {}, reasoning: "not a single order" };
 
-test("the quickstart loads two routes and two agents", () => {
+test("the quickstart loads two routes and three agents (one paused razonada example)", () => {
   assert.deepEqual(config.routes.map((route) => [route.name, route.kind]).sort(), [["order-status", "fixed"], ["orders", "open"]]);
-  assert.deepEqual(config.agents.map((item) => item.name).sort(), ["acme-portal", "shop"]);
+  assert.deepEqual(config.agents.map((item) => item.name).sort(), ["acme-portal", "shop", "shop-summary"]);
+  assert.equal(config.agents.find((item) => item.name === "shop-summary")!.active, false);
 });
 
 test("direct fixed route: no model, variables bound as literals", async () => {

@@ -32,7 +32,11 @@ test("status reports what is configured without secrets", async () => {
   const res = await call("GET", "/status");
   assert.equal(res.body.database.engine, "postgres");
   assert.equal(res.body.config.guards.length, 3);
-  assert.deepEqual(res.body.config.agents.map((agent: any) => [agent.name, agent.scoped]).sort(), [["acme-portal", true], ["shop", false]]);
+  assert.deepEqual(res.body.config.agents.map((agent: any) => [agent.name, agent.scoped, agent.active]).sort(), [
+    ["acme-portal", true, true],
+    ["shop", false, true],
+    ["shop-summary", false, false],
+  ]);
   assert.deepEqual(res.body.config.routes.find((route: any) => route.name === "order-status").variables, ["order_id"]);
   assert.equal(res.body.llm.configured, false);
   assert.equal(res.body.llm.code, "user_llm_key_required");
@@ -85,7 +89,8 @@ test("retrieve: agent lookup, body checks, and the model is only required when u
   const { call } = testApp();
   const missing = await call("POST", "/retrieve/nobody", { question: "hi" });
   assert.equal(missing.status, 404);
-  assert.match(missing.body.message, /acme-portal, shop|shop, acme-portal/);
+  assert.match(missing.body.message, /shop/);
+  assert.match(missing.body.message, /acme-portal/);
 
   assert.equal((await call("POST", "/retrieve/shop", {})).body.error, "missing_question");
   assert.equal((await call("POST", "/retrieve/shop", { questions: [] })).body.error, "invalid_questions");

@@ -52,6 +52,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
       sql: request.sql,
       params: request.params,
       rules,
+      unmatched: ctx.env.guardUnmatched,
       sessionSchema: dialect === "mysql" ? target?.settings.database ?? "" : "public",
       now: new Date(started).toISOString(),
       open: (work) => {

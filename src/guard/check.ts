@@ -46,10 +46,26 @@ export type CheckInput = {
   rules: StoredRule[];
   /** Schema the check session resolves unqualified names to: "public" in PostgreSQL, the connection database in MySQL. */
   sessionSchema: string;
+  /** allow: pass when no guard file watches this table. deny: treat as a denial (fail-closed). */
+  unmatched: "allow" | "deny";
   now: string;
   open: <T>(work: (session: Session) => Promise<T>) => Promise<T>;
   recent: (windowSeconds: number, sameTable: boolean, operation: GuardOperation, table: string) => Promise<number>;
 };
+
+const UNMATCHED_DENY = "No guard watches this operation on this table. Add a guard YAML under claix/guards/, or set CLAIX_GUARD_UNMATCHED=allow to permit unwatched tables (hosted Claix default for tables with no guard file).";
+const NO_GUARDS_DENY = "No guard is configured. Writes are denied while CLAIX_GUARD_UNMATCHED=deny.";
+
+function unmatchedResult(allowReason: string, extra: Partial<Decision>, input: CheckInput): Decision {
+  if (input.unmatched === "deny") {
+    const reason = extra.operation && extra.operation !== "unknown" ? UNMATCHED_DENY : allowReason;
+    return decision(false, "no_matching_guard", reason, {
+      violations: [statementViolation("no_matching_guard", reason)],
+      ...extra,
+    });
+  }
+  return decision(true, "no_matching_guard", allowReason, extra);
+}
 
 const NOT_PERMITTED = "This write does not match any active permission. Guard only lets through what a rule allows; everything else is denied.";
 
@@ -131,14 +147,24 @@ export async function check(input: CheckInput): Promise<Decision> {
     analysis = dialect === "postgres" ? await analyzePg(input.sql, input.params) : analyzeMysql(input.sql, input.params);
   } catch (error) {
     if (!(error instanceof Denied)) throw error;
-    if (rules.length === 0) return decision(true, "no_guards", "No guard is configured.");
+    if (rules.length === 0) {
+      if (input.unmatched === "deny") {
+        return decision(false, "no_guards", NO_GUARDS_DENY, { violations: [statementViolation("no_guards", NO_GUARDS_DENY)] });
+      }
+      return decision(true, "no_guards", "No guard is configured.");
+    }
     return decision(false, error.code, error.reason, { violations: [statementViolation(error.code, error.reason)] });
   }
 
   if (analysis.kind === "read") return decision(true, "read_only", "This is a read. Guard only limits writes.");
   if (analysis.kind === "session") return decision(true, "session_statement", "This is a session or transaction statement.");
   if (analysis.kind === "other") {
-    if (rules.length === 0) return decision(true, "no_guards", "No guard is configured.");
+    if (rules.length === 0) {
+      if (input.unmatched === "deny") {
+        return decision(false, "no_guards", NO_GUARDS_DENY, { violations: [statementViolation("no_guards", NO_GUARDS_DENY)] });
+      }
+      return decision(true, "no_guards", "No guard is configured.");
+    }
     const reason = `Guard checks INSERT, UPDATE and DELETE. ${analysis.statement} cannot be verified and guards are configured.`;
     return decision(false, "unsupported_statement", reason, { violations: [statementViolation("unsupported_statement", reason)] });
   }
@@ -146,7 +172,7 @@ export async function check(input: CheckInput): Promise<Decision> {
     const hit = rules.find((rule) => analysis.targets.some((target) => watches(rule, "delete", target)));
     if (!hit) {
       if (allowlist) return notPermitted({ operation: "delete" });
-      return decision(true, "no_matching_guard", "No DELETE guard watches these tables.", { operation: "delete" });
+      return unmatchedResult("No DELETE guard watches these tables.", { operation: "delete" }, input);
     }
     const reason = "TRUNCATE deletes every row without going through this table's DELETE rules.";
     return decision(false, "truncate_guarded", reason, { operation: "delete", violations: [ruleViolation(hit, "truncate_guarded", reason)] });
@@ -159,7 +185,7 @@ export async function check(input: CheckInput): Promise<Decision> {
   const written = target.schema ? `${target.schema}.${target.name}` : target.name;
   if (candidates.length === 0 && crossOps.length === 0) {
     if (allowlist) return notPermitted({ operation, table: written });
-    return decision(true, "no_matching_guard", "No guard watches this operation on this table.", { operation, table: written });
+    return unmatchedResult("No guard watches this operation on this table.", { operation, table: written }, input);
   }
 
   return await input.open(async (session) => {
@@ -213,7 +239,7 @@ export async function check(input: CheckInput): Promise<Decision> {
     }
     if (active.length === 0) {
       if (allowlist) return notPermitted(extra);
-      return decision(true, "no_matching_guard", "No guard watches this operation on this table.", extra);
+      return unmatchedResult("No guard watches this operation on this table.", extra, input);
     }
     if (liveTarget.kind !== "table") {
       const reason = `${table} is a view or a foreign table. Guard only checks writes to tables.`;

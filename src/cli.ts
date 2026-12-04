@@ -69,6 +69,9 @@ CLAIX_DB_USER=claix_agent
 CLAIX_DB_PASSWORD=
 CLAIX_DB_SSL=disable
 
+# allow: unwatched tables pass (legacy hosted default). deny: fail-closed firewall (recommended).
+CLAIX_GUARD_UNMATCHED=deny
+
 # Optional. Only needed for open questions, razonada answers, guard authoring and data maps.
 # Guard checks and fixed routes never call a model.
 # USER_LLM_KEY=

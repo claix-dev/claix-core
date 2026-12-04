@@ -26,6 +26,9 @@ export type LlmSettings = {
 
 export type LogLevel = "debug" | "info" | "warn";
 
+/** When no guard watches the statement's table and operation (and no allow-rule denies it). */
+export type GuardUnmatched = "allow" | "deny";
+
 export type CoreEnv = {
   apiKey: string;
   bind: string;
@@ -34,6 +37,8 @@ export type CoreEnv = {
   dataDir: string;
   logLevel: LogLevel;
   traces: boolean;
+  /** allow: unwatched tables pass (hosted Claix default). deny: fail-closed firewall. */
+  guardUnmatched: GuardUnmatched;
   db: DbSettings | null;
   /** Why db is null: missing or invalid CLAIX_DB_* variables. Empty when db is set. */
   dbIssues: string[];
@@ -141,6 +146,11 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   if (!logLevel) issues.push(`CLAIX_LOG_LEVEL must be debug, info or warn (got "${level}").`);
 
   const traces = flag(source, "CLAIX_TRACES", true, issues);
+  const unmatchedRaw = value(source, "CLAIX_GUARD_UNMATCHED")?.toLowerCase() ?? "allow";
+  let guardUnmatched: GuardUnmatched = "allow";
+  if (unmatchedRaw === "deny") guardUnmatched = "deny";
+  else if (unmatchedRaw !== "allow") issues.push(`CLAIX_GUARD_UNMATCHED must be allow or deny (got "${unmatchedRaw}").`);
+
   const ssrf: SsrfPolicy = {
     allowPrivate: flag(source, "CLAIX_ALLOW_PRIVATE_DB", true, issues),
     allowMetadata: flag(source, "CLAIX_ALLOW_DB_METADATA_IP", false, issues),
@@ -164,6 +174,7 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
     dataDir: path.resolve(cwd, value(source, "CLAIX_DATA_DIR") ?? "./data"),
     logLevel: logLevel!,
     traces,
+    guardUnmatched,
     db,
     dbIssues,
     ssrf,

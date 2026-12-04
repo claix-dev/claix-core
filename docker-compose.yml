@@ -2,7 +2,8 @@
 #   docker compose up -d
 #   curl -s localhost:8787/check-sql -H "x-api-key: quickstart-key-change-me" \
 #     -H "content-type: application/json" -d '{"sql":"delete from orders"}'
-# Questions in plain language need a model: USER_LLM_KEY=... docker compose up -d
+# Questions / razonada need USER_LLM_KEY. Enable agents/shop-summary.yaml (remove status: paused) to try razonada.
+# CLAIX_GUARD_UNMATCHED=deny: writes to tables with no guard are denied (fail-closed; recommended for production).
 # For your own database, drop sample-db and point CLAIX_DB_* at it (see README).
 services:
   claix:
@@ -12,6 +13,7 @@ services:
       - "127.0.0.1:8787:8787"
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY:-quickstart-key-change-me}
+      CLAIX_GUARD_UNMATCHED: ${CLAIX_GUARD_UNMATCHED:-deny}
       CLAIX_DB_ENGINE: postgres
       CLAIX_DB_HOST: sample-db
       CLAIX_DB_NAME: shop
