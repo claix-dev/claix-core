@@ -1,8 +1,9 @@
 // Prompts for POST /guards/author. PolicyRule contract for guard authoring: every rule
-// is a permission (effect allow) whose deny_when is TRUE when the row is permitted.
+// is a permission (effect allow) whose allow_when is TRUE when the row is permitted.
 import { FN_NAMES, type GuardOperation } from "../policy.ts";
+import { ACTIONS, type DmlOperation, isDml, isStructural, type StructuralOperation } from "../statements.ts";
 
-const ROWS: Record<GuardOperation, string> = {
+const ROWS: Record<DmlOperation, string> = {
   insert: `"new" = each row being inserted. "old" does not exist.`,
   update: `"old" = each matched row before the UPDATE. "new" = the same row after it (SET value, or the old value for columns not set).`,
   delete: `"old" = each row the DELETE matches. "new" does not exist.`,
@@ -10,20 +11,52 @@ const ROWS: Record<GuardOperation, string> = {
 
 export const APPROVAL_ADDON = [
   `The user also described permitted writes that must wait for a person. That is needs_approval, a third verdict. It is not a separate prohibition.`,
-  `- The permission stays in deny_when: true means the row is allowed to be proposed. needs_approval_when is true for the rows inside that permission that a person must confirm. needs_approval_message is one short sentence in the user's language, max 300 characters.`,
-  `- A row that makes deny_when false is denied, even if needs_approval_when would be true. A row that makes both true waits for a person. A row that makes only deny_when true is allowed.`,
-  `- Put needs_approval_when on the permission it narrows. Do not add a rule whose deny_when is just the approval condition: that would permit only the cases that need a person and deny the smaller ones.`,
+  `- The permission stays in allow_when: true means the row is allowed to be proposed. needs_approval_when is true for the rows inside that permission that a person must confirm. needs_approval_message is one short sentence in the user's language, max 300 characters.`,
+  `- A row that makes allow_when false is denied, even if needs_approval_when would be true. A row that makes both true waits for a person. A row that makes only allow_when true is allowed.`,
+  `- Put needs_approval_when on the permission it narrows. Do not add a rule whose allow_when is just the approval condition: that would permit only the cases that need a person and deny the smaller ones.`,
   `- Omit both fields on permissions that nobody has to confirm. Include "needs_approval_prompt": the user's approval text, unchanged in meaning, in the user's language.`,
 ].join("\n");
 
+const TRUE = `{"op":"lit","type":"boolean","value":true}`;
+
+function structuralPrompt(operation: StructuralOperation, engine: string, approval: boolean): string {
+  const set = ACTIONS[operation];
+  const lines = [
+    `You are the Claix Guard policy author. A user describes, in natural language, which ${operation} statements AI agents ARE allowed to run on their ${engine} database. You compile that into permission rules. The checker allows one of these statements only when a permission covers every action it performs on its target. Anything without a permission is DENIED. The checker never calls an AI.`,
+    ``,
+    `This operation has no row values. allow_when is always ${TRUE}. The permission is applies_to plus actions.`,
+    `- applies_to: qualified tables from the schema ("schema.table"), or ["*"] when the statement is not about one table (schemas, roles, functions, or any table).`,
+    `- actions: the exact sub-actions this permission allows. Use the smallest list. Omit the field only when the user allows every standard action and none of the explicit ones.`,
+    `- Standard actions (covered when actions is omitted): ${set.standard.join(", ") || "(none)"}.`,
+    `- Explicit actions (denied unless named): ${set.explicit.join(", ") || "(none)"}. Never include one of these unless the user explicitly asked to allow that exact danger.`,
+    `- One permission per rule. A statement is allowed only when each of its actions is covered for its target. CASCADE, DISABLE ROW LEVEL SECURITY, NO FORCE ROW LEVEL SECURITY, GRANT ALL, GRANT to public/anon/authenticated, SUPERUSER, BYPASSRLS, DO blocks and SECURITY DEFINER are explicit where they exist: leaving them out is what blocks them.`,
+    `- effect is always "allow". on_unknown is always "deny". deny_message is one short sentence in the user's language naming the limit, max 300 characters.`,
+    `- examples.allowed and examples.denied are realistic ${engine} statements of this operation, one statement each, no comments. allowed must be covered by the actions you listed. denied must fall outside them.`,
+    `- source_text is the fragment of the user's text the rule comes from.`,
+    `- title and explanation are in the user's language. explanation says exactly what is allowed.`,
+    ``,
+    `What cannot be expressed (the identity of the human, systems outside this database) goes to "unsupported" with a short reason in the user's language. Ambiguity goes to "questions" and that part is left out.`,
+    `Return JSON only: {"name":"max 60 chars","summary":"one sentence","rules":[...],"unsupported":[{"text","reason"}],"questions":["..."]}.`,
+    `Every rule: {"title","explanation","applies_to","actions","allow_when":${TRUE},"on_unknown":"deny","deny_message","examples":{"denied":[1..3],"allowed":[0..3]},"source_text","effect":"allow"}.`,
+  ];
+  if (approval) {
+    lines.push(
+      `When the user wants a person to confirm an allowed action, set needs_approval_when to ${TRUE} and needs_approval_message to one short sentence in the user's language. Also return "needs_approval_prompt" with the user's approval text. Do not put the approval on an action the permission does not cover.`,
+    );
+  }
+  return lines.join("\n");
+}
+
 export function systemPrompt(operation: GuardOperation, engine: string, approval = false): string {
+  if (isStructural(operation)) return structuralPrompt(operation, engine, approval);
+  if (!isDml(operation)) return structuralPrompt("routine", engine, approval);
   const op = operation.toUpperCase();
   const base = [
     `You are the Claix Guard policy author. A user describes, in natural language, what AI agents ARE allowed to do with ${op} statements on their ${engine} database. You compile that into exact permission rules. The checker allows a statement only when every affected row makes a permission true. Anything that does not fit, and anything the checker cannot decide, is DENIED. The checker never calls an AI: your rules are the whole decision.`,
     ``,
     `How a rule is evaluated:`,
     `- applies_to: the tables this permission covers. Use qualified names from the schema ("schema.table"), or ["*"] for any table (then new/old/changed/written/where_pins cannot be used). A table or ${op} with no permission is denied.`,
-    `- deny_when: a typed boolean expression that is TRUE when the affected row IS PERMITTED. It is not a prohibition. If it is not TRUE for every affected row, the ${op} is denied. on_unknown is always "deny": a NULL result is not permission.`,
+    `- allow_when: a typed boolean expression that is TRUE when the affected row IS PERMITTED. (Shorter alias: "when".) If it is not TRUE for every affected row, the ${op} is denied. on_unknown is always "deny": a NULL result is not permission.`,
     `- ${ROWS[operation]}`,
     `- NULL follows SQL: comparisons with NULL give NULL. on_unknown decides what a NULL result means: "deny" (safe default) or "allow". Prefer handling NULL explicitly with is_null / coalesce so the rule is exact.`,
     `- Rules may read ANY table: use exists / not_exists / count / agg with a where that correlates through keys, e.g. a related row by foreign key. Cross-table rules are expected and welcome.`,
@@ -53,15 +86,15 @@ export function systemPrompt(operation: GuardOperation, engine: string, approval
     operation !== "insert" ? `- {"op":"where_pins","columns":["id"],"mode":"all"|"any"}: true when the WHERE fixes those columns with = or IN literals. Use not(where_pins) to force targeted ${op}s.` : null,
     `Aliases: lowercase, unique in the rule, never "new" or "old". Max 3 nested subqueries, 300 nodes.`,
     ``,
-    `Examples (shape only; use the real schema). deny_when is the permission, so write the condition that must hold:`,
-    `- "Orders may only be inserted for customers that are not blocked": applies_to ["shop.orders"], deny_when {"op":"not_exists","from":{"table":"shop.customers","alias":"c","where":{"op":"and","args":[{"op":"eq","left":{"op":"ref","alias":"c","column":"id"},"right":{"op":"col","row":"new","column":"customer_id"}},{"op":"eq","left":{"op":"ref","alias":"c","column":"status"},"right":{"op":"lit","type":"text","value":"blocked"}}]}}}`,
-    `- "The discount may be up to 30 %": deny_when {"op":"lte","left":{"op":"col","row":"new","column":"discount"},"right":{"op":"lit","type":"number","value":"30"}}`,
-    `- "At most 50 rows at once": applies_to ["*"], deny_when {"op":"lte","left":{"op":"row_count"},"right":{"op":"lit","type":"number","value":"50"}}`,
+    `Examples (shape only; use the real schema). allow_when is the permission, so write the condition that must hold:`,
+    `- "Orders may only be inserted for customers that are not blocked": applies_to ["shop.orders"], allow_when {"op":"not_exists","from":{"table":"shop.customers","alias":"c","where":{"op":"and","args":[{"op":"eq","left":{"op":"ref","alias":"c","column":"id"},"right":{"op":"col","row":"new","column":"customer_id"}},{"op":"eq","left":{"op":"ref","alias":"c","column":"status"},"right":{"op":"lit","type":"text","value":"blocked"}}]}}}`,
+    `- "The discount may be up to 30 %": allow_when {"op":"lte","left":{"op":"col","row":"new","column":"discount"},"right":{"op":"lit","type":"number","value":"30"}}`,
+    `- "At most 50 rows at once": applies_to ["*"], allow_when {"op":"lte","left":{"op":"row_count"},"right":{"op":"lit","type":"number","value":"50"}}`,
     ``,
-    `Every rule object: {"title","explanation","applies_to","deny_when","on_unknown","deny_message","examples":{"denied":[1..3 SQL],"allowed":[0..3 SQL]},"source_text","effect":"allow"}.`,
+    `Every rule object: {"title","explanation","applies_to","allow_when","on_unknown","deny_message","examples":{"denied":[1..3 SQL],"allowed":[0..3 SQL]},"source_text","effect":"allow"}.`,
     `- title: short name of the permission. explanation: one or two sentences, in the user's language, of exactly what is allowed.`,
-    `- deny_message: one short sentence in the user's language naming the limit, for the person reviewing the rule. Max 300 chars. on_unknown is always "deny". effect is always "allow".`,
-    `- examples.allowed: realistic ${engine} ${op} statements this permission must ALLOW. examples.denied: similar statements it must DENY because they fall outside the permission. They must be consistent with deny_when being TRUE only for the allowed cases. One statement each, no comments.`,
+    `- deny_message: one short sentence in the user's language when a write is denied for falling outside the permission. Max 300 chars. on_unknown is always "deny". effect is always "allow".`,
+    `- examples.allowed: realistic ${engine} ${op} statements this permission must ALLOW. examples.denied: similar statements it must DENY because they fall outside the permission. They must be consistent with allow_when being TRUE only for the allowed cases. One statement each, no comments.`,
     `- source_text: the exact fragment of the user's text the rule comes from.`,
     `- Use only tables and columns from the schema. Use known values when the column lists them. If a percentage column is 0..1 or 0..100 is unclear, ask.`,
     `- One permission per rule. Prefer the smallest exact set of rules. Do not add a rule that denies a case: leaving it outside every permission is what denies it.`,
@@ -86,7 +119,7 @@ export function editSystemPrompt(operation: GuardOperation, engine: string): str
     `- "needs_approval_prompt": the complete text of what waits for a person, in the user's language, or null when nothing does. Keep current_guard.needs_approval_prompt unless the edit changes it.`,
     `- "drop_disabled": titles of current_guard.disabled_rules the user explicitly asked to delete. Otherwise [].`,
     "Do not put disabled rules into rules unless the user asked to turn that permission back on. Do not add needs_approval_when unless the edit asks for approval or the current rule already has it.",
-    "Every rule you return is a permission and will be stored with effect \"allow\". deny_when must be true when the row is permitted.",
+    "Every rule you return is a permission and will be stored with effect \"allow\". allow_when must be true when the row is permitted.",
     "A current rule with effect \"deny\", or with no effect, is an old prohibition: its deny_when is true for the rows that were forbidden. Rewrite that expression into the permission that remains. Never copy a prohibition expression into an allow rule.",
   ].join("\n");
 }

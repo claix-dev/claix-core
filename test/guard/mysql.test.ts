@@ -20,7 +20,10 @@ const ORDERS: LiveTable = {
 function verdict(sql: string, params: unknown[] = []): string {
   try {
     const a = analyzeMysql(sql, params);
-    return a.kind === "dml" ? `dml:${a.operation}` : a.kind;
+    if (a.kind === "dml") return `dml:${a.operation}`;
+    if (a.kind === "structural") return `structural:${a.operation}:${a.actions.join("+")}`;
+    if (a.kind === "lock") return `lock:${a.action}`;
+    return a.kind;
   } catch (error) {
     if (error instanceof Denied) return `denied:${error.code}`;
     throw error;
@@ -33,7 +36,7 @@ const accepted: [string, string][] = [
   ["INSERT INTO orders (customer_id, amount) VALUES (?, ?), (?, ?)", "dml:insert"],
   ["INSERT INTO orders (customer_id, amount) VALUE ROW(1, 2)", "dml:insert"],
   ["INSERT INTO orders (customer_id, amount) VALUES (1, 2) ON DUPLICATE KEY UPDATE amount = 3", "dml:insert"],
-  ["REPLACE INTO orders (id, amount) VALUES (1, 2)", "dml:insert"],
+  ["REPLACE INTO orders (id, amount) VALUES (1, 2)", "structural:merge_replace:replace"],
   ["UPDATE orders SET amount = amount * 1.1 WHERE status = 'open'", "dml:update"],
   ["UPDATE orders SET amount = 1 WHERE id IN (SELECT id FROM paid WHERE x = 'a''b')", "dml:update"],
   ["UPDATE orders SET status = 'x' ORDER BY id LIMIT 10", "dml:update"],
@@ -43,14 +46,22 @@ const accepted: [string, string][] = [
   ["SELECT * FROM orders WHERE id = 1", "read"],
   ["SET NAMES utf8mb4", "session"],
   ["START TRANSACTION", "session"],
-  ["TRUNCATE TABLE orders", "truncate"],
-  ["DROP TABLE orders", "other"],
-  ["CREATE TABLE x (id int)", "other"],
-  ["SELECT * FROM orders INTO OUTFILE '/tmp/x'", "other"],
+  ["TRUNCATE TABLE orders", "structural:truncate:truncate"],
+  ["DROP TABLE orders", "structural:drop:table"],
+  ["CREATE TABLE x (id int)", "structural:create:table"],
+  ["SELECT * FROM orders INTO OUTFILE '/tmp/x'", "lock:select_into_outfile"],
   ["SELECT SLEEP(10)", "other"],
   ["SELECT * FROM orders FOR UPDATE", "other"],
-  ["CALL p()", "other"],
-  ["LOAD DATA INFILE 'x' INTO TABLE orders", "other"],
+  ["CALL p()", "structural:routine:call"],
+  ["LOAD DATA INFILE 'x' INTO TABLE orders", "lock:load_data"],
+  ["ALTER TABLE orders ADD COLUMN note text", "structural:alter:add_column"],
+  ["ALTER TABLE orders DROP COLUMN note", "structural:alter:drop_column"],
+  ["ALTER TABLE orders MODIFY COLUMN amount INT", "structural:alter:alter_column_type"],
+  ["GRANT ALL ON orders TO app", "structural:grant_revoke:grant+grant_all"],
+  ["GRANT ALL ON shop.* TO 'x'@'%'", "denied:unsupported_sql"],
+  ["CREATE USER boss", "structural:grant_revoke:create_user"],
+  ["CREATE TRIGGER t BEFORE INSERT ON orders FOR EACH ROW SET NEW.amount = 1", "structural:routine:create_trigger"],
+  ["SET ROLE admin", "lock:set_role"],
 ];
 
 const refused: [string, string, unknown[]?][] = [

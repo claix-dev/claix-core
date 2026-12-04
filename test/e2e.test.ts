@@ -21,16 +21,16 @@ const p = (n: number) => mysql ? "?" : `$${n}`;
 
 const cases: Case[] = [
   ["small insert", "insert into orders (customer_id, amount) values (1, 50)", "allowed"],
-  ["big insert", "insert into orders (customer_id, amount) values (1, 20000)", "rule_denied:orders-insert#max-amount"],
-  ["blocked customer", "insert into orders (customer_id, amount) values (2, 10)", "rule_denied:orders-insert#blocked-customer"],
-  ["params are checked", `insert into orders (customer_id, amount) values (${p(1)}, ${p(2)})`, "rule_denied:orders-insert#max-amount", [1, "10000.01"]],
-  ["paid amount frozen", "update orders set amount = 1 where id = 1", "rule_denied:orders-update#paid-amount-frozen"],
+  ["big insert", "insert into orders (customer_id, amount) values (1, 20000)", "not_permitted"],
+  ["blocked customer", "insert into orders (customer_id, amount) values (2, 10)", "not_permitted"],
+  ["params are checked", `insert into orders (customer_id, amount) values (${p(1)}, ${p(2)})`, "not_permitted", [1, "10000.01"]],
+  ["paid amount frozen", "update orders set amount = 1 where id = 1", "not_permitted"],
   ["open amount may change", "update orders set amount = 1 where id = 2", "allowed"],
-  ["cancel needs approval", "update orders set status = 'cancelled' where id = 2", "needs_approval:orders-update#approve-cancellations"],
+  ["cancel needs approval", "update orders set status = 'cancelled' where id = 2", "needs_approval:orders-update#order-updates"],
   ["delete one open", "delete from orders where id = 2", "allowed"],
-  ["delete all", "delete from orders", "rule_denied:orders-delete#one-at-a-time"],
-  ["delete paid", "delete from orders where id = 1", "rule_denied:orders-delete#keep-paid"],
-  ["unwatched table", "delete from customers where id = 3", "no_matching_guard"],
+  ["delete all", "delete from orders", "not_permitted"],
+  ["delete paid", "delete from orders where id = 1", "not_permitted"],
+  ["unwatched table", "delete from customers where id = 3", "not_permitted"],
   ["read", "select * from orders", "read_only"],
 ];
 
@@ -39,7 +39,7 @@ test("e2e: guard rules fit the live schema", { skip: !enabled }, async () => {
   assert.ok(ctx.target, ctx.env.dbIssues.join(" "));
   const reports = await validateGuards(ctx.target, ctx.config.guards);
   assert.deepEqual(reports.filter((report) => !report.ok), []);
-  assert.equal(reports.length, 6);
+  assert.equal(reports.length, 3);
 });
 
 for (const [name, sql, expect, params] of cases) {
@@ -162,11 +162,11 @@ test("e2e: an authored guard is saved and enforced by the next check", { skip: !
   }));
   try {
     const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
-    assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "no_matching_guard");
+    assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "not_permitted");
     const preview = await call("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit" });
     assert.equal(preview.status, 200, JSON.stringify(preview.body));
     assert.equal(preview.body.saved, false, "a draft is only returned until save is true");
-    assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "no_matching_guard");
+    assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "not_permitted");
     const authored = await call("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit", save: true });
     assert.equal(authored.body.status, "ok");
     assert.equal(authored.body.saved, true, authored.body.save_error);
@@ -210,7 +210,7 @@ test("e2e: MCP tools reach the database", { skip: !enabled }, async () => {
   assert.equal(read.structuredContent.rows[0].customer, "Initech Labs");
   const check = await rpc("claix_guard_check", { sql: "delete from orders" });
   assert.equal(check.structuredContent.allowed, false);
-  assert.equal(check.structuredContent.violations[0].rule_id, "orders-delete#one-at-a-time");
+  assert.equal(check.structuredContent.code, "not_permitted");
 });
 
 test("e2e: open questions read column meanings from the data map", { skip: !enabled }, async () => {

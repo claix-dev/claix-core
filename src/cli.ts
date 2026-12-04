@@ -69,7 +69,7 @@ CLAIX_DB_USER=claix_agent
 CLAIX_DB_PASSWORD=
 CLAIX_DB_SSL=disable
 
-# allow: unwatched tables pass (legacy hosted default). deny: fail-closed firewall (recommended).
+# Accepted so older files still boot. A statement is allowed only when a permission covers it.
 CLAIX_GUARD_UNMATCHED=deny
 
 # Optional. Only needed for open questions, razonada answers, guard authoring and data maps.

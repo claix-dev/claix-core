@@ -34,7 +34,9 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
         reports.push({ guard: guard.name, rule: stored.id, ok: true, issues: ["applies_to \"*\" is checked against the written table at check time."] });
         continue;
       }
-      const { issues } = checkPolicyRule(stored.rule, guard.operation, schema);
+      const { issues: all } = checkPolicyRule(stored.rule, guard.operation, schema);
+      // A create permission names tables that do not exist yet.
+      const issues = guard.operation === "create" ? all.filter((issue) => !issue.code.startsWith("unknown_table:")) : all;
       reports.push({ guard: guard.name, rule: stored.id, ok: issues.length === 0, issues: issues.map((issue) => `${issue.path}: ${issue.code}`) });
     }
   }

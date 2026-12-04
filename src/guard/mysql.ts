@@ -4,6 +4,7 @@
 // prefix NOT, @variables, executable comments), so what Guard reads is what any
 // server reads. Value and WHERE expressions are handed back to the database verbatim,
 // token by token, so the database evaluates them with its own semantics.
+import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
 
 export const MAX_MYSQL_INSERT_ROWS = 1000;
@@ -719,6 +720,217 @@ function limitValue(p: Parser, params: unknown[]): number {
   return Number(text);
 }
 
+function identTok(tok?: Tok) {
+  return tok?.t === "word" || tok?.t === "qident";
+}
+
+function wordAt(toks: Tok[], i: number) {
+  return toks[i]?.t === "word" ? toks[i].up : "";
+}
+
+function readQual(toks: Tok[], i: number): { table: TableName; i: number } | null {
+  if (!identTok(toks[i])) return null;
+  let schema: string | null = null;
+  let name = toks[i].v;
+  let next = i + 1;
+  if (toks[next]?.t === "." && identTok(toks[next + 1])) {
+    schema = name;
+    name = toks[next + 1].v;
+    next += 2;
+  }
+  return { table: { schema, name }, i: next };
+}
+
+function skipIfExists(toks: Tok[], i: number) {
+  if (wordAt(toks, i) !== "IF") return i;
+  if (wordAt(toks, i + 1) === "NOT" && wordAt(toks, i + 2) === "EXISTS") return i + 3;
+  if (wordAt(toks, i + 1) === "EXISTS") return i + 2;
+  return i;
+}
+
+function hasWord(toks: Tok[], word: string) {
+  return toks.some((tok) => tok.t === "word" && tok.up === word);
+}
+
+function struct(
+  operation: StructuralOperation,
+  actions: string[],
+  targets: TableName[],
+  scope: "table" | "schema" | "global",
+): Analysis {
+  const clean = targets.filter((target) => target.name);
+  return {
+    kind: "structural",
+    operation,
+    actions: [...new Set(actions.length ? actions : ["other"])],
+    targets: clean,
+    scope: scope === "table" && clean.length === 0 ? "global" : scope,
+  };
+}
+
+const lockOf = (action: string): Analysis => ({ kind: "lock", action });
+
+function alterTable(toks: Tok[], i: number): Analysis {
+  const read = readQual(toks, skipIfExists(toks, i));
+  const words = toks.slice(read?.i ?? i).filter((tok) => tok.t === "word").map((tok) => tok.up);
+  const actions: string[] = [];
+  for (let n = 0; n < words.length; n += 1) {
+    const word = words[n];
+    const next = words[n + 1] ?? "";
+    if (word === "ADD" && ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "INDEX", "KEY", "FULLTEXT", "SPATIAL"].includes(next)) actions.push("add_constraint");
+    else if (word === "ADD" && next && next !== "ALGORITHM") actions.push("add_column");
+    else if (word === "DROP" && next === "DEFAULT") actions.push("drop_default");
+    else if (word === "DROP" && ["PRIMARY", "FOREIGN", "CONSTRAINT", "CHECK", "INDEX", "KEY"].includes(next)) actions.push("drop_constraint");
+    else if (word === "DROP" && next) actions.push("drop_column");
+    else if (word === "MODIFY") actions.push("alter_column_type");
+    else if (word === "CHANGE") {
+      actions.push("alter_column_type", "rename");
+    } else if (word === "RENAME") actions.push("rename");
+    else if (word === "SET" && next === "DEFAULT") actions.push("set_default");
+    else if (["DISABLE", "ENABLE", "DISCARD", "IMPORT", "CONVERT", "FORCE"].includes(word)) actions.push("other");
+  }
+  if (hasWord(toks, "CASCADE")) actions.push("cascade");
+  return struct("alter", actions, read ? [read.table] : [], "table");
+}
+
+function onTable(toks: Tok[], from: number): TableName | null {
+  for (let i = from; i < toks.length; i += 1) {
+    if (wordAt(toks, i) !== "ON") continue;
+    const read = readQual(toks, i + 1);
+    if (read) return read.table;
+  }
+  return null;
+}
+
+/** Statements that are not single-table INSERT, UPDATE or DELETE. Null lets the DML parser continue. */
+function classifyMysql(toks: Tok[]): Analysis | null {
+  const first = wordAt(toks, 0);
+  if (first === "SELECT" || first === "WITH" || toks[0]?.t === "(") {
+    for (let i = 0; i < toks.length - 1; i += 1) {
+      if (wordAt(toks, i) === "INTO" && (wordAt(toks, i + 1) === "OUTFILE" || wordAt(toks, i + 1) === "DUMPFILE")) return lockOf("select_into_outfile");
+    }
+    return null;
+  }
+  if (first === "SET") {
+    const second = wordAt(toks, 1);
+    if (["NAMES", "CHARSET", "AUTOCOMMIT", "TIME_ZONE", "CHARACTER", "TRANSACTION"].includes(second)) return { kind: "session" };
+    if (second === "ROLE") return lockOf("set_role");
+    return lockOf("session_variable");
+  }
+  if (["USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SHOW", "DESCRIBE", "DESC"].includes(first)) return { kind: "session" };
+  if (first === "LOCK") return lockOf("lock_table");
+  if (first === "LOAD") return lockOf("load_data");
+  if (first === "TRUNCATE") {
+    let i = wordAt(toks, 1) === "TABLE" ? 2 : 1;
+    const read = readQual(toks, i);
+    return struct("truncate", hasWord(toks, "CASCADE") ? ["truncate", "cascade"] : ["truncate"], read ? [read.table] : [], "table");
+  }
+  if (first === "REPLACE" || first === "MERGE") {
+    let i = 1;
+    while (["LOW_PRIORITY", "DELAYED", "INTO"].includes(wordAt(toks, i))) i += 1;
+    const read = readQual(toks, i);
+    return struct("merge_replace", [first === "MERGE" ? "merge" : "replace"], read ? [read.table] : [], "table");
+  }
+  if (first === "DO") return struct("routine", ["do"], [], "global");
+  if (first === "CALL") return struct("routine", ["call"], [], "global");
+  if (first === "GRANT" || first === "REVOKE") {
+    const actions = [first === "GRANT" ? "grant" : "revoke"];
+    if (hasWord(toks, "ALL")) actions.push("grant_all");
+    if (first === "GRANT" && toks.some((tok) => tok.t === "word" && ["PUBLIC", "ANON", "AUTHENTICATED"].includes(tok.up))) actions.push("grant_public");
+    let target: TableName | null = null;
+    for (let i = 0; i < toks.length; i += 1) {
+      if (wordAt(toks, i) !== "ON") continue;
+      let j = i + 1;
+      if (["TABLE", "SCHEMA", "DATABASE"].includes(wordAt(toks, j))) j += 1;
+      target = readQual(toks, j)?.table ?? null;
+      break;
+    }
+    const schemaGrant = hasWord(toks, "SCHEMA") || hasWord(toks, "DATABASE");
+    return struct("grant_revoke", actions, target ? [target] : [], schemaGrant || !target ? "global" : "table");
+  }
+  if (first !== "CREATE" && first !== "ALTER" && first !== "DROP") return null;
+
+  let i = 1;
+  while (["OR", "REPLACE", "TEMPORARY", "TEMP", "UNIQUE", "FULLTEXT", "SPATIAL", "ONLINE", "OFFLINE", "DEFINER"].includes(wordAt(toks, i))) {
+    i += wordAt(toks, i) === "OR" && wordAt(toks, i + 1) === "REPLACE" ? 2 : 1;
+  }
+  const kind = wordAt(toks, i);
+  const cascade = hasWord(toks, "CASCADE") ? ["cascade"] : [];
+  const nameAt = skipIfExists(toks, i + 1);
+  const security = (() => {
+    for (let n = 0; n < toks.length - 2; n += 1) {
+      if (wordAt(toks, n) === "SQL" && wordAt(toks, n + 1) === "SECURITY" && wordAt(toks, n + 2) === "DEFINER") return true;
+    }
+    return false;
+  })();
+
+  if (kind === "TABLE" && first === "ALTER") return alterTable(toks, nameAt);
+  if (kind === "TABLE" && first === "CREATE") {
+    const read = readQual(toks, nameAt);
+    return struct("create", ["table"], read ? [read.table] : [], "table");
+  }
+  if (kind === "TABLE" && first === "DROP") {
+    const targets: TableName[] = [];
+    let j = nameAt;
+    while (j < toks.length) {
+      const read = readQual(toks, j);
+      if (!read) break;
+      targets.push(read.table);
+      j = read.i;
+      if (toks[j]?.t !== ",") break;
+      j += 1;
+    }
+    return struct("drop", ["table", ...cascade], targets, "table");
+  }
+  if (kind === "INDEX" && first === "CREATE") {
+    const rel = onTable(toks, nameAt);
+    return struct("create", ["index"], rel ? [rel] : [], rel ? "table" : "global");
+  }
+  if (kind === "INDEX" && first === "DROP") {
+    const rel = onTable(toks, nameAt);
+    return struct("drop", ["index", ...cascade], rel ? [rel] : [], rel ? "table" : "schema");
+  }
+  if (kind === "VIEW") {
+    const read = readQual(toks, nameAt);
+    const op = first === "CREATE" ? "create" : "drop";
+    if (first === "ALTER") return struct("alter", ["other"], read ? [read.table] : [], "table");
+    return struct(op, [first === "CREATE" ? "view" : "view", ...cascade], read ? [read.table] : [], "table");
+  }
+  if (kind === "SEQUENCE" && first === "CREATE") {
+    const read = readQual(toks, nameAt);
+    return struct("create", ["sequence"], read ? [read.table] : [], "schema");
+  }
+  if (kind === "DATABASE" || kind === "SCHEMA") {
+    if (first === "DROP") return struct("drop", ["database", ...cascade], [], "global");
+    if (first === "CREATE") return struct("create", ["database"], [], "global");
+    return struct("alter", ["other"], [], "global");
+  }
+  if (kind === "POLICY") {
+    const action = first === "CREATE" ? "create" : first === "ALTER" ? "alter" : "drop";
+    const rel = onTable(toks, nameAt);
+    return struct("rls_policy", [action], rel ? [rel] : [], rel ? "table" : "global");
+  }
+  if (kind === "FUNCTION" || kind === "PROCEDURE" || kind === "TRIGGER") {
+    const verb = first === "CREATE" ? "create" : first === "ALTER" ? "alter" : "drop";
+    const noun = kind === "FUNCTION" ? "function" : kind === "PROCEDURE" ? "procedure" : "trigger";
+    const actions = [`${verb}_${noun}`, ...cascade];
+    if (security) actions.push("security_definer");
+    const rel = kind === "TRIGGER" ? onTable(toks, nameAt) : null;
+    return struct("routine", actions, rel ? [rel] : [], rel ? "table" : "global");
+  }
+  if (kind === "USER" || kind === "ROLE") {
+    const noun = kind === "USER" ? "user" : "role";
+    const verb = first === "CREATE" ? "create" : first === "ALTER" ? "alter" : "drop";
+    const actions = [`${verb}_${noun}`];
+    if (hasWord(toks, "SUPER") || hasWord(toks, "SUPERUSER")) actions.push("superuser");
+    return struct("grant_revoke", actions, [], "global");
+  }
+  if (kind === "EXTENSION") return lockOf("create_extension");
+  if (first === "ALTER") return struct("alter", ["other"], [], "global");
+  if (first === "DROP") return struct("drop", ["other", ...cascade], [], "global");
+  return struct("create", ["other"], [], "global");
+}
+
 /** Reads one MySQL/MariaDB statement and classifies it. */
 export function analyzeMysql(sql: string, params: unknown[]): Analysis {
   const toks = tokenize(sql);
@@ -729,6 +941,8 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
   if (used > params.length) deny("missing_param", `The SQL uses ${used} ? parameters and ${params.length} were sent.`);
 
   const first = toks[0].t === "word" ? toks[0].up : "";
+  const classified = classifyMysql(toks);
+  if (classified) return classified;
   if (first === "SELECT" || first === "WITH" || toks[0].t === "(") {
     try {
       const probe = new Parser([{ t: "(", v: "(", up: "(", tight: false, param: -1 }, ...toks, { t: ")", v: ")", up: ")", tight: true, param: -1 }], { schema: null, name: "" }, () => null);
@@ -739,19 +953,7 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
       return { kind: "other", statement: "SELECT" };
     }
   }
-  if (["SET", "USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SHOW", "DESCRIBE", "DESC"].includes(first)) {
-    return { kind: "session" };
-  }
-  if (first === "TRUNCATE") {
-    let i = 1;
-    if (toks[i]?.up === "TABLE") i += 1;
-    const p = new Parser(toks, { schema: null, name: "" }, () => null);
-    p.i = i;
-    const target = tableName(p.name());
-    if (!p.done()) deny("parse_error", "TRUNCATE accepts a single table.");
-    return { kind: "truncate", targets: [target] };
-  }
-  if (!["INSERT", "REPLACE", "UPDATE", "DELETE"].includes(first)) return { kind: "other", statement: first || "SQL" };
+  if (!["INSERT", "UPDATE", "DELETE"].includes(first)) return { kind: "other", statement: first || "SQL" };
 
   let alias: string | null = null;
   const holder: { table: TableName } = { table: { schema: null, name: "" } };

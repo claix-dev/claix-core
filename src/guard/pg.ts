@@ -3,7 +3,7 @@
 // run. Every node, operator and function must be on an allowlist. The rows the
 // statement touches are rebuilt as a SELECT AST and printed with the same library.
 import { PgParser } from "@supabase/pg-parser";
-import type { GuardOperation } from "./policy.ts";
+import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, MAX_INSERT_ROWS, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
 
 type Node = Record<string, unknown>;
@@ -256,6 +256,273 @@ function unqualifiedRefs(statement: unknown): string[] {
   return [...refs].filter((name) => !ctes.has(name));
 }
 
+function unique(actions: string[]): string[] {
+  return [...new Set(actions)];
+}
+
+function relName(relation: unknown): TableName | null {
+  if (!isObj(relation) || typeof relation.relname !== "string" || !relation.relname) return null;
+  return tableOf(relation);
+}
+
+function constText(node: unknown): string | null {
+  const c = inner(node, "A_Const");
+  if (!c) return null;
+  if (typeof c.sval === "string") return c.sval;
+  if (isObj(c.sval) && typeof c.sval.sval === "string") return c.sval.sval;
+  return null;
+}
+
+function boolArg(node: unknown): boolean | null {
+  const b = inner(node, "Boolean");
+  return b && typeof b.boolval === "boolean" ? b.boolval : null;
+}
+
+function objectNames(obj: unknown): string[] {
+  const list = inner(obj, "List");
+  if (list && Array.isArray(list.items)) return strings(list.items);
+  const direct = sval(obj);
+  if (direct) return [direct];
+  const typeName = inner(obj, "TypeName");
+  if (typeName) return strings(typeName.names).filter((name) => name !== "pg_catalog");
+  const withArgs = inner(obj, "ObjectWithArgs");
+  if (withArgs) return strings(withArgs.objname);
+  return [];
+}
+
+function tableFromParts(parts: string[]): TableName | null {
+  if (parts.length === 0) return null;
+  if (parts.length === 1) return { schema: null, name: parts[0] };
+  return { schema: parts[parts.length - 2], name: parts[parts.length - 1] };
+}
+
+function structural(
+  operation: StructuralOperation,
+  actions: string[],
+  targets: TableName[],
+  scope: "table" | "schema" | "global",
+): Analysis {
+  const clean = targets.filter((target) => target.name);
+  return {
+    kind: "structural",
+    operation,
+    actions: unique(actions.length ? actions : ["other"]),
+    targets: clean,
+    scope: scope === "table" && clean.length === 0 ? "global" : scope,
+  };
+}
+
+const lock = (action: string): Analysis => ({ kind: "lock", action });
+
+const ALTER_ACTION: Record<string, string> = {
+  AT_AddColumn: "add_column",
+  AT_AddColumnRecurse: "add_column",
+  AT_AddConstraint: "add_constraint",
+  AT_AddConstraintRecurse: "add_constraint",
+  AT_ReAddConstraint: "add_constraint",
+  AT_DropColumn: "drop_column",
+  AT_DropColumnRecurse: "drop_column",
+  AT_AlterColumnType: "alter_column_type",
+  AT_DropConstraint: "drop_constraint",
+  AT_DropConstraintRecurse: "drop_constraint",
+  AT_EnableRowSecurity: "enable_rls",
+  AT_ForceRowSecurity: "force_rls",
+  AT_DisableRowSecurity: "disable_rls",
+  AT_NoForceRowSecurity: "no_force_rls",
+};
+
+function alterActions(body: Node): string[] {
+  const cmds = Array.isArray(body.cmds) ? body.cmds : [];
+  const actions: string[] = [];
+  for (const item of cmds) {
+    const cmd = inner(item, "AlterTableCmd");
+    if (!cmd) {
+      actions.push("other");
+      continue;
+    }
+    const subtype = String(cmd.subtype ?? "");
+    if (subtype === "AT_ColumnDefault") actions.push(cmd.def == null ? "drop_default" : "set_default");
+    else actions.push(ALTER_ACTION[subtype] ?? "other");
+    if (cmd.behavior === "DROP_CASCADE") actions.push("cascade");
+  }
+  return actions.length ? actions : ["other"];
+}
+
+function roleActions(base: string, options: unknown): string[] {
+  const actions = [base];
+  if (!Array.isArray(options)) return actions;
+  for (const item of options) {
+    const def = inner(item, "DefElem");
+    if (!def) continue;
+    const name = String(def.defname ?? "").toLowerCase();
+    if ((name === "superuser" || name === "bypassrls") && boolArg(def.arg) !== false) actions.push(name);
+  }
+  return actions;
+}
+
+function securityDefiner(options: unknown): boolean {
+  if (!Array.isArray(options)) return false;
+  return options.some((item) => {
+    const def = inner(item, "DefElem");
+    return !!def && String(def.defname ?? "") === "security" && boolArg(def.arg) === true;
+  });
+}
+
+function grantActions(body: Node): string[] {
+  const granting = body.is_grant !== false;
+  const actions = [granting ? "grant" : "revoke"];
+  const privs = Array.isArray(body.privileges) ? body.privileges : null;
+  if (!privs || privs.length === 0) actions.push("grant_all");
+  else if (privs.some((item) => {
+    const priv = inner(item, "AccessPriv");
+    const name = typeof priv?.priv_name === "string" ? priv.priv_name.toLowerCase() : "";
+    return !name || name === "all";
+  })) actions.push("grant_all");
+  if (granting && Array.isArray(body.grantees) && body.grantees.some((item) => {
+    const role = inner(item, "RoleSpec");
+    const kind = String(role?.roletype ?? "");
+    const name = String(role?.rolename ?? "").toLowerCase();
+    return kind === "ROLESPEC_PUBLIC" || name === "public" || name === "anon" || name === "authenticated";
+  })) actions.push("grant_public");
+  return actions;
+}
+
+function dropTargets(objects: unknown, mode: "table" | "child"): TableName[] {
+  if (!Array.isArray(objects)) return [];
+  return objects.flatMap((item) => {
+    const parts = objectNames(item);
+    const target = tableFromParts(mode === "child" ? parts.slice(0, -1) : parts);
+    return target ? [target] : [];
+  });
+}
+
+/** DDL, routines and session locks. Null means the caller still has to read it as DML or unknown. */
+function classifyPg(tag: string, body: Node): Analysis | null {
+  if (tag === "TruncateStmt") {
+    const relations = Array.isArray(body.relations) ? body.relations : [];
+    const targets = relations.flatMap((rel) => {
+      const range = inner(rel, "RangeVar");
+      return range ? [tableOf(range)] : [];
+    });
+    const actions = body.behavior === "DROP_CASCADE" ? ["truncate", "cascade"] : ["truncate"];
+    return structural("truncate", actions, targets, "table");
+  }
+  if (tag === "AlterTableStmt") {
+    const target = relName(body.relation);
+    return structural("alter", alterActions(body), target ? [target] : [], "table");
+  }
+  if (tag === "RenameStmt") {
+    const target = relName(body.relation);
+    if (String(body.renameType ?? "") === "OBJECT_SCHEMA") {
+      const name = typeof body.subname === "string" ? body.subname : "";
+      return structural("alter", ["rename"], name ? [{ schema: null, name }] : [], "schema");
+    }
+    return structural("alter", ["rename"], target ? [target] : [], target ? "table" : "global");
+  }
+  if (tag === "DropdbStmt") return structural("drop", ["database"], [], "global");
+  if (tag === "DropStmt") {
+    const type = String(body.removeType ?? "");
+    const cascade = body.behavior === "DROP_CASCADE" ? ["cascade"] : [];
+    if (type === "OBJECT_TABLE") return structural("drop", ["table", ...cascade], dropTargets(body.objects, "table"), "table");
+    if (type === "OBJECT_VIEW" || type === "OBJECT_MATVIEW") return structural("drop", ["view", ...cascade], dropTargets(body.objects, "table"), "table");
+    if (type === "OBJECT_TYPE") return structural("drop", ["type", ...cascade], [], "schema");
+    if (type === "OBJECT_INDEX") return structural("drop", ["index", ...cascade], [], "schema");
+    if (type === "OBJECT_SCHEMA") {
+      const targets = (Array.isArray(body.objects) ? body.objects : []).flatMap((item) => {
+        const name = sval(item) ?? objectNames(item)[0];
+        return name ? [{ schema: null, name }] : [];
+      });
+      return structural("drop", ["schema", ...cascade], targets, "schema");
+    }
+    if (type === "OBJECT_POLICY") return structural("rls_policy", ["drop"], dropTargets(body.objects, "child"), "table");
+    if (type === "OBJECT_TRIGGER") return structural("routine", ["drop_trigger", ...cascade], dropTargets(body.objects, "child"), "table");
+    if (type === "OBJECT_FUNCTION") return structural("routine", ["drop_function", ...cascade], [], "global");
+    if (type === "OBJECT_PROCEDURE") return structural("routine", ["drop_procedure", ...cascade], [], "global");
+    return structural("drop", ["other", ...cascade], [], "global");
+  }
+  if (tag === "CreateStmt") {
+    const target = relName(body.relation);
+    return structural("create", ["table"], target ? [target] : [], "table");
+  }
+  if (tag === "IndexStmt") {
+    const target = relName(body.relation);
+    return structural("create", ["index"], target ? [target] : [], "table");
+  }
+  if (tag === "ViewStmt") {
+    const target = relName(body.view);
+    return structural("create", ["view"], target ? [target] : [], "table");
+  }
+  if (tag === "CreateSchemaStmt") {
+    const name = typeof body.schemaname === "string" ? body.schemaname : "";
+    return structural("create", ["schema"], name ? [{ schema: null, name }] : [], "schema");
+  }
+  if (tag === "CreateEnumStmt" || tag === "CreateRangeStmt" || tag === "CompositeTypeStmt" || tag === "CreateDomainStmt") {
+    return structural("create", ["type"], [], "schema");
+  }
+  if (tag === "CreateSeqStmt") {
+    const target = relName(body.sequence);
+    return structural("create", ["sequence"], target ? [target] : [], "schema");
+  }
+  if (tag === "CreatePolicyStmt") {
+    const target = relName(body.table);
+    return structural("rls_policy", ["create"], target ? [target] : [], "table");
+  }
+  if (tag === "AlterPolicyStmt") {
+    const target = relName(body.table);
+    return structural("rls_policy", ["alter"], target ? [target] : [], "table");
+  }
+  if (tag === "GrantStmt") {
+    const targets = (Array.isArray(body.objects) ? body.objects : []).flatMap((item) => {
+      const rel = inner(item, "RangeVar");
+      return rel ? [tableOf(rel)] : [];
+    });
+    return structural("grant_revoke", grantActions(body), targets, targets.length ? "table" : "global");
+  }
+  if (tag === "GrantRoleStmt") return structural("grant_revoke", [body.is_grant === false ? "revoke" : "grant"], [], "global");
+  if (tag === "CreateRoleStmt") {
+    return structural("grant_revoke", roleActions(body.stmt_type === "ROLESTMT_USER" ? "create_user" : "create_role", body.options), [], "global");
+  }
+  if (tag === "AlterRoleStmt") {
+    return structural("grant_revoke", roleActions("alter_role", body.options), [], "global");
+  }
+  if (tag === "DropRoleStmt") return structural("grant_revoke", ["drop_role"], [], "global");
+  if (tag === "MergeStmt") {
+    const target = relName(body.relation);
+    return structural("merge_replace", ["merge"], target ? [target] : [], "table");
+  }
+  if (tag === "DoStmt") return structural("routine", ["do"], [], "global");
+  if (tag === "CallStmt") return structural("routine", ["call"], [], "global");
+  if (tag === "CreateFunctionStmt") {
+    const actions = [body.is_procedure === true ? "create_procedure" : "create_function"];
+    if (securityDefiner(body.options)) actions.push("security_definer");
+    return structural("routine", actions, [], "global");
+  }
+  if (tag === "AlterFunctionStmt") {
+    const actions = [body.objtype === "OBJECT_PROCEDURE" ? "alter_procedure" : "alter_function"];
+    if (securityDefiner(body.actions)) actions.push("security_definer");
+    return structural("routine", actions, [], "global");
+  }
+  if (tag === "CreateTrigStmt") {
+    const target = relName(body.relation);
+    return structural("routine", ["create_trigger"], target ? [target] : [], "table");
+  }
+  if (tag === "VariableSetStmt") {
+    const name = String(body.name ?? "").toLowerCase();
+    if (name === "session_replication_role") return lock("session_replication_role");
+    if (name === "role" || name === "session_authorization") return lock("set_role");
+    if (name === "search_path") return lock("search_path");
+    if (name === "row_security") {
+      const args = Array.isArray(body.args) ? body.args : [];
+      if (constText(args[0])?.toLowerCase() !== "on") return lock("row_security_off");
+    }
+    return { kind: "session" };
+  }
+  if (tag === "LockStmt") return lock("lock_table");
+  if (tag === "CreateExtensionStmt") return lock("create_extension");
+  if (tag === "CopyStmt") return lock(body.is_program === true ? "copy_program" : "copy_file");
+  return null;
+}
+
 /** Reads the one statement and classifies it. DML comes back with a plan the row builder understands. */
 export async function analyzePg(sql: string, params: unknown[]): Promise<Analysis> {
   const statements = await parsePg(sql);
@@ -267,6 +534,10 @@ export async function analyzePg(sql: string, params: unknown[]): Promise<Analysi
   const state: Walk = { params: params.length, skip: new Set() };
 
   if (tag === "SelectStmt") {
+    if (body.intoClause) {
+      const into = isObj(body.intoClause) ? relName((body.intoClause as Node).rel) : null;
+      return structural("create", ["table"], into ? [into] : [], "table");
+    }
     try {
       walk(statement, state);
       return { kind: "read" };
@@ -274,11 +545,9 @@ export async function analyzePg(sql: string, params: unknown[]): Promise<Analysi
       return { kind: "other", statement: "SELECT" };
     }
   }
-  if (tag === "TransactionStmt" || tag === "VariableSetStmt" || tag === "VariableShowStmt") return { kind: "session" };
-  if (tag === "TruncateStmt") {
-    const relations = Array.isArray(body.relations) ? body.relations : [];
-    return { kind: "truncate", targets: relations.map((rel) => tableOf(inner(rel, "RangeVar") ?? {})) };
-  }
+  const classified = classifyPg(tag, body);
+  if (classified) return classified;
+  if (tag === "TransactionStmt" || tag === "VariableShowStmt") return { kind: "session" };
   if (tag !== "InsertStmt" && tag !== "UpdateStmt" && tag !== "DeleteStmt") {
     return { kind: "other", statement: tag.replace(/Stmt$/, "").toUpperCase() };
   }
@@ -365,7 +634,7 @@ export async function analyzePg(sql: string, params: unknown[]): Promise<Analysi
     where: isObj(body.whereClause) ? body.whereClause as Node : null,
     withClause,
   };
-  return { kind: "dml", operation: "delete" as GuardOperation, target, conflictUpdate: false, replace: false, plan, refs: unqualifiedRefs(statement) };
+  return { kind: "dml", operation: "delete", target, conflictUpdate: false, replace: false, plan, refs: unqualifiedRefs(statement) };
 }
 
 const str = (value: string) => ({ String: { sval: value } });

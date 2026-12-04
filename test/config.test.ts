@@ -35,11 +35,11 @@ test("quickstart guards load and unqualified tables resolve to the default schem
   const config = loadConfig(QUICKSTART);
   assert.deepEqual(config.guards.map((guard) => guard.name), ["orders-delete", "orders-insert", "orders-update"]);
   const insert = config.guards.find((guard) => guard.name === "orders-insert")!;
-  assert.deepEqual(insert.rules.map((rule) => rule.id), ["orders-insert#max-amount", "orders-insert#blocked-customer"]);
+  assert.deepEqual(insert.rules.map((rule) => rule.id), ["orders-insert#routine-order"]);
   assert.deepEqual(insert.rules[0].rule.applies_to, ["public.orders"]);
-  assert.equal((insert.rules[1].rule.deny_when as any).from.table, "public.customers");
+  assert.equal((insert.rules[0].rule.deny_when as any).args[1].arg.from.table, "public.customers");
   assert.equal(insert.rules[0].rule.explanation, insert.rules[0].rule.title);
-  assert.equal(insert.rules[0].rule.effect, "deny");
+  assert.equal(insert.rules[0].rule.effect, "allow");
 
   const mysql = loadConfig(QUICKSTART, "shop");
   assert.deepEqual(mysql.guards[0].rules[0].rule.applies_to, ["shop.orders"]);
@@ -75,6 +75,73 @@ test("disabled guards may be empty, disabled rules are skipped", () => {
   const config = loadConfig(dir);
   assert.equal(config.guards.find((guard) => guard.name === "off")?.enabled, false);
   assert.deepEqual(config.guards.find((guard) => guard.name === "partial")?.rules.map((rule) => rule.id), ["partial#1"]);
+});
+
+test("allow_when and when are YAML aliases for permissions", () => {
+  const permitDir = configWith({
+    "guards/permit.yaml": `operation: insert\nrules:
+  - title: Small orders
+    applies_to: orders
+    allow_when: { op: lte, left: { op: col, row: new, column: amount }, right: { op: lit, type: number, value: "10" } }
+    deny_message: Too big.`,
+    "guards/short.yaml": `operation: insert\nrules:
+  - title: Tiny
+    applies_to: orders
+    when: { op: lte, left: { op: col, row: new, column: amount }, right: { op: lit, type: number, value: "5" } }
+    deny_message: Nope.`,
+  });
+  const good = loadConfig(permitDir);
+  assert.equal(good.guards.find((g) => g.name === "permit")?.rules[0].rule.effect, "allow");
+  assert.equal(good.guards.find((g) => g.name === "short")?.rules[0].rule.effect, "allow");
+  const badDir = configWith({
+    "guards/both.yaml": `operation: insert\nrules:
+  - title: Bad
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_when: { op: lit, type: boolean, value: false }
+    deny_message: Nope.`,
+  });
+  assert.match(issuesOf(badDir).join("\n"), /both\.yaml:.*only one/i);
+});
+
+test("structural guards are written by hand as applies_to plus actions", () => {
+  const dir = configWith({
+    "guards/schema-changes.yaml": `operation: alter
+rules:
+  - title: Agents may add columns to orders
+    applies_to: orders
+    actions: [add_column, add_constraint]
+  - title: Renames need a person
+    applies_to: orders
+    actions: [rename]
+    needs_approval_message: A person must approve renames.`,
+    "guards/no-drops.yaml": `operation: drop
+rules:
+  - title: Never drop orders
+    applies_to: orders
+    effect: deny
+    deny_message: Orders is never dropped.`,
+  });
+  const config = loadConfig(dir);
+  const alter = config.guards.find((guard) => guard.name === "schema-changes")!;
+  assert.equal(alter.operation, "alter");
+  assert.deepEqual(alter.rules[0].rule.actions, ["add_column", "add_constraint"]);
+  assert.equal(alter.rules[0].rule.effect, "allow");
+  assert.deepEqual(alter.rules[0].rule.deny_when, { op: "lit", type: "boolean", value: true });
+  assert.deepEqual(alter.rules[1].rule.needs_approval_when, { op: "lit", type: "boolean", value: true });
+  assert.equal(config.guards.find((guard) => guard.name === "no-drops")!.rules[0].rule.effect, "deny");
+});
+
+test("structural guard mistakes are reported clearly", () => {
+  const dir = configWith({
+    "guards/typo-action.yaml": "operation: drop\nrules:\n  - title: x\n    applies_to: orders\n    actions: [tabel]",
+    "guards/row-condition.yaml": `operation: alter\nrules:\n  - title: x\n    applies_to: orders\n    allow_when: { op: gt, left: { op: col, row: new, column: amount }, right: { op: lit, type: number, value: "1" } }`,
+    "guards/actions-on-dml.yaml": `operation: insert\nrules:${RULE}\n    actions: [table]`,
+  });
+  const issues = issuesOf(dir).join("\n");
+  assert.match(issues, /typo-action\.yaml: .*unknown drop action "tabel"/);
+  assert.match(issues, /row-condition\.yaml: .*no row values/);
+  assert.match(issues, /actions-on-dml\.yaml: .*actions only apply to structural/);
 });
 
 test("duplicate rule ids and names across extensions are rejected", () => {

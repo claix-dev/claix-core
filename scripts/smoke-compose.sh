@@ -9,7 +9,7 @@ curl -fsS "$BASE/health" | grep -q '"ok":true'
 curl -fsS "$BASE/status" "${auth[@]}" | grep -q '"version"'
 
 check() { curl -fsS "$BASE/check-sql" "${auth[@]}" -d "{\"sql\":\"$1\"}"; }
-check "delete from orders" | grep -q rule_denied
+check "delete from orders" | grep -q not_permitted
 check "delete from orders where id = 2" | grep -q '"allowed":true'
 
 ask() { curl -fsS "$BASE/retrieve/$1" "${auth[@]}" -d "$2"; }

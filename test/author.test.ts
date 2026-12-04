@@ -65,6 +65,8 @@ test("author: a new guard is checked, retried once when a rule does not fit, and
   const file = YAML.parse(readFileSync(path.join(dir, "guards", "small-orders.yaml"), "utf8"));
   assert.equal(file.operation, "insert");
   assert.equal(file.rules[0].effect, "allow");
+  assert.ok(file.rules[0].allow_when, "saved YAML uses allow_when, not deny_when");
+  assert.equal(file.rules[0].deny_when, undefined);
   assert.equal(file.rules[0].id, "small-orders-up-to-500");
   assert.ok(ctx.config.guards.some((guard) => guard.name === "small-orders"), "the running config picked it up");
 });

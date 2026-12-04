@@ -1,4 +1,5 @@
-import type { ColumnType, GuardOperation } from "./policy.ts";
+import type { ColumnType } from "./policy.ts";
+import type { DmlOperation, StructuralOperation } from "./statements.ts";
 
 export type Dialect = "postgres" | "mysql";
 
@@ -31,7 +32,7 @@ export type LiveTable = {
 export type Analysis =
   | {
     kind: "dml";
-    operation: GuardOperation;
+    operation: DmlOperation;
     target: TableName;
     conflictUpdate: boolean;
     replace: boolean;
@@ -41,7 +42,17 @@ export type Analysis =
   }
   | { kind: "read" }
   | { kind: "session" }
-  | { kind: "truncate"; targets: TableName[] }
+  /** DDL and disguised writes. Allowed only when a rule covers every action on every target. */
+  | {
+    kind: "structural";
+    operation: StructuralOperation;
+    actions: string[];
+    targets: TableName[];
+    /** table: match schema.table rules. schema and global match only a "*" rule. */
+    scope: "table" | "schema" | "global";
+  }
+  /** Session or server operations that stay denied whenever the connection has any guard. */
+  | { kind: "lock"; action: string }
   | { kind: "other"; statement: string };
 
 /**

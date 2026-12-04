@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { apiKeyOf } from "../src/server.ts";
-import { API_KEY, testApp } from "./helpers.ts";
+import { API_KEY, QUICKSTART, testApp } from "./helpers.ts";
 
 test("health needs no key and leaks nothing", async () => {
   const { call } = testApp();
@@ -56,12 +57,12 @@ test("bad bodies get clear errors", async () => {
   assert.equal((await call("GET", "/nope")).status, 404);
 });
 
-test("without guards every write is allowed and no database is needed", async () => {
+test("without guards every write is denied by default and no database is needed", async () => {
   const { call } = testApp({}, path.join(import.meta.dirname, "no-config-here"));
   const res = await call("POST", "/check-sql", { sql: "delete from orders" });
   assert.equal(res.status, 200);
-  assert.equal(res.body.allowed, true);
-  assert.equal(res.body.code, "no_matching_guard");
+  assert.equal(res.body.allowed, false);
+  assert.equal(res.body.code, "no_guards");
   assert.equal((await call("POST", "/check-sql", { sql: "drop table orders" })).body.code, "no_guards");
   assert.match(res.body.decision_id, /^[0-9a-f-]{36}$/);
 });
@@ -77,6 +78,38 @@ test("a guarded write without a database is denied, never allowed", async () => 
   const trace = readFileSync(path.join(dataDir, "traces.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(trace.at(-1).id, res.body.decision_id);
   assert.ok(!JSON.stringify(trace).includes("delete from"), "traces never contain SQL");
+});
+
+test("coding-agent statements are denied unless a structural guard permits them", async () => {
+  const { call } = testApp();
+  for (const sql of ["drop table orders", "alter table orders disable row level security", "grant all on orders to public", "create function f() returns int language sql as $$ select 1 $$"]) {
+    const res = await call("POST", "/check-sql", { sql });
+    assert.equal(res.body.allowed, false, sql);
+    assert.equal(res.body.code, "not_permitted", `${sql}: ${res.body.reason}`);
+  }
+  assert.equal((await call("POST", "/check-sql", { sql: "truncate orders" })).body.code, "truncate_guarded", "orders has a DELETE guard");
+  const lock = await call("POST", "/check-sql", { sql: "set role postgres" });
+  assert.equal(lock.body.code, "session_system");
+  assert.equal(lock.body.operation, "session_system");
+});
+
+test("a hand-written structural guard opens exactly what it names", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-structural-"));
+  cpSync(QUICKSTART, dir, { recursive: true });
+  writeFileSync(path.join(dir, "guards", "orders-schema.yaml"), [
+    "operation: alter",
+    "rules:",
+    "  - title: Add columns to orders",
+    "    applies_to: orders",
+    "    actions: [add_column]",
+    "",
+  ].join("\n"));
+  const { call } = testApp({}, dir);
+  return (async () => {
+    assert.equal((await call("POST", "/check-sql", { sql: "alter table orders add column note text" })).body.allowed, true);
+    assert.equal((await call("POST", "/check-sql", { sql: "alter table orders drop column status" })).body.code, "not_permitted");
+    assert.equal((await call("POST", "/check-sql", { sql: "alter table customers add column note text" })).body.code, "not_permitted");
+  })();
 });
 
 test("reads and session statements are allowed without touching the database", async () => {

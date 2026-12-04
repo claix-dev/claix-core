@@ -1,4 +1,4 @@
-// POST /check-sql: is this proposed write allowed by the configured guards?
+// POST /check-sql: is this proposed statement (a write, DDL, grant or routine) allowed by the configured guards?
 // Deterministic. No model is called, even when USER_LLM_KEY is set. Claix never
 // executes the statement; it only reads the rows the statement would touch.
 import { activeRules } from "../config/guards.ts";

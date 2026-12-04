@@ -3,6 +3,8 @@
 import { z } from "zod";
 import type { StoredRule } from "../guard/check.ts";
 import { GUARD_OPERATIONS, type GuardOperation, type PolicyRule } from "../guard/policy.ts";
+import { resolveRuleConditionFields, TRUE_LIT } from "../guard/rule-fields.ts";
+import { ACTIONS, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
 import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
 
 export const MAX_RULES_PER_GUARD = 20;
@@ -21,7 +23,10 @@ const ruleSchema = z.object({
   title: z.string().trim().min(1).max(120),
   explanation: z.string().trim().min(1).max(1000).optional(),
   applies_to: z.union([z.string().min(1).max(129), z.array(z.string().min(1).max(129)).min(1).max(50)]),
-  deny_when: z.record(z.string(), z.unknown()),
+  deny_when: z.record(z.string(), z.unknown()).optional(),
+  allow_when: z.record(z.string(), z.unknown()).optional(),
+  when: z.record(z.string(), z.unknown()).optional(),
+  actions: z.array(z.string().trim().min(1).max(40)).max(20).nullable().optional(),
   effect: z.enum(["allow", "deny"]).optional(),
   on_unknown: z.enum(["deny", "allow"]).optional(),
   deny_message: z.string().trim().min(1).max(300).optional(),
@@ -69,14 +74,18 @@ function qualifyExpr(node: unknown, schema: string): unknown {
  * Fills the fields a hand-written rule may omit, so the stored rule has the full PolicyRule shape.
  * defaultSchema is `public` on PostgreSQL and the database name on MySQL/MariaDB.
  */
-export function completeRule(raw: z.infer<typeof ruleSchema>, defaultSchema: string): PolicyRule {
+export function completeRule(
+  raw: Omit<z.infer<typeof ruleSchema>, "deny_when"> & { deny_when: unknown; effect: "allow" | "deny" },
+  defaultSchema: string,
+): PolicyRule {
   const approval = raw.needs_approval_when ? qualifyExpr(raw.needs_approval_when, defaultSchema) : null;
   return {
+    actions: raw.actions?.map((action) => action.toLowerCase()) ?? null,
     title: raw.title,
     explanation: raw.explanation ?? raw.title,
     applies_to: (Array.isArray(raw.applies_to) ? raw.applies_to : [raw.applies_to]).map((name) => qualify(name, defaultSchema)),
     deny_when: qualifyExpr(raw.deny_when, defaultSchema) as PolicyRule["deny_when"],
-    effect: raw.effect ?? "deny",
+    effect: raw.effect,
     on_unknown: raw.on_unknown ?? "deny",
     deny_message: raw.deny_message ?? raw.title,
     needs_approval_when: approval as PolicyRule["needs_approval_when"],
@@ -84,6 +93,31 @@ export function completeRule(raw: z.infer<typeof ruleSchema>, defaultSchema: str
     examples: { denied: raw.examples?.denied ?? [], allowed: raw.examples?.allowed ?? [] },
     source_text: raw.source_text ?? null,
   };
+}
+
+const isTrueLit = (value: unknown) => isRecord(value) && value.op === "lit" && value.type === "boolean" && value.value === true;
+
+/** Structural rules have no row values: the permission is applies_to plus actions. */
+function structuralIssue(
+  operation: StructuralOperation,
+  actions: string[] | null | undefined,
+  condition: unknown,
+  raw: { needs_approval_when?: unknown },
+): string | null {
+  if (!isTrueLit(condition)) return `${operation} statements have no row values. Omit allow_when / deny_when, or set it to { op: lit, type: boolean, value: true }.`;
+  if (raw.needs_approval_when != null && !isTrueLit(raw.needs_approval_when)) {
+    return `needs_approval_when on ${operation} must be omitted (needs_approval_message alone is enough) or { op: lit, type: boolean, value: true }.`;
+  }
+  if (actions == null) return null;
+  const list = actions.map((action) => action.toLowerCase());
+  if (list.length === 0) return "actions must list at least one action, or be omitted to cover the standard set.";
+  if (new Set(list).size !== list.length) return "actions repeats an action.";
+  const unknown = list.find((action) => !knownAction(operation, action));
+  if (unknown) {
+    const set = ACTIONS[operation];
+    return `unknown ${operation} action "${unknown}". Standard: ${set.standard.join(", ") || "none"}. Explicit: ${set.explicit.join(", ") || "none"}.`;
+  }
+  return null;
 }
 
 export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], defaultSchema: string): GuardConfig[] {
@@ -111,6 +145,25 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         return;
       }
       if (rule.data.enabled === false) return;
+      const operation = parsed.data.operation;
+      const structural = isStructural(operation);
+      const condition = resolveRuleConditionFields(rule.data, structural);
+      if (!condition.ok) {
+        issues.push({ file: doc.file, message: `rules[${index}]: ${condition.message}` });
+        broken = true;
+        return;
+      }
+      const shape = structural ? structuralIssue(operation, rule.data.actions, condition.deny_when, rule.data) : rule.data.actions?.length
+        ? "actions only apply to structural operations (truncate, alter, drop, create, rls_policy, grant_revoke, merge_replace, routine)."
+        : null;
+      if (shape) {
+        issues.push({ file: doc.file, message: `rules[${index}]: ${shape}` });
+        broken = true;
+        return;
+      }
+      if (structural && rule.data.needs_approval_message && rule.data.needs_approval_when == null) {
+        rule.data.needs_approval_when = { ...TRUE_LIT };
+      }
       const id = rule.data.id ?? String(index + 1);
       if (ids.has(id)) {
         issues.push({ file: doc.file, message: `rules[${index}]: duplicate rule id "${id}".` });
@@ -129,7 +182,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         revision: 1,
         operation: parsed.data.operation,
         id: `${doc.name}#${id}`,
-        rule: completeRule(rule.data, defaultSchema),
+        rule: completeRule({ ...rule.data, deny_when: condition.deny_when, effect: condition.effect }, defaultSchema),
       });
     });
     if (broken) continue;

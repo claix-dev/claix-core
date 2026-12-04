@@ -1,20 +1,14 @@
 description: Deletes are rare, one at a time, and never touch paid orders.
 operation: delete
 rules:
-  - id: one-at-a-time
-    title: Delete one order at a time
+  - id: single-non-paid-delete
+    title: Delete one non-paid order at a time
     applies_to: orders
-    deny_when:
-      op: gt
-      left: { op: row_count }
-      right: { op: lit, type: number, value: "1" }
-    deny_message: Delete orders one at a time.
-
-  - id: keep-paid
-    title: Paid orders are never deleted
-    applies_to: orders
-    deny_when:
-      op: eq
-      left: { op: col, row: old, column: status }
-      right: { op: lit, type: text, value: paid }
-    deny_message: Paid orders cannot be deleted. Refund them instead.
+    effect: allow
+    on_unknown: deny
+    allow_when:
+      op: and
+      args:
+        - { op: lte, left: { op: row_count }, right: { op: lit, type: number, value: "1" } }
+        - { op: ne, left: { op: col, row: old, column: status }, right: { op: lit, type: text, value: paid } }
+    deny_message: Only single-row deletes of orders that are not paid are permitted.

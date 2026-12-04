@@ -1,7 +1,16 @@
 import { z } from "zod";
+import { resolveRuleConditionFields } from "./rule-fields.ts";
+import {
+  EXAMPLE_RE,
+  type GuardOperation,
+  GUARD_OPERATIONS,
+  isDml,
+  isStructural,
+  knownAction,
+  type StructuralOperation,
+} from "./statements.ts";
 
-export const GUARD_OPERATIONS = ["insert", "update", "delete"] as const;
-export type GuardOperation = (typeof GUARD_OPERATIONS)[number];
+export { EXAMPLE_RE, GUARD_OPERATIONS, isDml, isStructural, type GuardOperation, type StructuralOperation };
 
 export type ColumnType = "string" | "int" | "boolean" | "timestamp" | "array" | "numeric" | "json";
 export type SchemaColumn = { name: string; type: ColumnType; nullable: boolean; isPrimaryKey: boolean };
@@ -57,6 +66,11 @@ export type PolicyRule = {
   needs_approval_message?: string | null;
   examples: { denied: string[]; allowed: string[] };
   source_text: string | null;
+  /**
+   * Structural rules only. Null covers every standard action of the operation
+   * and none of the explicit ones (RLS off, CASCADE, GRANT ALL, SECURITY DEFINER, DO).
+   */
+  actions?: string[] | null;
 };
 
 export type RuleIssue = { path: string; code: string };
@@ -94,11 +108,12 @@ export function columnValueType(type: ColumnType): ValueType {
   }
 }
 
-/** Rows the statement exposes to deny_when for each operation. */
+/** Rows the statement exposes to deny_when for each operation. Structural statements have none. */
 export function rowsFor(operation: GuardOperation): RowRef[] {
   if (operation === "insert") return ["new"];
   if (operation === "delete") return ["old"];
-  return ["new", "old"];
+  if (operation === "update") return ["new", "old"];
+  return [];
 }
 
 type Scope = Map<string, string>;
@@ -458,7 +473,9 @@ function inferFn(
   return { type: sig.returns as ValueType, rowLevel };
 }
 
-const EXAMPLE_RE = { insert: /^\s*insert\b/i, update: /^\s*update\b/i, delete: /^\s*delete\b/i };
+function isTrueLit(value: unknown): boolean {
+  return isObject(value) && value.op === "lit" && value.type === "boolean" && value.value === true;
+}
 
 function exampleIssues(sql: string, operation: GuardOperation, path: string, issues: RuleIssue[]) {
   if (!EXAMPLE_RE[operation].test(sql)) issues.push({ path, code: `example_must_be_${operation}` });
@@ -471,6 +488,7 @@ const envelopeSchema = z.object({
   explanation: z.string().trim().min(1).max(1000),
   applies_to: z.array(z.string().min(1).max(129)).min(1).max(50),
   deny_when: z.unknown(),
+  actions: z.array(z.string().trim().min(1).max(40)).max(20).nullable().optional(),
   effect: z.enum(["allow", "deny"]).optional(),
   on_unknown: z.enum(["deny", "allow"]),
   deny_message: z.string().trim().min(1).max(300),
@@ -494,7 +512,22 @@ export function asPermission<T extends PolicyRule>(rule: T): T {
  */
 
 export function checkPolicyRule(raw: unknown, operation: GuardOperation, schema: PolicySchema): { rule: PolicyRule | null; issues: RuleIssue[] } {
-  const parsed = envelopeSchema.safeParse(raw);
+  let envelopeInput: unknown = raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const row = raw as Record<string, unknown>;
+    const condition = resolveRuleConditionFields({
+      deny_when: row.deny_when,
+      allow_when: row.allow_when,
+      when: row.when,
+      effect: row.effect as "allow" | "deny" | undefined,
+    }, isStructural(operation));
+    if (!condition.ok) {
+      return { rule: null, issues: [{ path: "condition", code: condition.message }] };
+    }
+    const { deny_when: _d, allow_when: _a, when: _w, ...rest } = row;
+    envelopeInput = { ...rest, deny_when: condition.deny_when, effect: condition.effect };
+  }
+  const parsed = envelopeSchema.safeParse(envelopeInput);
   if (!parsed.success) {
     return {
       rule: null,
@@ -518,7 +551,21 @@ export function checkPolicyRule(raw: unknown, operation: GuardOperation, schema:
   if ((approvalInput === null) !== (approvalMessage === null)) {
     issues.push({ path: "needs_approval_when", code: "needs_approval_incomplete" });
   }
-  if (issues.length === 0) {
+  const structural = isStructural(operation);
+  let actions: string[] | null = null;
+  if (!structural) {
+    if (envelope.actions && envelope.actions.length > 0) issues.push({ path: "actions", code: "actions_only_for_structural" });
+  } else {
+    actions = envelope.actions?.map((action) => action.toLowerCase()) ?? null;
+    if (actions && actions.length === 0) issues.push({ path: "actions", code: "empty_actions" });
+    if (actions && new Set(actions).size !== actions.length) issues.push({ path: "actions", code: "duplicate_actions" });
+    actions?.forEach((action, i) => {
+      if (!knownAction(operation as StructuralOperation, action)) issues.push({ path: `actions.${i}`, code: `unknown_action:${action}` });
+    });
+    if (!isTrueLit(envelope.deny_when)) issues.push({ path: "deny_when", code: "structural_permission_is_action_list" });
+    if (approvalInput !== null && !isTrueLit(approvalInput)) issues.push({ path: "needs_approval_when", code: "structural_approval_is_true" });
+  }
+  if (issues.length === 0 && !structural) {
     const ctx: Ctx = { operation, schema, targets, issues, nodes: 0, aliases: new Set() };
     const t = infer(envelope.deny_when, ctx, new Map(), "deny_when", 0, 0, false);
     if (t && t.type !== "boolean") issues.push({ path: "deny_when", code: "boolean_expected" });
@@ -535,6 +582,7 @@ export function checkPolicyRule(raw: unknown, operation: GuardOperation, schema:
       ...envelope,
       deny_when: envelope.deny_when as Expr,
       effect: envelope.effect ?? "deny",
+      actions,
       needs_approval_when: (approvalInput as Expr | null) ?? null,
       needs_approval_message: approvalMessage,
       source_text: envelope.source_text ?? null,

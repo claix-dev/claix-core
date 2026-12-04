@@ -37,7 +37,7 @@ export type CoreEnv = {
   dataDir: string;
   logLevel: LogLevel;
   traces: boolean;
-  /** allow: unwatched tables pass (hosted Claix default). deny: fail-closed firewall. */
+  /** Always deny. Kept so older configs that set CLAIX_GUARD_UNMATCHED still boot; it does not open a statement. */
   guardUnmatched: GuardUnmatched;
   db: DbSettings | null;
   /** Why db is null: missing or invalid CLAIX_DB_* variables. Empty when db is set. */
@@ -146,10 +146,9 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   if (!logLevel) issues.push(`CLAIX_LOG_LEVEL must be debug, info or warn (got "${level}").`);
 
   const traces = flag(source, "CLAIX_TRACES", true, issues);
-  const unmatchedRaw = value(source, "CLAIX_GUARD_UNMATCHED")?.toLowerCase() ?? "allow";
-  let guardUnmatched: GuardUnmatched = "allow";
-  if (unmatchedRaw === "deny") guardUnmatched = "deny";
-  else if (unmatchedRaw !== "allow") issues.push(`CLAIX_GUARD_UNMATCHED must be allow or deny (got "${unmatchedRaw}").`);
+  const unmatchedRaw = value(source, "CLAIX_GUARD_UNMATCHED")?.toLowerCase() ?? "deny";
+  if (unmatchedRaw !== "deny" && unmatchedRaw !== "allow") issues.push(`CLAIX_GUARD_UNMATCHED must be allow or deny (got "${unmatchedRaw}").`);
+  const guardUnmatched: GuardUnmatched = "deny";
 
   const ssrf: SsrfPolicy = {
     allowPrivate: flag(source, "CLAIX_ALLOW_PRIVATE_DB", true, issues),

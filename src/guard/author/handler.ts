@@ -15,7 +15,7 @@ import { type Catalog, clipUntrusted, readCatalog } from "../../db/catalog.ts";
 import { loadDataMap } from "../../datamap/document.ts";
 import { HttpError } from "../../http.ts";
 import { completeJson, extractJsonText, LlmError, requireLlm, type ResolvedLlm } from "../../llm.ts";
-import { asPermission, checkPolicyRule, GUARD_OPERATIONS, type GuardOperation, type PolicyRule, type RuleIssue } from "../policy.ts";
+import { asPermission, checkPolicyRule, GUARD_OPERATIONS, type GuardOperation, isStructural, type PolicyRule, type RuleIssue } from "../policy.ts";
 import { buildContext, policySchema, renderSchema, renderTableIndex, type SchemaContext, withNeighbours } from "./context.ts";
 import { editSystemPrompt, editUserPrompt, systemPrompt, tableSelectionPrompt, userPrompt } from "./prompt.ts";
 
@@ -53,8 +53,8 @@ export function parseAuthorRequest(raw: Record<string, unknown>): AuthorRequest 
   if (prompt.length < 5) throw new HttpError(400, "missing_prompt", "Send \"prompt\": what agents are allowed to do, in plain language (5 to 2000 characters).");
   const guard = raw.guard == null ? null : text(raw.guard, 40);
   const operation = raw.operation == null ? null : String(raw.operation).toLowerCase() as GuardOperation;
-  if (operation && !GUARD_OPERATIONS.includes(operation)) throw new HttpError(400, "invalid_operation", "\"operation\" must be insert, update or delete.");
-  if (!guard && !operation) throw new HttpError(400, "missing_operation", "Send \"operation\" (insert, update or delete) for a new guard, or \"guard\" to edit one.");
+  if (operation && !GUARD_OPERATIONS.includes(operation)) throw new HttpError(400, "invalid_operation", `"operation" must be one of ${GUARD_OPERATIONS.join(", ")}.`);
+  if (!guard && !operation) throw new HttpError(400, "missing_operation", `Send "operation" (${GUARD_OPERATIONS.join(", ")}) for a new guard, or "guard" to edit one.`);
   const name = raw.name == null ? null : text(raw.name, 40);
   if (name && !NAME_RE.test(name)) throw new HttpError(400, "invalid_name", "\"name\" must be 3-40 lowercase letters, digits and dashes.");
   const needsApproval = text(raw.needs_approval, 2000) || null;
@@ -141,17 +141,22 @@ function slug(value: string, max: number): string {
   return value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
 }
 
-function ruleDocument(rule: PolicyRule, id: string): Record<string, unknown> {
+function ruleDocument(rule: PolicyRule, id: string, operation: GuardOperation): Record<string, unknown> {
+  const structural = isStructural(operation);
   return {
     id,
     title: rule.title,
     explanation: rule.explanation,
     applies_to: rule.applies_to,
     effect: "allow",
-    deny_when: rule.deny_when,
+    ...(structural ? (rule.actions?.length ? { actions: rule.actions } : {}) : { allow_when: rule.deny_when }),
     on_unknown: rule.on_unknown,
     deny_message: rule.deny_message,
-    ...(rule.needs_approval_when && rule.needs_approval_message ? { needs_approval_when: rule.needs_approval_when, needs_approval_message: rule.needs_approval_message } : {}),
+    ...(rule.needs_approval_when && rule.needs_approval_message
+      ? structural
+        ? { needs_approval_message: rule.needs_approval_message }
+        : { needs_approval_when: rule.needs_approval_when, needs_approval_message: rule.needs_approval_message }
+      : {}),
     examples: rule.examples,
     ...(rule.source_text ? { source_text: rule.source_text } : {}),
   };
@@ -172,7 +177,7 @@ function guardDocument(input: {
     let id = /^[a-z0-9]/.test(base) ? base : `r-${base}`;
     for (let n = 2; used.has(id); n++) id = `${base.slice(0, 36)}-${n}`;
     used.add(id);
-    return ruleDocument(rule, id);
+    return ruleDocument(rule, id, input.operation);
   });
   return {
     ...(input.summary ? { description: input.summary.slice(0, 600) } : {}),

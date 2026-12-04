@@ -1,21 +1,19 @@
-description: Paid orders keep their amount; cancellations need a person.
+description: Updates must match an explicit permission; paid amounts are frozen; cancellations need a person.
 operation: update
 rules:
-  - id: paid-amount-frozen
-    title: The amount of a paid order never changes
+  - id: order-updates
+    title: Updates except changing a paid order amount
     applies_to: orders
-    deny_when:
-      op: and
-      args:
-        - { op: eq, left: { op: col, row: old, column: status }, right: { op: lit, type: text, value: paid } }
-        - { op: changed, column: amount }
-    deny_message: Paid orders keep their amount. Issue a refund instead.
-
-  - id: approve-cancellations
-    title: Cancelling an order needs approval
-    applies_to: orders
-    deny_when: { op: lit, type: boolean, value: false }
-    on_unknown: allow
+    effect: allow
+    on_unknown: deny
+    allow_when:
+      op: not
+      arg:
+        op: and
+        args:
+          - { op: eq, left: { op: col, row: old, column: status }, right: { op: lit, type: text, value: paid } }
+          - { op: changed, column: amount }
+    deny_message: Only updates that keep paid order amounts unchanged are permitted.
     needs_approval_when:
       op: and
       args:

@@ -51,7 +51,7 @@ function tools(ctx: CoreContext) {
     {
       name: GUARD_TOOL,
       title: "Check a write before running it",
-      description: "Ask Claix Guard whether an INSERT, UPDATE or DELETE is allowed by the operator's rules, before running it. Run the statement only when allowed is true; when needs_approval is true, ask a person first. Claix never runs the statement.",
+      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Run the statement only when allowed is true; when needs_approval is true, ask a person first. Claix never runs the statement.",
       inputSchema: {
         type: "object",
         properties: {
@@ -106,7 +106,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message): Prom
             protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "claix-core", title: "Claix Core", version: VERSION },
-            instructions: "Use claix_retrieve_ask to read data through the operator's agents and claix_guard_check before any INSERT, UPDATE or DELETE.",
+            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines.",
           },
         };
       }

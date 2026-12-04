@@ -3,11 +3,14 @@
 // catalog, build the affected rows, compile every rule and read one result row.
 // No model is involved anywhere. Any doubt ends in a denial with its reason.
 import { checkPolicyRule, type Expr, type GuardOperation, type PolicyRule, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
+import { actionCovered, type StatementOperation, type StructuralOperation } from "./statements.ts";
 import { checkQuery, type CompileCtx, type CompiledRule, compileRule, Unsupported } from "./compile.ts";
 import { analyzeMysql, buildMysqlRows, type MysqlPlan } from "./mysql.ts";
 import { analyzePg, buildPgRows, type PgPlan } from "./pg.ts";
 import type { Session } from "./session.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
+
+type Structural = Extract<Analysis, { kind: "structural" }>;
 
 export type StoredRule = {
   guardId: string;
@@ -32,7 +35,7 @@ export type Decision = {
   needsApproval: boolean;
   code: string;
   reason: string;
-  operation: GuardOperation | "unknown";
+  operation: StatementOperation | "unknown";
   table: string | null;
   rowCount: number | null;
   violations: Violation[];
@@ -53,18 +56,10 @@ export type CheckInput = {
   recent: (windowSeconds: number, sameTable: boolean, operation: GuardOperation, table: string) => Promise<number>;
 };
 
-const UNMATCHED_DENY = "No guard watches this operation on this table. Add a guard YAML under claix/guards/, or set CLAIX_GUARD_UNMATCHED=allow to permit unwatched tables (hosted Claix default for tables with no guard file).";
-const NO_GUARDS_DENY = "No guard is configured. Writes are denied while CLAIX_GUARD_UNMATCHED=deny.";
+const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
 
-function unmatchedResult(allowReason: string, extra: Partial<Decision>, input: CheckInput): Decision {
-  if (input.unmatched === "deny") {
-    const reason = extra.operation && extra.operation !== "unknown" ? UNMATCHED_DENY : allowReason;
-    return decision(false, "no_matching_guard", reason, {
-      violations: [statementViolation("no_matching_guard", reason)],
-      ...extra,
-    });
-  }
-  return decision(true, "no_matching_guard", allowReason, extra);
+function noGuards(_input: CheckInput, extra: Partial<Decision> = {}): Decision {
+  return decision(false, "no_guards", NO_GUARDS_DENY, { ...extra, violations: [statementViolation("no_guards", NO_GUARDS_DENY)] });
 }
 
 const NOT_PERMITTED = "This write does not match any active permission. Guard only lets through what a rule allows; everything else is denied.";
@@ -128,6 +123,95 @@ function recentKeys(expr: Expr): { window: number; same: boolean }[] {
   return keys;
 }
 
+function decideStructural(
+  analysis: Structural,
+  input: CheckInput,
+  watches: (rule: StoredRule, operation: GuardOperation, target: TableName) => boolean,
+  norm: (value: string) => string,
+): Decision {
+  const { rules, sessionSchema } = input;
+  const operation: StructuralOperation = analysis.operation;
+  const first = analysis.targets[0];
+  const table = !first
+    ? null
+    : analysis.scope === "schema"
+    ? first.name
+    : first.schema
+    ? `${first.schema}.${first.name}`
+    : first.name;
+  if (rules.length === 0) return noGuards(input, { operation, table });
+
+  const hits = (rule: StoredRule, target: TableName) => {
+    if (rule.rule.applies_to.includes("*")) return true;
+    return rule.rule.applies_to.some((name) => {
+      const dot = name.indexOf(".");
+      const schema = dot < 0 ? "" : name.slice(0, dot);
+      const bare = dot < 0 ? name : name.slice(dot + 1);
+      if (norm(bare) !== norm(target.name)) return false;
+      if (target.schema === null) return norm(schema) === norm(sessionSchema);
+      return norm(schema) === norm(target.schema);
+    });
+  };
+  const scoped = (rule: StoredRule) => {
+    if (analysis.scope !== "table" || analysis.targets.length === 0) return rule.rule.applies_to.includes("*");
+    return analysis.targets.some((target) => hits(rule, target));
+  };
+  const ofAction = (action: string, effect: "allow" | "deny") => rules.filter((rule) =>
+    rule.operation === operation &&
+    (effect === "allow" ? rule.rule.effect === "allow" : rule.rule.effect !== "allow") &&
+    actionCovered(rule.rule.actions, operation, action) &&
+    scoped(rule)
+  );
+  for (const action of analysis.actions) {
+    const denied = ofAction(action, "deny")[0];
+    if (denied) {
+      return decision(false, "rule_denied", denied.rule.deny_message, {
+        operation,
+        table,
+        violations: ofAction(action, "deny").map((rule) => ruleViolation(rule, "rule_denied", rule.rule.deny_message)),
+      });
+    }
+  }
+  const covered = (action: string) => {
+    const allows = ofAction(action, "allow");
+    if (analysis.scope !== "table" || analysis.targets.length === 0) return allows.some((rule) => rule.rule.applies_to.includes("*"));
+    return analysis.targets.every((target) => allows.some((rule) => hits(rule, target)));
+  };
+  const uncovered = analysis.actions.filter((action) => !covered(action));
+  if (uncovered.length > 0) {
+    if (operation === "truncate" && uncovered.includes("truncate")) {
+      const hit = rules.find((rule) => rule.operation === "delete" && analysis.targets.some((target) => watches(rule, "delete", target)));
+      if (hit) {
+        const reason = "TRUNCATE deletes every row without going through this table's DELETE rules.";
+        return decision(false, "truncate_guarded", reason, { operation: "truncate", table, violations: [ruleViolation(hit, "truncate_guarded", reason)] });
+      }
+    }
+    const reason = `No active permission covers ${operation} (${uncovered.join(", ")}). Guard denies this statement unless a rule allows it.`;
+    return decision(false, "not_permitted", reason, { operation, table, violations: [statementViolation("not_permitted", reason)] });
+  }
+  let pending: StoredRule | null = null;
+  for (const action of analysis.actions) {
+    const allows = ofAction(action, "allow");
+    const plain = allows.filter((rule) => !rule.rule.needs_approval_when);
+    const plainCovers = analysis.scope !== "table" || analysis.targets.length === 0
+      ? plain.some((rule) => rule.rule.applies_to.includes("*"))
+      : analysis.targets.every((target) => plain.some((rule) => hits(rule, target)));
+    if (plainCovers) continue;
+    pending = allows.find((rule) => rule.rule.needs_approval_when && rule.rule.needs_approval_message) ?? pending;
+  }
+  if (pending) {
+    const rule = pending;
+    const message = rule.rule.needs_approval_message ?? rule.rule.deny_message;
+    return decision(false, "needs_approval", message, {
+      operation,
+      table,
+      needsApproval: true,
+      violations: [ruleViolation(rule, "needs_approval", message)],
+    });
+  }
+  return decision(true, "allowed", "This statement matches an active permission.", { operation, table, rulesChecked: rules.filter((rule) => rule.operation === operation).length });
+}
+
 export async function check(input: CheckInput): Promise<Decision> {
   const { dialect, rules } = input;
   const allowlist = rules.some((rule) => rule.rule.effect === "allow");
@@ -147,45 +231,51 @@ export async function check(input: CheckInput): Promise<Decision> {
     analysis = dialect === "postgres" ? await analyzePg(input.sql, input.params) : analyzeMysql(input.sql, input.params);
   } catch (error) {
     if (!(error instanceof Denied)) throw error;
-    if (rules.length === 0) {
-      if (input.unmatched === "deny") {
-        return decision(false, "no_guards", NO_GUARDS_DENY, { violations: [statementViolation("no_guards", NO_GUARDS_DENY)] });
-      }
-      return decision(true, "no_guards", "No guard is configured.");
-    }
+    if (rules.length === 0) return noGuards(input);
     return decision(false, error.code, error.reason, { violations: [statementViolation(error.code, error.reason)] });
   }
 
   if (analysis.kind === "read") return decision(true, "read_only", "This is a read. Guard only limits writes.");
   if (analysis.kind === "session") return decision(true, "session_statement", "This is a session or transaction statement.");
+  if (analysis.kind === "lock") {
+    if (rules.length === 0) return noGuards(input, { operation: "session_system" });
+    const reason = `This statement changes the session or the server (${analysis.action}). Guard always denies it while any guard is configured: no permission can let it through.`;
+    return decision(false, "session_system", reason, { operation: "session_system", violations: [statementViolation("session_system", reason)] });
+  }
   if (analysis.kind === "other") {
-    if (rules.length === 0) {
-      if (input.unmatched === "deny") {
-        return decision(false, "no_guards", NO_GUARDS_DENY, { violations: [statementViolation("no_guards", NO_GUARDS_DENY)] });
-      }
-      return decision(true, "no_guards", "No guard is configured.");
-    }
-    const reason = `Guard checks INSERT, UPDATE and DELETE. ${analysis.statement} cannot be verified and guards are configured.`;
+    if (rules.length === 0) return noGuards(input);
+    const reason = `Guard cannot check ${analysis.statement} and guards are configured, so it denies it.`;
     return decision(false, "unsupported_statement", reason, { violations: [statementViolation("unsupported_statement", reason)] });
   }
-  if (analysis.kind === "truncate") {
-    const hit = rules.find((rule) => analysis.targets.some((target) => watches(rule, "delete", target)));
-    if (!hit) {
-      if (allowlist) return notPermitted({ operation: "delete" });
-      return unmatchedResult("No DELETE guard watches these tables.", { operation: "delete" }, input);
-    }
-    const reason = "TRUNCATE deletes every row without going through this table's DELETE rules.";
-    return decision(false, "truncate_guarded", reason, { operation: "delete", violations: [ruleViolation(hit, "truncate_guarded", reason)] });
-  }
+  if (analysis.kind === "structural") return decideStructural(analysis, input, watches, norm);
 
   const { operation, target } = analysis;
+  if (analysis.conflictUpdate) {
+    const upsertDenied = rules.find((rule) =>
+      rule.operation === "merge_replace" && rule.rule.effect !== "allow" &&
+      actionCovered(rule.rule.actions, "merge_replace", "upsert_update") && watches(rule, "merge_replace", target)
+    );
+    if (upsertDenied) {
+      return decision(false, "rule_denied", upsertDenied.rule.deny_message, {
+        operation: "insert",
+        table: target.schema ? `${target.schema}.${target.name}` : target.name,
+        violations: [ruleViolation(upsertDenied, "rule_denied", upsertDenied.rule.deny_message)],
+      });
+    }
+    const upsertAllows = rules.filter((rule) =>
+      rule.operation === "merge_replace" && rule.rule.effect === "allow" && actionCovered(rule.rule.actions, "merge_replace", "upsert_update")
+    );
+    if (upsertAllows.length > 0 && !upsertAllows.some((rule) => watches(rule, "merge_replace", target))) {
+      return notPermitted({ operation: "insert", table: target.schema ? `${target.schema}.${target.name}` : target.name });
+    }
+  }
   const candidates = rules.filter((rule) => watches(rule, operation, target));
   const crossOps = (analysis.conflictUpdate ? rules.filter((rule) => watches(rule, "update", target)) : [])
     .concat(analysis.replace ? rules.filter((rule) => watches(rule, "delete", target)) : []);
   const written = target.schema ? `${target.schema}.${target.name}` : target.name;
   if (candidates.length === 0 && crossOps.length === 0) {
-    if (allowlist) return notPermitted({ operation, table: written });
-    return unmatchedResult("No guard watches this operation on this table.", { operation, table: written }, input);
+    if (rules.length === 0) return noGuards(input, { operation, table: written });
+    return notPermitted({ operation, table: written });
   }
 
   return await input.open(async (session) => {
@@ -238,8 +328,7 @@ export async function check(input: CheckInput): Promise<Decision> {
       return decision(false, code, reason, { ...extra, violations: cross.map((rule) => ruleViolation(rule, code, reason)) });
     }
     if (active.length === 0) {
-      if (allowlist) return notPermitted(extra);
-      return unmatchedResult("No guard watches this operation on this table.", extra, input);
+      return notPermitted(extra);
     }
     if (liveTarget.kind !== "table") {
       const reason = `${table} is a view or a foreign table. Guard only checks writes to tables.`;

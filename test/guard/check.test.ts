@@ -59,9 +59,10 @@ function rule(operation: GuardOperation, title: string, deny_when: Expr, extra: 
   };
 }
 
-function permit(operation: GuardOperation, title: string, deny_when: Expr): StoredRule {
-  const stored = rule(operation, title, deny_when, { on_unknown: "deny" });
+function permit(operation: GuardOperation, title: string, deny_when: Expr, actions: string[] | null = null, applies_to?: string[]): StoredRule {
+  const stored = rule(operation, title, deny_when, { on_unknown: "deny", applies_to });
   stored.rule.effect = "allow";
+  stored.rule.actions = actions;
   return stored;
 }
 
@@ -135,7 +136,7 @@ async function run(sql: string, rules: StoredRule[], params: unknown[] = [], unm
   });
 }
 
-type Case = [name: string, sql: string, rules: StoredRule[], expect: string, params?: unknown[]];
+type Case = [name: string, sql: string, rules: StoredRule[], expect: string, params?: unknown[], unmatched?: "allow" | "deny"];
 const cases: Case[] = [
   ["insert ok", "insert into orders (customer_id, amount, status) values (1, 50, 'open')", INSERTS, "allowed"],
   ["insert big", "insert into orders (customer_id, amount, status) values (1, 5000, 'open')", INSERTS, "rule_denied:big_amount"],
@@ -201,18 +202,22 @@ const cases: Case[] = [
 
   ["select", "select * from orders", ALL, "read_only"],
   ["begin", "BEGIN", ALL, "session_statement"],
-  ["drop table", "drop table orders", ALL, "unsupported_statement"],
+  ["drop table", "drop table orders", ALL, "not_permitted"],
   ["truncate", "truncate orders", ALL, "truncate_guarded:mass_delete"],
   ["case-insensitive keywords", "DeLeTe FrOm ORDERS wHeRe ID = 1", ALL, "rule_denied:paid_delete"],
   ["update case pins", "update orders set amount = case when id = 1 then 99 else amount end", ALL, "rule_denied:paid_amount_changes"],
   ["update returning", "update orders set amount = 7 where id = 1 returning *", ALL, "rule_denied:paid_amount_changes"],
   ["explain analyze hides a delete", "explain analyze delete from orders", ALL, "unsupported_statement"],
-  ["do block", "do $$ begin delete from orders; end $$", ALL, "unsupported_statement"],
-  ["call procedure", "call something()", ALL, "unsupported_statement"],
-  ["copy", "copy orders from stdin", ALL, "unsupported_statement"],
-  ["select into", "select * into orders_copy from orders", ALL, "unsupported_statement"],
+  ["do block", "do $$ begin delete from orders; end $$", ALL, "not_permitted"],
+  ["call procedure", "call something()", ALL, "not_permitted"],
+  ["copy", "copy orders from stdin", ALL, "session_system"],
+  ["select into", "select * into orders_copy from orders", ALL, "not_permitted"],
   ["prepare/execute", "execute p(1)", ALL, "unsupported_statement"],
-  ["merge", "merge into orders o using customers c on o.customer_id = c.id when matched then delete", ALL, "unsupported_statement"],
+  ["merge", "merge into orders o using customers c on o.customer_id = c.id when matched then delete", ALL, "not_permitted"],
+  ["set timeout stays a session statement", "set statement_timeout = '5s'", ALL, "session_statement"],
+  ["set row security off is locked", "set row_security = off", ALL, "session_system"],
+  ["set role is locked", "set role app", ALL, "session_system"],
+  ["set search_path is locked", "set search_path to public", ALL, "session_system"],
   ["reserved prefix", "update orders set amount = 1 where '__claix_r' = 'x'", ALL, "reserved_name"],
   ["writable cte hidden delete", "with d as (delete from orders returning *) select * from d", ALL, "unsupported_statement"],
   ["select with side-effect fn", "select set_config('a.b', 'c', false)", ALL, "unsupported_statement"],
@@ -220,12 +225,31 @@ const cases: Case[] = [
   ["view target", "update open_orders set amount = 1", [rule("update", "view", lit("boolean", true), { applies_to: ["*"] })], "not_a_table"],
   ["unknown table guarded by star", "delete from nope where id = 1", [ANY_TABLE_DELETE], "table_not_found"],
   ["no rules", "drop table orders", [], "no_guards"],
-  ["other table not watched", "delete from customers where id = 2", ALL, "no_matching_guard"],
-  ["unwatched table strict", "delete from customers where id = 2", ALL, "no_matching_guard", [], "deny"],
+  ["delete guard does not open another table", "delete from customers where id = 2", ALL, "not_permitted"],
   ["allow small insert", "insert into orders (customer_id, amount) values (1, 10)", [permit("insert", "amount_upto_1000", { op: "lte", left: col("new", "amount"), right: lit("number", "1000") })], "allowed"],
   ["allow rejects a larger insert", "insert into orders (customer_id, amount) values (1, 1001)", [permit("insert", "amount_upto_1000", { op: "lte", left: col("new", "amount"), right: lit("number", "1000") })], "not_permitted"],
   ["allow insert does not open deletes", "delete from customers where id = 2", [permit("insert", "amount_upto_1000", { op: "lte", left: col("new", "amount"), right: lit("number", "1000") })], "not_permitted"],
   ["garbage sql", "updte orders set", ALL, "parse_error"],
+  ["alter add column allowed", "alter table orders add column note text", [permit("alter", "add_note", lit("boolean", true), ["add_column"], ["public.orders"])], "allowed"],
+  ["alter drop column outside add permission", "alter table orders drop column status", [permit("alter", "add_note", lit("boolean", true), ["add_column"], ["public.orders"])], "not_permitted"],
+  ["alter disable rls is not in a broad allow", "alter table orders disable row level security", [permit("alter", "broad_alter", lit("boolean", true), null, ["*"])], "not_permitted"],
+  ["alter disable rls when named", "alter table orders disable row level security", [permit("alter", "rls_off", lit("boolean", true), ["disable_rls"], ["public.orders"])], "allowed"],
+  ["drop table allowed on that table", "drop table orders", [permit("drop", "drop_orders", lit("boolean", true), ["table"], ["public.orders"])], "allowed"],
+  ["drop table permission does not open another table", "drop table customers", [permit("drop", "drop_orders", lit("boolean", true), ["table"], ["public.orders"])], "not_permitted"],
+  ["drop cascade needs its own action", "drop table orders cascade", [permit("drop", "drop_orders", lit("boolean", true), ["table"], ["public.orders"])], "not_permitted"],
+  ["truncate allowed despite a delete guard", "truncate orders", [MASS_DELETE, permit("truncate", "trunc", lit("boolean", true), ["truncate"], ["public.orders"])], "allowed"],
+  ["truncate cascade is separate", "truncate orders cascade", [permit("truncate", "trunc", lit("boolean", true), ["truncate"], ["*"])], "not_permitted"],
+  ["do block allowed only when named", "do $$ begin end $$", [permit("routine", "do_block", lit("boolean", true), ["do"], ["*"])], "allowed"],
+  ["security definer is not a plain function allow", "create function f() returns void language sql security definer as $$ select 1 $$", [permit("routine", "funcs", lit("boolean", true), null, ["*"])], "not_permitted"],
+  ["grant select allowed", "grant select on orders to app", [permit("grant_revoke", "grant_select", lit("boolean", true), ["grant"], ["public.orders"])], "allowed"],
+  ["grant all to public is not a plain grant", "grant all on orders to public", [permit("grant_revoke", "grant_select", lit("boolean", true), ["grant"], ["public.orders"])], "not_permitted"],
+  ["create table allowed", "create table notes (id int)", [permit("create", "new_tables", lit("boolean", true), ["table"], ["*"])], "allowed"],
+  ["create policy allowed on its table", "create policy p on orders using (true)", [permit("rls_policy", "policies", lit("boolean", true), ["create"], ["public.orders"])], "allowed"],
+  ["drop policy outside a create-only permission", "drop policy p on orders", [permit("rls_policy", "policies", lit("boolean", true), ["create"], ["public.orders"])], "not_permitted"],
+  ["create role with superuser is explicit", "create role boss superuser", [permit("grant_revoke", "roles", lit("boolean", true), ["create_role"], ["*"])], "not_permitted"],
+  ["upsert needs a merge_replace permission once one exists", "insert into orders (customer_id, amount) values (1, 5) on conflict (id) do update set amount = 5", [permit("merge_replace", "merge_only_customers", lit("boolean", true), ["upsert_update"], ["public.customers"])], "not_permitted"],
+  ["no guards denies a drop", "drop table orders", [], "no_guards"],
+  ["no guards denies a session lock (Core default)", "set role app", [], "no_guards", [], "deny"],
 ];
 
 for (const row of cases) {
@@ -242,8 +266,7 @@ for (const row of cases) {
     if (got !== expect) {
       throw new Error(`expected ${expect}, got ${got} (${d.allowed ? "allowed" : "denied"}): ${d.reason}\n${JSON.stringify(d.violations)}`);
     }
-    let allowed = ["allowed", "read_only", "session_statement", "no_guards", "no_matching_guard"].includes(expect);
-    if (expect === "no_matching_guard" && unmatched === "deny") allowed = false;
+    const allowed = ["allowed", "read_only", "session_statement"].includes(expect);
     if (d.allowed !== allowed) throw new Error(`allowed=${d.allowed} for ${expect}`);
     const pending = expect.startsWith("needs_approval");
     if (d.needsApproval !== pending) throw new Error(`needsApproval=${d.needsApproval} for ${expect}`);
