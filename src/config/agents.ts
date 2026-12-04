@@ -1,4 +1,4 @@
-// agents/<name>.yaml. Same fields as Cloud's agent JSON; `scope` is the Cloud scope
+// agents/<name>.yaml. Agent scope uses the portable scope schema
 // document unchanged and compiles with the ported scope-rewrite.
 import { z } from "zod";
 import { compileScopeDocument, type CompiledScope } from "../retrieve/scope-rewrite.ts";

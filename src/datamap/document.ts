@@ -1,4 +1,4 @@
-// data-map.yaml: the same document Cloud stores as a data map version (format_version 1).
+// data-map.yaml: the data-map document (format_version 1).
 // Descriptions help the authoring model; they never grant access to anything.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";

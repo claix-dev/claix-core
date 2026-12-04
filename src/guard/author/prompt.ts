@@ -1,4 +1,4 @@
-// Prompts for POST /guards/author. Same rule contract as Cloud's guard author: every rule
+// Prompts for POST /guards/author. PolicyRule contract for guard authoring: every rule
 // is a permission (effect allow) whose deny_when is TRUE when the row is permitted.
 import { FN_NAMES, type GuardOperation } from "../policy.ts";
 

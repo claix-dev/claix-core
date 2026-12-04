@@ -1,6 +1,6 @@
 // One question through Retrieve: fixed routes first (the model only fills variables),
 // then open routes (the model writes a SELECT that sql-guard must accept). Same flow,
-// attempt count and feedback loop as Cloud. The model and the database are injected.
+// attempt count and feedback loop in the hosted product. The model and the database are injected.
 import type { AgentConfig } from "../config/agents.ts";
 import type { RouteConfig } from "../config/routes.ts";
 import { HttpError } from "../http.ts";

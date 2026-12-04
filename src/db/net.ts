@@ -171,7 +171,7 @@ export function chooseAddress(v4: string[], v6: string[]): Resolution {
 
 /**
  * Core dials one database the operator configured, usually on the same machine or Docker
- * network, so private and loopback targets are allowed by default. Cloud metadata endpoints
+ * network, so private and loopback targets are allowed by default. Cloud-provider metadata endpoints
  * stay blocked unless explicitly enabled: a leaked or misconfigured host must not reach them.
  */
 export type SsrfPolicy = { allowPrivate: boolean; allowMetadata: boolean };
@@ -193,7 +193,7 @@ function v4AllowedPrivate(address: number, policy: SsrfPolicy): boolean {
   return true;
 }
 
-/** Address check under the operator's policy. Without allowPrivate it is the Cloud public-unicast rule. */
+/** Address check under the operator's policy. Without allowPrivate, only public unicast targets are allowed. */
 export function isAddressAllowed(address: string, policy: SsrfPolicy): boolean {
   if (!policy.allowPrivate) {
     if (!isBlockedAddress(address)) return true;

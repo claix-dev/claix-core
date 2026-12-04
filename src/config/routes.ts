@@ -1,4 +1,4 @@
-// routes/<name>.yaml. Field names follow Cloud's route JSON (tables / RouteColumn,
+// routes/<name>.yaml. Field names follow the portable route schema (tables / RouteColumn,
 // fixed_sql, fixed_variables, trigger_questions). Hand-written files may shorten a
 // column to its name; types then come from the live catalog at query time.
 import { z } from "zod";

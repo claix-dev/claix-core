@@ -1,7 +1,7 @@
 {
   "name": "@claix-dev/core",
   "version": "0.1.0",
-  "description": "Self-hosted controlled database access for AI agents: Guard checks writes, Retrieve answers reads.",
+  "description": "Self-hosted Guard (write policy) and Retrieve (read routes) for AI agents. YAML config, REST and MCP, Postgres/MySQL/MariaDB.",
   "license": "Apache-2.0",
   "type": "module",
   "homepage": "https://github.com/claix-dev/claix-core#readme",

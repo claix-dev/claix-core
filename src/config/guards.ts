@@ -1,5 +1,5 @@
 // guards/<name>.yaml -> StoredRule[]. Boot checks the shape of every rule; the full
-// type check against the live catalog runs on each POST /check-sql, as in Cloud.
+// type check against the live catalog runs on each POST /check-sql, on hosted deployments.
 import { z } from "zod";
 import type { StoredRule } from "../guard/check.ts";
 import { GUARD_OPERATIONS, type GuardOperation, type PolicyRule } from "../guard/policy.ts";
@@ -38,7 +38,7 @@ const ruleSchema = z.object({
 const guardSchema = z.object({
   description: z.string().max(600).optional(),
   operation: z.enum(GUARD_OPERATIONS),
-  /** Informational, as in Cloud. Each rule's applies_to decides what it watches. */
+  /** Informational, on hosted deployments. Each rule's applies_to decides what it watches. */
   tables: z.array(z.string().min(1).max(129)).max(50).optional(),
   enabled: z.boolean().optional(),
   prompt: z.string().max(2000).optional(),

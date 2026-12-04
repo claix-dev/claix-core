@@ -1,4 +1,4 @@
-// System prompts for the three model calls of Retrieve. They mirror Cloud's prompts
+// System prompts for the three model calls of Retrieve. Retrieve planner prompts
 // (planner, fixed matcher, reasoner); only the language changed. Each stays a stable
 // prefix per agent so providers can cache it.
 import type { RouteConfig } from "../config/routes.ts";
