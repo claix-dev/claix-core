@@ -109,7 +109,7 @@ jobs:
           check() {
             curl -fsS localhost:8787/check-sql -H "x-api-key: $KEY" -H 'content-type: application/json' -d "{\"sql\":\"$1\"}"
           }
-          check "delete from orders" | tee /dev/stderr | grep -q '"code":"rule_denied"'
+          check "delete from orders" | tee /dev/stderr | grep -q '"code":"not_permitted"'
           check "delete from orders where id = 2" | tee /dev/stderr | grep -q '"allowed":true'
           check "update orders set status = 'cancelled' where id = 2" | tee /dev/stderr | grep -q '"verdict":"needs_approval"'
           ask() {

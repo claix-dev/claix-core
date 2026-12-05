@@ -2,9 +2,11 @@
 
 Deterministic SQL firewall and scoped database access layer for AI agents — real Postgres/MySQL AST parsing, affected-row preflight checks, zero LLM calls at check time.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![npm](https://img.shields.io/npm/v/@claix-dev/core)](https://www.npmjs.com/package/@claix-dev/core)
-[![Docker](https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED)](https://github.com/claix-dev/claix-core/pkgs/container/claix-core)
+<p>
+  <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-16a34a?style=for-the-badge&logo=apache&logoColor=white"></a>
+  <a href="https://www.npmjs.com/package/@claix-dev/core"><img alt="npm" src="https://img.shields.io/npm/v/@claix-dev/core?style=for-the-badge&logo=npm&logoColor=white&label=npm&color=CB3837"></a>
+  <a href="https://github.com/claix-dev/claix-core/pkgs/container/claix-core"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED?style=for-the-badge&logo=docker&logoColor=white"></a>
+</p>
 
 ![Claix Core](https://yuhcusjiywsuzjwirarw.supabase.co/storage/v1/object/public/logos_url/Gemini_Generated_Image_2uqwfq2uqwfq2uqw.jpg)
 
