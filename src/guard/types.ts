@@ -1,7 +1,7 @@
 import type { ColumnType } from "./policy.ts";
 import type { DmlOperation, StructuralOperation } from "./statements.ts";
 
-export type Dialect = "postgres" | "mysql";
+export type Dialect = "postgres" | "mysql" | "sqlserver" | "sqlite";
 
 /** A statement-level "no". The checker fails closed: anything it cannot prove safe ends here. */
 export class Denied extends Error {

@@ -79,7 +79,7 @@ The same server, as a local MCP for Cursor or Claude Desktop. Set `CLAIX_API_KEY
 
 The same order against the unscoped `shop` agent returns the row (`Initech Labs`). The block is the scope, not the route.
 
-Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`). The image is `ghcr.io/claix-dev/claix-core`. PostgreSQL, MySQL, and MariaDB. Give Claix a read-only role: it reads the rows a write would touch and never runs the write.
+Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`). The image is `ghcr.io/claix-dev/claix-core`. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Give Claix a read-only role: it reads the rows a write would touch and never runs the write. SQL Server and SQLite are retrieve-only: a `SELECT` is allowed and every write is denied.
 
 ## Architecture
 
@@ -170,7 +170,7 @@ Operations the checker classifies, on Postgres and on MySQL:
 | Code | `CALL`, functions, procedures, triggers, `DO` |
 | Locked | `SET ROLE`, `search_path`, `row_security = off`, `COPY` to a file, `LOCK`, `CREATE EXTENSION` |
 
-A read (`SELECT`) and a transaction statement (`BEGIN`, `COMMIT`) pass. Everything else needs a permission.
+A read (`SELECT`) and a transaction statement (`BEGIN`, `COMMIT`) pass on PostgreSQL, MySQL, and MariaDB. Everything else needs a permission. On SQL Server and SQLite only a plain `SELECT` passes. `BEGIN`, writes, and session changes are denied.
 
 ## Docs, and Core versus Cloud
 
@@ -199,6 +199,29 @@ Cursor, Claude Code, and Windsurf should call `claix_guard_check` before they ap
 5. `ALTER TABLE orders DISABLE ROW LEVEL SECURITY` stays denied until a rule names `disable_rls`. Omitting `actions` does not grant it.
 
 That is the whole product: a perimeter you can read in Git, the same one Claix Cloud enforces.
+
+## SQL Server and SQLite
+
+Both are Retrieve only, the same boundary Claix Cloud uses. Guard allows a plain `SELECT` and denies every write. Tables are `dbo.table` on SQL Server and `main.table` on SQLite.
+
+SQL Server 2017 or newer, including Azure SQL when the product version is 12 or newer. Authentication is a SQL login. TLS is required (`require`, or `verify-full` with `CLAIX_DB_SSL_CA`). The usual port is 1433.
+
+```text
+CLAIX_DB_ENGINE=sqlserver
+CLAIX_DB_HOST=sql.internal
+CLAIX_DB_PORT=1433
+CLAIX_DB_NAME=app
+CLAIX_DB_USER=claix_agent
+CLAIX_DB_PASSWORD=
+CLAIX_DB_SSL=require
+```
+
+SQLite is a file on the machine that runs Core. There is no host, no port, and no `GRANT`. Claix opens it read-only.
+
+```text
+CLAIX_DB_ENGINE=sqlite
+CLAIX_DB_PATH=/var/claix/shop.sqlite
+```
 
 ## Your database
 

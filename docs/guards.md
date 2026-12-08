@@ -32,7 +32,9 @@ rules:
 | `exists`, `count`, `agg` | Related rows |
 | `row_count`, `batch`, `recent_actions` | Batch size and rate |
 
-Unqualified tables resolve to `public` (Postgres) or `CLAIX_DB_NAME` (MySQL/MariaDB). `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.
+Unqualified tables resolve to `public` (Postgres), `dbo` (SQL Server), `main` (SQLite), or `CLAIX_DB_NAME` (MySQL/MariaDB). `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.
+
+SQL Server and SQLite are retrieve-only, the same rule as Claix Cloud. Guard allows a plain `SELECT` and denies every write. A delete or update permission does not open those engines: there is no row planner for them.
 
 ## Structural statements
 

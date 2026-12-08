@@ -21,9 +21,12 @@ export class ConfigError extends Error {
   }
 }
 
-/** `public` on PostgreSQL; on MySQL/MariaDB a schema is a database, so the configured one. */
+/** `public` on PostgreSQL, `dbo` on SQL Server, `main` on SQLite. On MySQL/MariaDB a schema is the database. */
 export function defaultSchemaFor(db: CoreEnv["db"]): string {
-  return db && db.engine !== "postgres" ? db.database : "public";
+  if (!db || db.engine === "postgres") return "public";
+  if (db.engine === "sqlserver") return "dbo";
+  if (db.engine === "sqlite") return "main";
+  return db.database;
 }
 
 /** Loads and validates every config file. Throws ConfigError listing every problem at once. */

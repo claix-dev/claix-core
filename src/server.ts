@@ -65,7 +65,13 @@ export function createApp(ctx: CoreContext) {
     ok: true,
     version: VERSION,
     database: ctx.target
-      ? { configured: true, engine: ctx.target.settings.engine, host: ctx.target.settings.host, database: ctx.target.settings.database }
+      ? {
+        configured: true,
+        engine: ctx.target.settings.engine,
+        host: ctx.target.settings.engine === "sqlite" ? null : ctx.target.settings.host,
+        database: ctx.target.settings.database,
+        ...(ctx.target.settings.engine === "sqlite" ? { path: ctx.target.settings.path } : {}),
+      }
       : { configured: false, issues: ctx.env.dbIssues },
     llm: llmStatus(ctx),
     config: {

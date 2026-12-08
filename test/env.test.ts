@@ -36,7 +36,9 @@ test("missing or short API key stops boot", () => {
 test("complete database settings", () => {
   const env = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_SSL: "disable" });
   assert.deepEqual(env.db, { engine: "postgres", host: "db", port: 5432, database: "app", user: "claix_agent", password: "pw", ssl: "disable", ca: null });
-  assert.equal(readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_ENGINE: "mariadb" }).db?.port, 3306);
+  const maria = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_ENGINE: "mariadb" }).db;
+  assert.equal(maria?.engine, "mariadb");
+  if (maria?.engine === "mariadb") assert.equal(maria.port, 3306);
 });
 
 test("partial database settings explain what is missing without stopping boot", () => {
@@ -47,11 +49,15 @@ test("partial database settings explain what is missing without stopping boot", 
 });
 
 test("ssl defaults to require and disable is only for local hosts", () => {
-  assert.equal(readEnv({ CLAIX_API_KEY: KEY, ...DB }).db?.ssl, "require");
+  const required = readEnv({ CLAIX_API_KEY: KEY, ...DB }).db;
+  assert.equal(required?.engine, "postgres");
+  if (required?.engine === "postgres") assert.equal(required.ssl, "require");
   const remote = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_HOST: "db.example.com", CLAIX_DB_SSL: "disable" });
   assert.equal(remote.db, null);
   assert.match(remote.dbIssues[0], /only allowed for localhost/);
-  assert.equal(readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_HOST: "127.0.0.1", CLAIX_DB_SSL: "disable" }).db?.ssl, "disable");
+  const local = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_HOST: "127.0.0.1", CLAIX_DB_SSL: "disable" }).db;
+  assert.equal(local?.engine, "postgres");
+  if (local?.engine === "postgres") assert.equal(local.ssl, "disable");
 });
 
 test("_FILE variants are read and win", () => {

@@ -2,8 +2,10 @@
 // always inside a read-only transaction. Claix never stores anything here.
 import { lookup } from "node:dns/promises";
 import postgres from "postgres";
-import type { DbSettings } from "../env.ts";
+import type { DbSettings, ServerSettings } from "../env.ts";
 import { closeMysql, limitStatementTime, type MysqlConnection, openMysql } from "./mysql.ts";
+import { closeSqlite, openSqliteFile, type SqliteConnection } from "./sqlite.ts";
+import { closeSqlServer, limitStatementTime as limitSqlServer, openSqlServer, type SqlServerConnection } from "./sqlserver.ts";
 import { chooseAddressFor, isHostnameAllowed, isIpLiteral, isLocalHost, type SsrfPolicy } from "./net.ts";
 
 const DNS_TIMEOUT_MS = 3_000;
@@ -21,6 +23,9 @@ const ISSUES: Record<string, string> = {
   dns_failed: "The database host could not be resolved.",
   ssl_required: "CLAIX_DB_SSL=disable is only allowed for localhost, 127.0.0.1 and single-label hosts such as a compose service name.",
   timeout: "The database did not answer in time.",
+  retrieve_only: "This engine is retrieve-only. Guard allows reads and denies writes.",
+  unsupported_version: "SQL Server 2017 or newer is required. Azure SQL is accepted from version 12.",
+  tls_failed: "The SQL Server did not accept TLS. Use require for a self-signed certificate, or verify-full with CLAIX_DB_SSL_CA.",
 };
 
 function fail(code: string): never {
@@ -31,6 +36,7 @@ export type Target = { settings: DbSettings; policy: SsrfPolicy };
 
 /** Resolves the host and checks every record against the policy, so a rebinding answer cannot slip in. */
 export async function resolveAddress(target: Target): Promise<string> {
+  if (target.settings.engine === "sqlite") fail("host_not_allowed");
   const { host, ssl } = target.settings;
   if (ssl === "disable" && !isLocalHost(host)) fail("ssl_required");
   if (!isHostnameAllowed(host, target.policy)) fail("host_not_allowed");
@@ -58,7 +64,7 @@ export function withBudget<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function pgSsl(settings: DbSettings): postgres.Options<Record<string, never>>["ssl"] {
+function pgSsl(settings: ServerSettings): postgres.Options<Record<string, never>>["ssl"] {
   if (settings.ssl === "disable") return false;
   const servername = isIpLiteral(settings.host) ? undefined : settings.host;
   if (settings.ssl === "require") return { rejectUnauthorized: false, ...(servername ? { servername } : {}) };
@@ -77,8 +83,9 @@ export type PgSessionOptions = {
 
 /** One read-only transaction on the configured PostgreSQL database. */
 export async function withPostgres<T>(target: Target, options: PgSessionOptions, work: (query: PgQuery) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "postgres") fail("host_not_allowed");
   const address = await resolveAddress(target);
-  const { settings } = target;
+  const settings = target.settings;
   const client = postgres({
     host: address,
     port: settings.port,
@@ -116,8 +123,9 @@ export type MysqlSessionOptions = {
 
 /** One read-only transaction on the configured MySQL or MariaDB database. */
 export async function withMysql<T>(target: Target, options: MysqlSessionOptions, work: (conn: MysqlConnection) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "mysql" && target.settings.engine !== "mariadb") fail("host_not_allowed");
   const address = await resolveAddress(target);
-  const { settings } = target;
+  const settings = target.settings;
   let conn: MysqlConnection | null = null;
   try {
     return await withBudget((async () => {
@@ -141,5 +149,58 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
     })(), options.budgetMs);
   } finally {
     closeMysql(conn);
+  }
+}
+
+function sqlServerCode(error: unknown): string {
+  const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "";
+  if (code === "UNSUPPORTED_VERSION") return "unsupported_version";
+  if (code === "TLS_FAILED") return "tls_failed";
+  if (code === "ECONNREFUSED" || code === "ETIMEDOUT" || code === "BUDGET") return "timeout";
+  if (code === "HOST_NOT_ALLOWED") return "host_not_allowed";
+  return "";
+}
+
+/** One TLS session on the configured SQL Server. Reads only: Guard never plans a write here. */
+export async function withSqlServer<T>(target: Target, budgetMs: number, work: (conn: SqlServerConnection) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "sqlserver") fail("host_not_allowed");
+  const address = await resolveAddress(target);
+  const settings = target.settings;
+  if (settings.ssl === "disable") fail("ssl_required");
+  const ssl = settings.ssl === "verify-full" ? "verify-full" : "require";
+  let conn: SqlServerConnection | null = null;
+  try {
+    return await withBudget((async () => {
+      conn = await openSqlServer({
+        host: settings.host,
+        address,
+        port: settings.port,
+        database: settings.database,
+        username: settings.user,
+        password: settings.password,
+        ssl,
+        ca: settings.ca,
+        resolveHost: (host) => resolveAddress({ ...target, settings: { ...settings, host } }),
+      });
+      await limitSqlServer(conn);
+      return await work(conn);
+    })(), budgetMs);
+  } catch (error) {
+    const mapped = sqlServerCode(error);
+    if (mapped) fail(mapped);
+    throw error;
+  } finally {
+    closeSqlServer(conn);
+  }
+}
+
+/** The configured SQLite file, opened read-only for one call. */
+export async function withSqlite<T>(target: Target, work: (conn: SqliteConnection) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "sqlite") fail("host_not_allowed");
+  const conn = openSqliteFile(target.settings.path);
+  try {
+    return await work(conn);
+  } finally {
+    closeSqlite(conn);
   }
 }

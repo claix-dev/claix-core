@@ -7,6 +7,8 @@ import { actionCovered, type StatementOperation, type StructuralOperation } from
 import { checkQuery, type CompileCtx, type CompiledRule, compileRule, Unsupported } from "./compile.ts";
 import { analyzeMysql, buildMysqlRows, type MysqlPlan } from "./mysql.ts";
 import { analyzePg, buildPgRows, type PgPlan } from "./pg.ts";
+import { analyzeSqlServer } from "./sqlserver.ts";
+import { analyzeSqlite } from "./sqlite.ts";
 import type { Session } from "./session.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
 
@@ -219,7 +221,7 @@ export async function check(input: CheckInput): Promise<Decision> {
     violations: [statementViolation("not_permitted", NOT_PERMITTED)],
     ...extra,
   });
-  const norm = (value: string) => dialect === "mysql" ? value.toLowerCase() : value;
+  const norm = (value: string) => dialect === "postgres" ? value : value.toLowerCase();
   const watches = (rule: StoredRule, operation: GuardOperation, target: TableName) =>
     rule.operation === operation && (rule.rule.applies_to.includes("*") || rule.rule.applies_to.some((name) => {
       const table = split(name);
@@ -228,7 +230,13 @@ export async function check(input: CheckInput): Promise<Decision> {
 
   let analysis: Analysis;
   try {
-    analysis = dialect === "postgres" ? await analyzePg(input.sql, input.params) : analyzeMysql(input.sql, input.params);
+    analysis = dialect === "postgres"
+      ? await analyzePg(input.sql, input.params)
+      : dialect === "mysql"
+        ? analyzeMysql(input.sql, input.params)
+        : dialect === "sqlite"
+          ? analyzeSqlite(input.sql)
+          : analyzeSqlServer(input.sql);
   } catch (error) {
     if (!(error instanceof Denied)) throw error;
     if (rules.length === 0) return noGuards(input);
@@ -248,6 +256,10 @@ export async function check(input: CheckInput): Promise<Decision> {
     return decision(false, "unsupported_statement", reason, { violations: [statementViolation("unsupported_statement", reason)] });
   }
   if (analysis.kind === "structural") return decideStructural(analysis, input, watches, norm);
+  if (dialect === "sqlserver" || dialect === "sqlite") {
+    const reason = "This engine is retrieve-only. Guard allows a read and denies every write.";
+    return decision(false, "not_permitted", reason, { violations: [statementViolation("not_permitted", reason)] });
+  }
 
   const { operation, target } = analysis;
   if (analysis.conflictUpdate) {

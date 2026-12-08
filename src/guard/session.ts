@@ -176,11 +176,17 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
 }
 
 export function dialectOf(engine: Target["settings"]["engine"]): Dialect {
-  return engine === "postgres" ? "postgres" : "mysql";
+  if (engine === "postgres") return "postgres";
+  if (engine === "sqlserver") return "sqlserver";
+  if (engine === "sqlite") return "sqlite";
+  return "mysql";
 }
 
 /** Opens a read-only session on the configured database, runs the work inside it and always closes it. */
 export async function withGuardSession<T>(target: Target, work: (session: Session) => Promise<T>): Promise<T> {
+  if (target.settings.engine === "sqlserver" || target.settings.engine === "sqlite") {
+    throw new DbError("retrieve_only", "This engine is retrieve-only. Guard allows reads and denies writes without opening a write session.");
+  }
   if (target.settings.engine === "postgres") {
     return await withPostgres(target, {
       application: "claix-guard",

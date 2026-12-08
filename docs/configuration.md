@@ -9,10 +9,11 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_CONFIG_DIR` | YAML root. Default `./claix`. |
 | `CLAIX_DATA_DIR` | `traces.jsonl`. Default `./data`. |
 | `CLAIX_TRACES`, `CLAIX_LOG_LEVEL` | Tracing, and `debug` / `info` / `warn`. |
-| `CLAIX_DB_ENGINE` | `postgres`, `mysql`, or `mariadb`. |
-| `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | The database agents read. |
-| `CLAIX_DB_PASSWORD` / `_FILE` | |
-| `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). |
+| `CLAIX_DB_ENGINE` | `postgres`, `mysql`, `mariadb`, `sqlserver`, or `sqlite`. |
+| `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | The database agents read. Not used for SQLite. |
+| `CLAIX_DB_PASSWORD` / `_FILE` | Not used for SQLite. |
+| `CLAIX_DB_PATH` | SQLite file. Claix opens it read-only. |
+| `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. |
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
 | `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks link-local metadata addresses. |
@@ -21,7 +22,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 
 `CLAIX_GUARD_UNMATCHED` is accepted so older env files still boot. It does not change a decision. A statement is allowed only when a permission covers it, which is the same rule Claix Cloud uses.
 
-Use a read-only database role. Claix reads rows to evaluate a write. It never runs the write.
+Use a read-only database role. Claix reads rows to evaluate a write. It never runs the write. SQL Server and SQLite are retrieve-only: Guard allows a plain `SELECT` and denies every write, and there is no row planner for them. SQL Server needs TLS. SQLite is `CLAIX_DB_PATH` to a file on this machine.
 
 ```text
 claix init       .env and a claix/ skeleton

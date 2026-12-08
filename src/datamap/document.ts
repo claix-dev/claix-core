@@ -55,7 +55,7 @@ const glossarySchema = z.object({
 
 export const dataMapSchema = z.object({
   format_version: z.literal(1),
-  engine: z.enum(["postgresql", "mysql", "mariadb"]),
+  engine: z.enum(["postgresql", "mysql", "mariadb", "sqlserver", "sqlite"]),
   schema_hash: z.string().regex(/^[0-9a-f]{64}$/),
   generated_at: z.string().min(10).max(40),
   summary: z.string().max(500),

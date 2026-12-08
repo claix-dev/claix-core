@@ -2,8 +2,8 @@
 // and enum labels. Needs only what the read-only role can see; no row is read. Every
 // name, comment and label is untrusted text and is clipped before it reaches a model.
 import type { ColumnType } from "../guard/policy.ts";
-import { mapMysqlType, mapPgType } from "./column-types.ts";
-import { type Target, withMysql, withPostgres } from "./target.ts";
+import { mapMysqlType, mapPgType, mapSqlServerType, mapSqliteType } from "./column-types.ts";
+import { type Target, withMysql, withPostgres, withSqlite, withSqlServer } from "./target.ts";
 
 export type CatalogColumn = {
   name: string;
@@ -332,7 +332,147 @@ async function readMysql(target: Target, tables: string[]): Promise<Catalog> {
   });
 }
 
+const HIDDEN_SQLSERVER = ["sys", "INFORMATION_SCHEMA", "guest"];
+
+function namedTables(tables: string[]): string[] {
+  return tables.filter((name) => /^[A-Za-z_][A-Za-z0-9_]{0,62}\.[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name));
+}
+
+async function readSqlServer(target: Target, tables: string[]): Promise<Catalog> {
+  const wanted = namedTables(tables);
+  const hidden = HIDDEN_SQLSERVER.map((name) => `N'${name}'`).join(", ");
+  const filter = wanted.length > 0 ? `AND t.TABLE_SCHEMA + N'.' + t.TABLE_NAME IN (${wanted.map((name) => `N'${name}'`).join(", ")})` : "";
+  return await withSqlServer(target, BUDGET_MS, async (conn) => {
+    const [tableRows] = await conn.query(`
+      SELECT TOP (${MAX_CATALOG_TABLES}) t.TABLE_SCHEMA AS table_schema, t.TABLE_NAME AS table_name,
+             CASE WHEN t.TABLE_TYPE = N'VIEW' THEN N'view' ELSE N'table' END AS kind
+      FROM INFORMATION_SCHEMA.TABLES t
+      WHERE t.TABLE_TYPE IN (N'BASE TABLE', N'VIEW') AND t.TABLE_SCHEMA NOT IN (${hidden}) ${filter}
+      ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME
+    `);
+    const [columnRows] = await conn.query(`
+      SELECT c.TABLE_SCHEMA AS table_schema, c.TABLE_NAME AS table_name, c.COLUMN_NAME AS column_name,
+             c.DATA_TYPE AS data_type, c.IS_NULLABLE AS is_nullable,
+             CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS is_pk
+      FROM INFORMATION_SCHEMA.COLUMNS c
+      JOIN INFORMATION_SCHEMA.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+      LEFT JOIN (
+        SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
+        FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+          ON ku.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND ku.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+         AND ku.TABLE_SCHEMA = tc.TABLE_SCHEMA AND ku.TABLE_NAME = tc.TABLE_NAME
+        WHERE tc.CONSTRAINT_TYPE = N'PRIMARY KEY'
+      ) pk ON pk.TABLE_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
+      WHERE t.TABLE_TYPE IN (N'BASE TABLE', N'VIEW') AND c.TABLE_SCHEMA NOT IN (${hidden}) ${filter}
+      ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
+    `);
+    const [fkRows] = await conn.query(`
+      SELECT fk.TABLE_SCHEMA AS from_schema, fk.TABLE_NAME AS from_table, fk.COLUMN_NAME AS from_column,
+             pk.TABLE_SCHEMA AS to_schema, pk.TABLE_NAME AS to_table, pk.COLUMN_NAME AS to_column
+      FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
+      JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE fk
+        ON fk.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA AND fk.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+      JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE pk
+        ON pk.CONSTRAINT_SCHEMA = rc.UNIQUE_CONSTRAINT_SCHEMA AND pk.CONSTRAINT_NAME = rc.UNIQUE_CONSTRAINT_NAME
+       AND pk.ORDINAL_POSITION = fk.ORDINAL_POSITION
+      WHERE fk.TABLE_SCHEMA NOT IN (${hidden})
+    `);
+    const byName = new Map<string, CatalogTable>();
+    for (const row of tableRows) {
+      const schema = field(row, "table_schema");
+      const name = field(row, "table_name");
+      if (!IDENT.test(schema) || !IDENT.test(name)) continue;
+      byName.set(`${schema}.${name}`, {
+        name: `${schema}.${name}`,
+        kind: field(row, "kind") === "view" ? "view" : "table",
+        comment: "",
+        primary_key: [],
+        unique: [],
+        checks: [],
+        columns: [],
+      });
+    }
+    for (const row of columnRows) {
+      const table = byName.get(`${field(row, "table_schema")}.${field(row, "table_name")}`);
+      const column = field(row, "column_name");
+      if (!table || table.columns.length >= MAX_COLUMNS || !IDENT.test(column)) continue;
+      const pk = field(row, "is_pk") === "1" || Number(row.is_pk ?? row.IS_PK) === 1;
+      if (pk) table.primary_key.push(column);
+      table.columns.push({
+        name: column,
+        type: field(row, "data_type"),
+        kind: mapSqlServerType(field(row, "data_type")),
+        nullable: !["NO", "0", "FALSE"].includes(field(row, "is_nullable").toUpperCase()),
+        default: null,
+        is_primary_key: pk,
+        comment: "",
+        enum_values: null,
+      });
+    }
+    const foreignKeys: CatalogForeignKey[] = [];
+    for (const row of fkRows) {
+      const from = `${field(row, "from_schema")}.${field(row, "from_table")}`;
+      const to = `${field(row, "to_schema")}.${field(row, "to_table")}`;
+      if (!byName.has(from) || !byName.has(to)) continue;
+      foreignKeys.push({ from, from_columns: [field(row, "from_column")], to, to_columns: [field(row, "to_column")], on_delete: "a" });
+    }
+    return { tables: [...byName.values()].filter((table) => table.columns.length > 0), foreignKeys };
+  });
+}
+
+async function readSqlite(target: Target, tables: string[]): Promise<Catalog> {
+  const wanted = new Set(namedTables(tables).map((name) => name.toLowerCase()));
+  return await withSqlite(target, async (conn) => {
+    const [listed] = conn.query("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name");
+    const out: CatalogTable[] = [];
+    const foreignKeys: CatalogForeignKey[] = [];
+    for (const item of listed) {
+      if (out.length >= MAX_CATALOG_TABLES) break;
+      const name = field(item, "name");
+      if (!IDENT.test(name)) continue;
+      const id = `main.${name}`;
+      if (wanted.size > 0 && !wanted.has(id.toLowerCase())) continue;
+      const [columns] = conn.query(`SELECT name, type, [notnull], pk FROM pragma_table_info('${name}')`);
+      const table: CatalogTable = { name: id, kind: field(item, "type") === "view" ? "view" : "table", comment: "", primary_key: [], unique: [], checks: [], columns: [] };
+      for (const column of columns) {
+        if (table.columns.length >= MAX_COLUMNS) break;
+        const columnName = field(column, "name");
+        if (!IDENT.test(columnName)) continue;
+        const pk = field(column, "pk") !== "0" && field(column, "pk") !== "";
+        if (pk) table.primary_key.push(columnName);
+        table.columns.push({
+          name: columnName,
+          type: field(column, "type") || "text",
+          kind: mapSqliteType(field(column, "type")),
+          nullable: field(column, "notnull") !== "1",
+          default: null,
+          is_primary_key: pk,
+          comment: "",
+          enum_values: null,
+        });
+      }
+      if (table.columns.length === 0) continue;
+      out.push(table);
+      if (table.kind !== "table") continue;
+      const [fks] = conn.query(`SELECT [table], [from], [to] FROM pragma_foreign_key_list('${name}')`);
+      for (const fk of fks) {
+        const targetName = field(fk, "table");
+        const fromColumn = field(fk, "from");
+        const toColumn = field(fk, "to");
+        if (!IDENT.test(targetName) || !IDENT.test(fromColumn) || !IDENT.test(toColumn)) continue;
+        foreignKeys.push({ from: id, from_columns: [fromColumn], to: `main.${targetName}`, to_columns: [toColumn], on_delete: "a" });
+      }
+    }
+    const ids = new Set(out.map((table) => table.name));
+    return { tables: out, foreignKeys: foreignKeys.filter((key) => ids.has(key.from) && ids.has(key.to)) };
+  });
+}
+
 /** Every visible table (up to 200), or only `tables` (schema.table names). */
 export async function readCatalog(target: Target, tables: string[] = []): Promise<Catalog> {
-  return target.settings.engine === "postgres" ? await readPostgres(target, tables) : await readMysql(target, tables);
+  if (target.settings.engine === "postgres") return await readPostgres(target, tables);
+  if (target.settings.engine === "sqlserver") return await readSqlServer(target, tables);
+  if (target.settings.engine === "sqlite") return await readSqlite(target, tables);
+  return await readMysql(target, tables);
 }

@@ -122,7 +122,8 @@ async function validate() {
     process.stderr.write(`${failed} check(s) do not fit the live schema.\n`);
     process.exit(1);
   }
-  process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${env.db.host}/${env.db.database}\n`);
+  const where = env.db.engine === "sqlite" ? env.db.path : `${env.db.host}/${env.db.database}`;
+  process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${where}\n`);
 }
 
 function start() {
@@ -138,7 +139,7 @@ function start() {
       routes: config.routes.length,
       agents: config.agents.length,
       guards: config.guards.length,
-      database: env.db ? `${env.db.engine}://${env.db.host}:${env.db.port}/${env.db.database}` : "not configured",
+      database: !env.db ? "not configured" : env.db.engine === "sqlite" ? `sqlite://${env.db.path}` : `${env.db.engine}://${env.db.host}:${env.db.port}/${env.db.database}`,
     });
     if (!env.db) log.warn("database.not_configured", { issues: env.dbIssues });
   });

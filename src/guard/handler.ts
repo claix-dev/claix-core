@@ -53,7 +53,11 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
       params: request.params,
       rules,
       unmatched: ctx.env.guardUnmatched,
-      sessionSchema: dialect === "mysql" ? target?.settings.database ?? "" : "public",
+      sessionSchema: dialect === "mysql"
+        ? (target?.settings.engine === "mysql" || target?.settings.engine === "mariadb" ? target.settings.database : "")
+        : dialect === "sqlserver" ? "dbo"
+        : dialect === "sqlite" ? "main"
+        : "public",
       now: new Date(started).toISOString(),
       open: (work) => {
         if (!target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));

@@ -2,6 +2,7 @@
 // check POST /check-sql runs, so a stale rule is found before an agent hits it.
 import type { GuardConfig } from "../config/guards.ts";
 import type { Target } from "../db/target.ts";
+import { describeTables } from "../retrieve/run.ts";
 import { checkPolicyRule, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
 import { withGuardSession } from "./session.ts";
 import type { TableName } from "./types.ts";
@@ -22,7 +23,12 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
       if (stored.rule.needs_approval_when) referencedTables(stored.rule.needs_approval_when).forEach((name) => names.add(name));
     }
   }
-  const live = names.size === 0 ? [] : await withGuardSession(target, (session) => session.catalog([...names].map(split), []));
+  const qualified = [...names].map(split);
+  const live = names.size === 0
+    ? []
+    : target.settings.engine === "sqlserver" || target.settings.engine === "sqlite"
+      ? await describeTables(target, qualified)
+      : await withGuardSession(target, (session) => session.catalog(qualified, []));
   const schema: PolicySchema = new Map(live.map((table) => [
     `${table.schema}.${table.name}`,
     new Map(table.columns.map((col): [string, SchemaColumn] => [col.name, { name: col.name, type: col.type, nullable: true, isPrimaryKey: col.isPrimaryKey }])),

@@ -22,7 +22,7 @@ import { editSystemPrompt, editUserPrompt, systemPrompt, tableSelectionPrompt, u
 export const AUTHOR_MAX_BODY_BYTES = 16_384;
 const MAX_PROPOSED_RULES = 20;
 const SCHEMA_BUDGET_CHARS = 60_000;
-const ENGINE_LABEL = { postgres: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB" } as const;
+const ENGINE_LABEL = { postgres: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB", sqlserver: "SQL Server", sqlite: "SQLite" } as const;
 
 export type AuthorRequest = {
   prompt: string;

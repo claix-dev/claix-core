@@ -316,7 +316,7 @@ export function parseFixedSelect(source: string): FixedSqlParse {
   return { ok: true, placeholders: [...new Set(placeholders)] };
 }
 
-export type SqlEngine = "postgres" | "mysql" | "mariadb";
+export type SqlEngine = "postgres" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
 
 /**
  * Value -> SQL literal. Retrieve sessions run with standard_conforming_strings on

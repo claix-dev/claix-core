@@ -1,7 +1,8 @@
 // Runs one already-validated SELECT in a read-only transaction and returns at most
 // MAX_ROWS rows. The caller has passed it through sql-guard (open routes) or the
 // fixed binder, and through the row scope when the agent has one.
-import { DbError, type Target, withMysql, withPostgres } from "../db/target.ts";
+import { mapSqlServerType, mapSqliteType } from "../db/column-types.ts";
+import { DbError, type Target, withMysql, withPostgres, withSqlite, withSqlServer } from "../db/target.ts";
 import type { LiveTable, TableName } from "../guard/types.ts";
 import { mysqlSession, pgSession } from "../guard/session.ts";
 
@@ -64,6 +65,21 @@ function explain(error: unknown): RetrieveDbError {
     ER_TRUNCATED_WRONG_VALUE: "A value does not match the column type.",
     ER_WRONG_VALUE: "A value does not match the column type.",
     ER_NOT_SUPPORTED_YET: "This database version does not support part of the query.",
+    SQL_229: "The database user has no SELECT on that table.",
+    SQL_230: "The database user has no SELECT on those columns.",
+    SQL_208: "The database cannot find one of the tables in the query.",
+    SQL_207: "The database cannot find one of the columns in the query.",
+    SQL_102: "The database rejected the query syntax.",
+    SQL_156: "The database rejected the query syntax.",
+    SQL_1033: "SQL Server does not allow ORDER BY in a subquery without TOP or OFFSET. Add OFFSET 0 ROWS.",
+    SQL_18456: "The database rejected the user or password.",
+    ELOGIN: "The database rejected the user or password.",
+    TLS_FAILED: "The SQL Server did not accept TLS.",
+    UNSUPPORTED_VERSION: "SQL Server 2017 or newer is required. Azure SQL is accepted from version 12.",
+    SQLITE_ERROR: "SQLite rejected the query.",
+    SQLITE_WRITE: "That statement is not a read.",
+    NOT_SQLITE: "The file is not a SQLite database.",
+    SQLITE_WRITABLE: "The SQLite file opened with write permission. Claix only opens it read-only.",
   };
   const fatal: Record<string, string> = {
     "08006": "The database connection was lost.",
@@ -75,6 +91,10 @@ function explain(error: unknown): RetrieveDbError {
     ETIMEDOUT: "The database connection timed out.",
     PROTOCOL_CONNECTION_LOST: "The database connection was lost.",
     HANDSHAKE_NO_SSL_SUPPORT: "The database server does not support TLS. Set CLAIX_DB_SSL=disable only for a local database.",
+    TLS_FAILED: "The SQL Server did not accept TLS. Use require for a self-signed certificate, or verify-full with CLAIX_DB_SSL_CA.",
+    UNSUPPORTED_VERSION: "SQL Server 2017 or newer is required. Azure SQL is accepted from version 12.",
+    NOT_SQLITE: "The file is not a SQLite database.",
+    SQLITE_WRITABLE: "The SQLite file opened with write permission. Claix only opens it read-only.",
   };
   const lead = fixable[code] ?? fatal[code] ?? "The database rejected the query.";
   const raw = error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 280) : "";
@@ -83,12 +103,26 @@ function explain(error: unknown): RetrieveDbError {
 }
 
 export async function runSelect(target: Target, sql: string): Promise<QueryResult> {
-  const wrapped = `select * from (${sql}) as claix_q limit ${MAX_ROWS + 1}`;
+  const wrapped = target.settings.engine === "sqlserver"
+    ? `SET NOCOUNT ON; SELECT TOP (${MAX_ROWS + 1}) * FROM (${sql}) AS claix_q`
+    : `select * from (${sql}) as claix_q limit ${MAX_ROWS + 1}`;
   const shape = (list: Record<string, unknown>[]): QueryResult => ({
     rows: list.slice(0, MAX_ROWS).map((row) => serialize(row, 0) as Record<string, unknown>),
     truncated: list.length > MAX_ROWS,
   });
   try {
+    if (target.settings.engine === "sqlserver") {
+      return await withSqlServer(target, BUDGET_MS, async (conn) => {
+        const [rows] = await conn.query(wrapped);
+        return shape(Array.isArray(rows) ? rows : []);
+      });
+    }
+    if (target.settings.engine === "sqlite") {
+      return await withSqlite(target, async (conn) => {
+        const [rows] = conn.query(wrapped);
+        return shape(Array.isArray(rows) ? rows : []);
+      });
+    }
     if (target.settings.engine === "postgres") {
       return await withPostgres(target, {
         application: "claix-retrieve",
@@ -116,9 +150,89 @@ export async function runSelect(target: Target, sql: string): Promise<QueryResul
   }
 }
 
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+
+function cell(row: Record<string, unknown>, key: string): string {
+  const value = row[key] ?? row[key.toUpperCase()];
+  return value == null ? "" : String(value);
+}
+
+function groupDescribed(rows: Record<string, unknown>[], typeOf: (dataType: string) => LiveTable["columns"][number]["type"], viewWhen: (row: Record<string, unknown>) => boolean): LiveTable[] {
+  const tables = new Map<string, LiveTable>();
+  for (const row of rows) {
+    const schema = cell(row, "table_schema");
+    const name = cell(row, "table_name");
+    const column = cell(row, "column_name");
+    if (!IDENT.test(schema) || !IDENT.test(name) || !IDENT.test(column)) continue;
+    const key = `${schema}.${name}`;
+    const table = tables.get(key) ?? { schema, name, kind: viewWhen(row) ? "view" : "table", columns: [] };
+    table.columns.push({
+      name: column,
+      type: typeOf(cell(row, "data_type")),
+      cast: null,
+      generated: false,
+      isPrimaryKey: cell(row, "is_pk") === "1" || Number(row.is_pk ?? row.IS_PK) === 1,
+    });
+    tables.set(key, table);
+  }
+  return [...tables.values()];
+}
+
+async function describeSqlServer(target: Target, tables: TableName[]): Promise<LiveTable[]> {
+  const literals: string[] = [];
+  for (const table of tables) {
+    const schema = table.schema ?? "dbo";
+    if (!IDENT.test(schema) || !IDENT.test(table.name)) continue;
+    literals.push(`N'${schema}.${table.name}'`);
+  }
+  if (literals.length === 0) return [];
+  return await withSqlServer(target, BUDGET_MS, async (conn) => {
+    const [rows] = await conn.query(`
+      SELECT c.TABLE_SCHEMA AS table_schema, c.TABLE_NAME AS table_name, t.TABLE_TYPE AS table_type,
+             c.COLUMN_NAME AS column_name, c.DATA_TYPE AS data_type,
+             CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS is_pk
+      FROM INFORMATION_SCHEMA.COLUMNS c
+      JOIN INFORMATION_SCHEMA.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+      LEFT JOIN (
+        SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
+        FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+          ON ku.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND ku.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+         AND ku.TABLE_SCHEMA = tc.TABLE_SCHEMA AND ku.TABLE_NAME = tc.TABLE_NAME
+        WHERE tc.CONSTRAINT_TYPE = N'PRIMARY KEY'
+      ) pk ON pk.TABLE_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
+      WHERE c.TABLE_SCHEMA + N'.' + c.TABLE_NAME IN (${literals.join(", ")})
+      ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
+    `);
+    return groupDescribed(rows, mapSqlServerType, (row) => cell(row, "table_type").toUpperCase() === "VIEW");
+  });
+}
+
+async function describeSqlite(target: Target, tables: TableName[]): Promise<LiveTable[]> {
+  return await withSqlite(target, async (conn) => {
+    const out: LiveTable[] = [];
+    for (const table of tables) {
+      if ((table.schema && table.schema.toLowerCase() !== "main") || !IDENT.test(table.name)) continue;
+      const [rows] = conn.query(`SELECT name, type, pk FROM pragma_table_info('${table.name}')`);
+      const columns = rows.filter((row) => IDENT.test(cell(row, "name"))).map((row) => ({
+        name: cell(row, "name"),
+        type: mapSqliteType(cell(row, "type")),
+        cast: null,
+        generated: false,
+        isPrimaryKey: cell(row, "pk") !== "0" && cell(row, "pk") !== "",
+      }));
+      if (columns.length === 0) continue;
+      out.push({ schema: "main", name: table.name, kind: "table", columns });
+    }
+    return out;
+  });
+}
+
 /** Live column types for route tables, so hand-written routes can list bare column names. */
 export async function describeTables(target: Target, tables: TableName[]): Promise<LiveTable[]> {
   if (tables.length === 0) return [];
+  if (target.settings.engine === "sqlserver") return await describeSqlServer(target, tables);
+  if (target.settings.engine === "sqlite") return await describeSqlite(target, tables);
   if (target.settings.engine === "postgres") {
     return await withPostgres(target, { application: "claix-retrieve", statementTimeoutMs: STATEMENT_TIMEOUT_MS, budgetMs: BUDGET_MS, setup: [] },
       (query) => pgSession(query).catalog(tables, []));

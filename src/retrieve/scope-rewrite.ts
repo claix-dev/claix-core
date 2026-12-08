@@ -8,7 +8,7 @@
 // inside the derived table, so an outer OR / tautology cannot drop it.
 // Unscoped agents never call this module.
 
-export type ScopeEngine = "postgresql" | "mysql" | "mariadb";
+export type ScopeEngine = "postgresql" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
 
 export type ScopeLiteral = string | number;
 
@@ -355,7 +355,8 @@ function predicateSql(predicates: readonly ScopePredicate[], engine: ScopeEngine
 
 function quoteIdent(name: string, engine: ScopeEngine): string {
   if (!COLUMN_RE.test(name)) return '""';
-  if (engine === "postgresql") return `"${name.replace(/"/g, '""')}"`;
+  if (engine === "postgresql" || engine === "sqlite") return `"${name.replace(/"/g, '""')}"`;
+  if (engine === "sqlserver") return `[${name.replace(/]/g, "]]")}]`;
   return `\`${name.replace(/`/g, "``")}\``;
 }
 
@@ -370,8 +371,8 @@ function sqlLiteral(value: ScopeLiteral, engine: ScopeEngine): string | null {
 }
 
 function sqlString(value: string, engine: ScopeEngine): string {
-  if (engine === "postgresql") return `'${value.replace(/'/g, "''")}'`;
-  return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+  if (engine === "mysql" || engine === "mariadb") return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+  return `'${value.replace(/'/g, "''")}'`;
 }
 
 function applyEdits(sql: string, edits: Edit[]): string | null {
@@ -669,7 +670,7 @@ function tokenize(
 ): { ok: true; tokens: Tok[] } | Failure {
   const tokens: Tok[] = [];
   let i = 0;
-  const mysql = engine !== "postgresql";
+  const mysql = engine === "mysql" || engine === "mariadb";
   while (i < sql.length) {
     const ch = sql[i];
     if (ch === " " || ch === "\n" || ch === "\r" || ch === "\t" || ch === "\f") {
@@ -718,6 +719,13 @@ function tokenize(
     }
     if (ch === "`") {
       const parsed = readQuoted(sql, i, "`");
+      if (!parsed) return fail("Could not apply the row scope: there is an unclosed identifier.");
+      tokens.push({ k: "word", v: parsed.value, quoted: true, start: i, end: parsed.next });
+      i = parsed.next;
+      continue;
+    }
+    if (ch === "[") {
+      const parsed = readBracket(sql, i);
       if (!parsed) return fail("Could not apply the row scope: there is an unclosed identifier.");
       tokens.push({ k: "word", v: parsed.value, quoted: true, start: i, end: parsed.next });
       i = parsed.next;
@@ -797,6 +805,25 @@ function skipDollarString(sql: string, start: number): number {
   const end = sql.indexOf(closer, start + closer.length);
   if (end < 0) return -1;
   return end + closer.length;
+}
+
+function readBracket(sql: string, start: number): { value: string; next: number } | null {
+  let i = start + 1;
+  let value = "";
+  while (i < sql.length) {
+    if (sql[i] === "]" && sql[i + 1] === "]") {
+      value += "]";
+      i += 2;
+      continue;
+    }
+    if (sql[i] === "]") {
+      if (!value) return null;
+      return { value, next: i + 1 };
+    }
+    value += sql[i];
+    i++;
+  }
+  return null;
 }
 
 function readQuoted(

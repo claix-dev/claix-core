@@ -78,3 +78,43 @@ export function mapMysqlType(dataType: string, columnType: string): ClaixPgType 
       return "string";
   }
 }
+
+export function mapSqliteType(declared: string): ClaixPgType {
+  const type = declared.trim().toLowerCase().replace(/\(.*\)/, "").trim();
+  if (!type) return "string";
+  if (type === "boolean" || type === "bool") return "boolean";
+  if (["int", "integer", "tinyint", "smallint", "mediumint", "bigint", "int2", "int8"].includes(type)) return "int";
+  if (["real", "double", "float", "numeric", "decimal"].includes(type)) return "numeric";
+  if (["date", "datetime", "timestamp"].includes(type)) return "timestamp";
+  if (type === "json" || type === "jsonb") return "json";
+  return "string";
+}
+
+export function mapSqlServerType(dataType: string): ClaixPgType {
+  switch (dataType.toLowerCase()) {
+    case "bit":
+      return "boolean";
+    case "tinyint":
+    case "smallint":
+    case "int":
+    case "integer":
+    case "bigint":
+      return "int";
+    case "decimal":
+    case "numeric":
+    case "float":
+    case "real":
+    case "money":
+    case "smallmoney":
+      return "numeric";
+    case "date":
+    case "datetime":
+    case "datetime2":
+    case "smalldatetime":
+    case "datetimeoffset":
+    case "time":
+      return "timestamp";
+    default:
+      return "string";
+  }
+}

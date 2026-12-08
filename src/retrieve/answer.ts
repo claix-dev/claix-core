@@ -10,6 +10,8 @@ import { type CatalogTable, fixedMatcherSystem, plannerSystem, type PromptEngine
 import { MAX_ROWS, type QueryResult, RetrieveDbError } from "./run.ts";
 import { applyRowScope, listBaseTables, type ScopeEngine } from "./scope-rewrite.ts";
 import { validateMysqlRetrieveSql } from "./sql-guard-mysql.ts";
+import { validateSqlServerRetrieveSql } from "./sql-guard-sqlserver.ts";
+import { validateSqliteRetrieveSql } from "./sql-guard-sqlite.ts";
 import { validateRetrieveSql } from "./sql-guard.ts";
 
 export const MAX_ATTEMPTS = 3;
@@ -327,7 +329,13 @@ export class Retriever {
     Object.assign(trace, { route: null, mode: null, sql: null, rows: null, error: null });
 
     const system = await this.planner();
-    const validate = this.deps.engine === "postgres" ? validateRetrieveSql : validateMysqlRetrieveSql;
+    const validate = this.deps.engine === "mysql" || this.deps.engine === "mariadb"
+      ? validateMysqlRetrieveSql
+      : this.deps.engine === "sqlserver"
+        ? validateSqlServerRetrieveSql
+        : this.deps.engine === "sqlite"
+          ? validateSqliteRetrieveSql
+          : validateRetrieveSql;
     let feedback = "";
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       let raw: string;

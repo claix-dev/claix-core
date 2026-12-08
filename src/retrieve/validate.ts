@@ -9,7 +9,10 @@ import { describeTables, RetrieveDbError, runSelect } from "./run.ts";
 export type RouteReport = { route: string; ok: boolean; issues: string[] };
 
 function quote(name: string, target: Target) {
-  return target.settings.engine === "postgres" ? `"${name.replace(/"/g, '""')}"` : `\`${name.replace(/`/g, "``")}\``;
+  const engine = target.settings.engine;
+  if (engine === "mysql" || engine === "mariadb") return `\`${name.replace(/`/g, "``")}\``;
+  if (engine === "sqlserver") return `[${name.replace(/]/g, "]]")}]`;
+  return `"${name.replace(/"/g, '""')}"`;
 }
 
 async function probe(target: Target, sql: string, issues: string[], label: string) {

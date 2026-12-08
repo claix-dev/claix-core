@@ -1,13 +1,13 @@
 // The only place that reads process.env. Everything else receives CoreEnv.
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import path from "node:path";
 import { isLocalHost, type SsrfPolicy } from "./db/net.ts";
 
-export type Engine = "postgres" | "mysql" | "mariadb";
+export type Engine = "postgres" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
 export type SslMode = "disable" | "require" | "verify-full";
 
-export type DbSettings = {
-  engine: Engine;
+export type ServerSettings = {
+  engine: "postgres" | "mysql" | "mariadb" | "sqlserver";
   host: string;
   port: number;
   database: string;
@@ -16,6 +16,14 @@ export type DbSettings = {
   ssl: SslMode;
   ca: string | null;
 };
+
+export type SqliteSettings = {
+  engine: "sqlite";
+  path: string;
+  database: string;
+};
+
+export type DbSettings = ServerSettings | SqliteSettings;
 
 export type LlmSettings = {
   key: string | null;
@@ -86,34 +94,78 @@ function flag(source: Source, name: string, fallback: boolean, issues: string[])
   return fallback;
 }
 
-const ENGINES: Record<string, Engine> = { postgres: "postgres", postgresql: "postgres", mysql: "mysql", mariadb: "mariadb" };
+const ENGINES: Record<string, Engine> = {
+  postgres: "postgres",
+  postgresql: "postgres",
+  mysql: "mysql",
+  mariadb: "mariadb",
+  sqlserver: "sqlserver",
+  mssql: "sqlserver",
+  sqlite: "sqlite",
+};
+const ENGINE_LIST = "postgres, mysql, mariadb, sqlserver or sqlite";
+const SQLITE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 
-function readDb(source: Source, issues: string[]): { db: DbSettings | null; dbIssues: string[] } {
+function readSqlite(source: Source, cwd: string): { db: DbSettings | null; dbIssues: string[] } {
+  const dbIssues: string[] = [];
+  const file = value(source, "CLAIX_DB_PATH");
+  if (!file) return { db: null, dbIssues: ["CLAIX_DB_PATH is not set. SQLite is a file on this machine, not a host."] };
+  const full = path.resolve(cwd, file);
+  let header = Buffer.alloc(0);
+  try {
+    const fd = openSync(full, "r");
+    try {
+      const buf = Buffer.alloc(16);
+      const n = readSync(fd, buf, 0, 16, 0);
+      header = buf.subarray(0, n);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { db: null, dbIssues: [`CLAIX_DB_PATH points to ${full}, which cannot be read.`] };
+  }
+  if (header.length < 16 || header.subarray(0, 15).toString("utf8") !== "SQLite format 3" || header[15] !== 0) {
+    return { db: null, dbIssues: ["CLAIX_DB_PATH is not a SQLite 3 file."] };
+  }
+  const stem = path.basename(full).replace(/\.[^.]+$/, "");
+  const named = value(source, "CLAIX_DB_NAME");
+  const database = named ?? (SQLITE_NAME.test(stem) ? stem : "sqlite");
+  if (!SQLITE_NAME.test(database)) dbIssues.push("CLAIX_DB_NAME must be a letter followed by letters, digits or underscores.");
+  if (dbIssues.length > 0) return { db: null, dbIssues };
+  return { db: { engine: "sqlite", path: full, database }, dbIssues: [] };
+}
+
+function readDb(source: Source, issues: string[], cwd: string): { db: DbSettings | null; dbIssues: string[] } {
   const dbIssues: string[] = [];
   const engineRaw = value(source, "CLAIX_DB_ENGINE");
+  const engine = engineRaw ? ENGINES[engineRaw.toLowerCase()] : undefined;
+  const sqlitePath = value(source, "CLAIX_DB_PATH");
+  if (engine === "sqlite") return readSqlite(source, cwd);
   const host = value(source, "CLAIX_DB_HOST")?.toLowerCase() ?? null;
   const database = value(source, "CLAIX_DB_NAME");
   const user = value(source, "CLAIX_DB_USER");
   const password = secret(source, "CLAIX_DB_PASSWORD", issues);
-  const anySet = [engineRaw, host, database, user, password].some((item) => item !== null);
-  if (!anySet) return { db: null, dbIssues: ["No database is configured. Set CLAIX_DB_ENGINE, CLAIX_DB_HOST, CLAIX_DB_NAME, CLAIX_DB_USER and CLAIX_DB_PASSWORD."] };
+  const anySet = [engineRaw, host, database, user, password, sqlitePath].some((item) => item !== null);
+  if (!anySet) return { db: null, dbIssues: ["No database is configured. Set CLAIX_DB_ENGINE, CLAIX_DB_HOST, CLAIX_DB_NAME, CLAIX_DB_USER and CLAIX_DB_PASSWORD. For SQLite, set CLAIX_DB_ENGINE=sqlite and CLAIX_DB_PATH."] };
 
-  const engine = engineRaw ? ENGINES[engineRaw.toLowerCase()] : undefined;
-  if (!engineRaw) dbIssues.push("CLAIX_DB_ENGINE is not set (postgres, mysql or mariadb).");
-  else if (!engine) dbIssues.push(`CLAIX_DB_ENGINE must be postgres, mysql or mariadb (got "${engineRaw}").`);
+  if (!engineRaw) dbIssues.push(`CLAIX_DB_ENGINE is not set (${ENGINE_LIST}).`);
+  else if (!engine) dbIssues.push(`CLAIX_DB_ENGINE must be ${ENGINE_LIST} (got "${engineRaw}").`);
+  if (sqlitePath && !engine) dbIssues.push("CLAIX_DB_PATH is set. Use CLAIX_DB_ENGINE=sqlite.");
   if (!host) dbIssues.push("CLAIX_DB_HOST is not set.");
   if (!database) dbIssues.push("CLAIX_DB_NAME is not set.");
   if (!user) dbIssues.push("CLAIX_DB_USER is not set.");
   if (!password) dbIssues.push("CLAIX_DB_PASSWORD (or CLAIX_DB_PASSWORD_FILE) is not set.");
 
   const portRaw = value(source, "CLAIX_DB_PORT");
-  const port = portRaw === null ? (engine === "postgres" ? 5432 : 3306) : Number(portRaw);
+  const port = portRaw === null ? (engine === "postgres" ? 5432 : engine === "sqlserver" ? 1433 : 3306) : Number(portRaw);
   if (!Number.isInteger(port) || port < 1 || port > 65535) dbIssues.push(`CLAIX_DB_PORT must be a TCP port (got "${portRaw}").`);
 
   const sslRaw = value(source, "CLAIX_DB_SSL")?.toLowerCase() ?? "require";
   const ssl = (["disable", "require", "verify-full"] as const).find((mode) => mode === sslRaw);
   if (!ssl) dbIssues.push(`CLAIX_DB_SSL must be disable, require or verify-full (got "${sslRaw}").`);
-  if (ssl === "disable" && host && !isLocalHost(host)) {
+  if (engine === "sqlserver" && ssl === "disable") {
+    dbIssues.push("CLAIX_DB_SSL=disable is not available for SQL Server. Use require, or verify-full with CLAIX_DB_SSL_CA.");
+  } else if (ssl === "disable" && host && !isLocalHost(host)) {
     dbIssues.push(`CLAIX_DB_SSL=disable is only allowed for localhost and single-label hosts such as a compose service name (got "${host}"). Use require.`);
   }
 
@@ -154,7 +206,7 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
     allowPrivate: flag(source, "CLAIX_ALLOW_PRIVATE_DB", true, issues),
     allowMetadata: flag(source, "CLAIX_ALLOW_DB_METADATA_IP", false, issues),
   };
-  const { db, dbIssues } = readDb(source, issues);
+  const { db, dbIssues } = readDb(source, issues, cwd);
 
   const llm: LlmSettings = {
     key: secret(source, "USER_LLM_KEY", issues),
