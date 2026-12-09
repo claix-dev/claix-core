@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Self-hosted Guard (write policy) and Retrieve (read routes) for AI agents. YAML config, REST and MCP, Postgres, MySQL, MariaDB, SQL Server, and SQLite.",
   "license": "Apache-2.0",
+  "mcpName": "io.github.claix-dev/claix-core",
   "type": "module",
   "homepage": "https://github.com/claix-dev/claix-core#readme",
   "repository": {

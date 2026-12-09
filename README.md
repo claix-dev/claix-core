@@ -62,7 +62,13 @@ curl -s localhost:8787/retrieve/acme-portal \
 { "rows": [] }
 ```
 
-The same server, as a local MCP for Cursor or Claude Desktop. Set `CLAIX_API_KEY` and `CLAIX_CONFIG_DIR` in the environment first.
+The same order against the unscoped `shop` agent returns the row (`Initech Labs`). The block is the scope, not the route.
+
+Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`). The image is `ghcr.io/claix-dev/claix-core`. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Give Claix a read-only role: it reads the rows a write would touch and never runs the write. Every engine uses the same Guard: insert, update, delete, and the structural permissions.
+
+## MCP Server Setup
+
+Copy this into Claude Desktop, Claude Code, or Cursor. It starts Core on your machine. Point `CLAIX_CONFIG_DIR` at your `claix/` folder and set the `CLAIX_DB_*` variables for PostgreSQL, MySQL, MariaDB, SQL Server, or SQLite.
 
 ```json
 {
@@ -75,11 +81,20 @@ The same server, as a local MCP for Cursor or Claude Desktop. Set `CLAIX_API_KEY
 }
 ```
 
-`claix_guard_check` before any statement that is not a plain `SELECT`. `claix_retrieve_ask` for reads. Run the SQL only when `allowed` is true.
+`claix_guard_check` before any statement that is not a plain `SELECT` (insert, update, delete, truncate, alter, drop, create, grant, merge, routines). `claix_retrieve_ask` for reads. Run the SQL only when `allowed` is true.
 
-The same order against the unscoped `shop` agent returns the row (`Initech Labs`). The block is the scope, not the route.
+Remote, Claix Cloud, if you do not want a local process: `"url": "https://www.claix.dev/mcp"` with your Cloud API key in the `x-api-key` header.
 
-Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`). The image is `ghcr.io/claix-dev/claix-core`. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Give Claix a read-only role: it reads the rows a write would touch and never runs the write. Every engine uses the same Guard: insert, update, delete, and the structural permissions.
+```json
+{
+  "mcpServers": {
+    "claix": {
+      "url": "https://www.claix.dev/mcp",
+      "headers": { "x-api-key": "<YOUR_API_KEY>" }
+    }
+  }
+}
+```
 
 ## Architecture
 
@@ -88,14 +103,14 @@ Guard never calls a model. It parses, rebuilds the affected rows, and evaluates 
 ```mermaid
 flowchart LR
   Agent[Agent] --> Check["POST /check-sql"]
-  Check --> Ast[Postgres or MySQL AST]
+  Check --> Ast[SQL AST]
   Ast --> Rows[Affected-row preflight]
   Rows --> Rules[YAML permissions]
   Rules --> Verdict[allow, deny, or needs_approval]
   Agent --> Retrieve["POST /retrieve/agent"]
   Retrieve --> Scope[scope rewrite]
   Scope --> SqlGuard[sql-guard]
-  SqlGuard --> Db[(Postgres or MySQL)]
+  SqlGuard --> Db[(Your database)]
   Retrieve -.->|question or razonada only| Llm[Your model key]
 ```
 

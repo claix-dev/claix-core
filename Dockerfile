@@ -11,7 +11,8 @@ RUN npm run build && npm prune --omit=dev
 FROM node:22-alpine
 LABEL org.opencontainers.image.source="https://github.com/claix-dev/claix-core" \
       org.opencontainers.image.description="Claix Core: controlled database access for AI agents" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.claix-dev/claix-core"
 ENV NODE_ENV=production \
     CLAIX_BIND=0.0.0.0 \
     CLAIX_PORT=8787 \

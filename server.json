@@ -1,0 +1,159 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.claix-dev/claix-core",
+  "title": "Claix Core",
+  "description": "Guard and Retrieve for agents. Postgres, MySQL, SQL Server, and SQLite.",
+  "websiteUrl": "https://www.claix.dev",
+  "repository": {
+    "url": "https://github.com/claix-dev/claix-core",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@claix-dev/core",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "CLAIX_CONFIG_DIR",
+          "description": "Folder with guards, routes, and agents YAML. Default ./claix.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_ENGINE",
+          "description": "postgres, mysql, mariadb, sqlserver, or sqlite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_HOST",
+          "description": "Database host. Not used for SQLite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_PORT",
+          "description": "Database port. Defaults: 5432, 3306, or 1433.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_NAME",
+          "description": "Database name.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_USER",
+          "description": "Read-only database user. Not used for SQLite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_PASSWORD",
+          "description": "Database password. Not used for SQLite.",
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "CLAIX_DB_PATH",
+          "description": "SQLite file path when CLAIX_DB_ENGINE=sqlite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_SCHEMA",
+          "description": "Schema for unqualified tables. Default public, the database name, dbo, or main.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_SSL",
+          "description": "disable (local only), require, or verify-full. SQL Server cannot use disable.",
+          "format": "string"
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/claix-dev/claix-core:0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "CLAIX_CONFIG_DIR",
+          "description": "Folder with guards, routes, and agents YAML. The image default is /claix.",
+          "format": "string",
+          "default": "/claix"
+        },
+        {
+          "name": "CLAIX_DB_ENGINE",
+          "description": "postgres, mysql, mariadb, sqlserver, or sqlite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_HOST",
+          "description": "Database host. Not used for SQLite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_NAME",
+          "description": "Database name.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_USER",
+          "description": "Read-only database user. Not used for SQLite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_PASSWORD",
+          "description": "Database password. Not used for SQLite.",
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "CLAIX_DB_PATH",
+          "description": "SQLite file path inside the container when CLAIX_DB_ENGINE=sqlite.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_SCHEMA",
+          "description": "Schema for unqualified tables. Default public, the database name, dbo, or main.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_SSL",
+          "description": "disable (local only), require, or verify-full. SQL Server cannot use disable.",
+          "format": "string"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://www.claix.dev/mcp",
+      "headers": [
+        {
+          "name": "x-api-key",
+          "description": "Claix Cloud API key.",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

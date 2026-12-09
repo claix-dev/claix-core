@@ -29,8 +29,9 @@ function tools(ctx: CoreContext) {
       name: RETRIEVE_TOOL,
       title: "Ask the database through a Claix agent",
       description: [
-        "Read data through a Claix Retrieve agent. Either call a fixed route with its variables (fast, exact),",
-        "or ask up to 5 questions in plain language. Results are rows (bruto agents) or typed values (razonada agents, which need a format per question).",
+        "Read data through a Claix Retrieve agent on PostgreSQL, MySQL, MariaDB, SQL Server, or SQLite.",
+        "Either call a fixed route with its variables (fast, exact), or ask up to 5 questions in plain language.",
+        "Results are rows (bruto agents) or typed values (razonada agents, which need a format per question).",
         agents.length ? `Agents:\n${catalog}` : "No agent is configured yet.",
       ].join(" "),
       inputSchema: {
@@ -51,12 +52,12 @@ function tools(ctx: CoreContext) {
     {
       name: GUARD_TOOL,
       title: "Check a write before running it",
-      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Run the statement only when allowed is true; when needs_approval is true, ask a person first. Claix never runs the statement.",
+      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. Run the statement only when allowed is true; when needs_approval is true, ask a person first. Claix never runs the statement.",
       inputSchema: {
         type: "object",
         properties: {
           sql: { type: "string", description: "The exact statement you intend to run." },
-          params: { type: "array", description: "Bound parameters ($1.. on PostgreSQL, ? on MySQL), as your driver would send them." },
+          params: { type: "array", description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
         },
         required: ["sql"],
         additionalProperties: false,
