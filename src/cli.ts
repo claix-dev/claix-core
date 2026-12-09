@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { serve } from "@hono/node-server";
@@ -152,10 +153,25 @@ function start() {
   process.on("SIGTERM", stop);
 }
 
-/** stdio MCP: the client owns the process, so there is no HTTP key to check and stdout is the protocol. */
+/** stdio MCP: the client owns the process, so there is no HTTP key to check and stdout is the protocol.
+ * A cold start (no database, no YAML) still answers initialize and tools/list. */
 function startMcp() {
-  process.env.CLAIX_API_KEY ??= `stdio-${randomBytes(16).toString("hex")}`;
-  const { env, config } = boot();
+  if (!process.env.CLAIX_API_KEY || process.env.CLAIX_API_KEY.trim().length < 16) {
+    process.env.CLAIX_API_KEY = `stdio-${randomBytes(16).toString("hex")}`;
+  }
+  let booted: ReturnType<typeof boot>;
+  try {
+    booted = boot();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.split("\n")[0] : "invalid environment";
+    process.stderr.write(`claix: starting with no database and no config (${reason}).\n`);
+    for (const key of ["CLAIX_DB_ENGINE", "CLAIX_DB_HOST", "CLAIX_DB_PORT", "CLAIX_DB_NAME", "CLAIX_DB_USER", "CLAIX_DB_PASSWORD", "CLAIX_DB_PASSWORD_FILE", "CLAIX_DB_PATH", "CLAIX_DB_SSL", "CLAIX_DB_SSL_CA", "CLAIX_DB_SCHEMA", "CLAIX_GUARD_UNMATCHED", "CLAIX_LOG_LEVEL", "CLAIX_PORT", "CLAIX_TRACES", "CLAIX_ALLOW_PRIVATE_DB", "CLAIX_ALLOW_DB_METADATA_IP", "USER_LLM_BASE_URL", "DATABASE_URL"]) {
+      delete process.env[key];
+    }
+    process.env.CLAIX_CONFIG_DIR = path.join(tmpdir(), `claix-empty-${randomBytes(4).toString("hex")}`);
+    booted = boot();
+  }
+  const { env, config } = booted;
   const log = createLogger(env.logLevel, (line) => process.stderr.write(line + "\n"));
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   serveMcpStdio(createContext(env, config, tracer, log));

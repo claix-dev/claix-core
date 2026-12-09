@@ -64,7 +64,7 @@ curl -s localhost:8787/retrieve/acme-portal \
 
 The same order against the unscoped `shop` agent returns the row (`Initech Labs`). The block is the scope, not the route.
 
-Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`). The image is `ghcr.io/claix-dev/claix-core`. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Give Claix a read-only role: it reads the rows a write would touch and never runs the write. Every engine uses the same Guard: insert, update, delete, and the structural permissions.
+Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`). The image is `ghcr.io/claix-dev/claix-core` and starts `mcp` on stdio. Pass `serve` for the HTTP API, as the compose file does. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Give Claix a read-only role: it reads the rows a write would touch and never runs the write. Every engine uses the same Guard: insert, update, delete, and the structural permissions.
 
 ## MCP Server Setup
 
@@ -250,6 +250,7 @@ Replace the sample service. Keep the YAML mount. `disable` is only valid for loc
 services:
   claix:
     image: ghcr.io/claix-dev/claix-core
+    command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}
       CLAIX_DB_ENGINE: postgres

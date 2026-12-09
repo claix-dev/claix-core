@@ -27,7 +27,7 @@ Use a read-only database role. Claix reads rows to evaluate a write. It never ru
 
 ```text
 claix init       .env and a claix/ skeleton
-claix serve      HTTP server (the default)
+claix serve      HTTP server (the CLI default; the image default is mcp)
 claix mcp        MCP on stdin/stdout
 claix validate   config plus the live schema
 claix version

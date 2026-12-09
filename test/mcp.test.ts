@@ -53,6 +53,31 @@ test("mcp: tool errors come back as tool results, protocol errors as JSON-RPC er
   assert.equal((await rpc(null, { raw: "{not json" })).body.error.code, -32700);
 });
 
+test("mcp: a cold start with no database and no config still lists tools", async () => {
+  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.resolve(import.meta.dirname, "../src/cli.ts"), "mcp"], {
+    cwd: mkdtempSync(path.join(tmpdir(), "claix-cold-")),
+    env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, DATABASE_URL: "" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { out += chunk; });
+  child.stdin.end([
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "claix_guard_check", arguments: { sql: "delete from orders" } } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "claix_retrieve_ask", arguments: { agent: "shop", question: "status" } } }),
+  ].join("\n") + "\n");
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+  assert.equal(code, 0);
+  const lines = out.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(lines[0].result.serverInfo.name, "claix-core");
+  assert.deepEqual(lines[1].result.tools.map((tool: { name: string }) => tool.name), ["claix_retrieve_ask", "claix_guard_check"]);
+  assert.equal(lines[2].result.isError, false);
+  assert.equal(lines[2].result.structuredContent.allowed, false);
+  assert.equal(lines[3].result.isError, true);
+  assert.equal(lines[3].result.structuredContent.error, "agent_not_found");
+});
+
 test("mcp: `claix mcp` speaks the same protocol over stdio and keeps stdout clean", async () => {
   const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.resolve(import.meta.dirname, "../src/cli.ts"), "mcp"], {
     cwd: mkdtempSync(path.join(tmpdir(), "claix-stdio-")),

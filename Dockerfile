@@ -27,6 +27,6 @@ USER node
 VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.CLAIX_PORT||8787)+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+  CMD node -e "const c=require('fs').readFileSync('/proc/1/cmdline'); if (c.includes('mcp')) process.exit(0); fetch('http://127.0.0.1:'+(process.env.CLAIX_PORT||8787)+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
 ENTRYPOINT ["node", "/app/dist/cli.js"]
-CMD ["serve"]
+CMD ["mcp"]
