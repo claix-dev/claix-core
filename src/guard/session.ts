@@ -1,8 +1,10 @@
 // The customer database side of a check: one read-only session per call. Guard only
 // reads: the catalog, the rows a statement would touch, and the tables the rules look at.
-import { mapMysqlType, mapPgType } from "../db/column-types.ts";
+import { mapMysqlType, mapPgType, mapSqlServerType, mapSqliteType } from "../db/column-types.ts";
 import type { MysqlConnection } from "../db/mysql.ts";
-import { DbError, type Target, withMysql, withPostgres } from "../db/target.ts";
+import type { SqlServerConnection } from "../db/sqlserver.ts";
+import type { SqliteConnection } from "../db/sqlite.ts";
+import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqlite } from "../db/target.ts";
 import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 
 const STATEMENT_TIMEOUT_MS = 5_000;
@@ -182,10 +184,222 @@ export function dialectOf(engine: Target["settings"]["engine"]): Dialect {
   return "mysql";
 }
 
+function sqlLiteral(value: unknown, national: boolean): string {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "boolean") return value ? "1" : "0";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "NULL";
+  if (typeof value === "bigint") return value.toString();
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const quoted = `'${text.replace(/'/g, "''")}'`;
+  return national ? `N${quoted}` : quoted;
+}
+
+/** Replaces ? outside quotes. The SQL Server and SQLite clients do not bind parameters. */
+function inlineParams(sql: string, params: unknown[], national: boolean): string {
+  let index = 0;
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote && sql[i + 1] === quote) {
+        out += sql[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "?") {
+      if (index >= params.length) throw new DbError("bad_params", "The check is missing a parameter.");
+      out += sqlLiteral(params[index], national);
+      index += 1;
+      continue;
+    }
+    out += ch;
+  }
+  if (index !== params.length) throw new DbError("bad_params", "The check has too many parameters.");
+  return out;
+}
+
+function assertSelect(sql: string) {
+  const text = sql.trim();
+  if (!/^(select|with)\b/i.test(text)) throw new DbError("not_select", "Guard only runs a SELECT while it checks a write.");
+}
+
+function cell(row: Record<string, unknown>, name: string): unknown {
+  if (name in row) return row[name];
+  const found = Object.keys(row).find((key) => key.toLowerCase() === name.toLowerCase());
+  return found ? row[found] : undefined;
+}
+
+function sqlServerCast(dataType: string): string | null {
+  switch (dataType.toLowerCase()) {
+    case "bit":
+      return "bit";
+    case "tinyint":
+    case "smallint":
+    case "int":
+    case "integer":
+      return "int";
+    case "bigint":
+      return "bigint";
+    case "decimal":
+    case "numeric":
+    case "money":
+    case "smallmoney":
+    case "float":
+    case "real":
+      return "decimal(38,10)";
+    case "date":
+    case "datetime":
+    case "datetime2":
+    case "smalldatetime":
+    case "datetimeoffset":
+      return "datetime2";
+    case "char":
+    case "varchar":
+    case "nchar":
+    case "nvarchar":
+    case "text":
+    case "ntext":
+      return "nvarchar(max)";
+    default:
+      return null;
+  }
+}
+
+function sqliteCast(declared: string): string | null {
+  const type = mapSqliteType(declared);
+  if (type === "int" || type === "boolean") return "INTEGER";
+  if (type === "numeric") return "REAL";
+  return "TEXT";
+}
+
+const SQLSERVER_SYSTEM = new Set(["sys", "information_schema", "guest"]);
+
+function quoteSqlite(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
+  return {
+    async catalog(qualified, bare) {
+      const pairs = qualified
+        .map((table) => [(table.schema ?? "").toLowerCase(), table.name.toLowerCase()])
+        .filter(([schema]) => schema.length > 0 && !SQLSERVER_SYSTEM.has(schema));
+      const bareNames = bare.map((name) => name.toLowerCase());
+      if (pairs.length === 0 && bareNames.length === 0) return [];
+      const pairSql = pairs.length
+        ? pairs.map(([schema, name]) => `(LOWER(c.TABLE_SCHEMA) = ${sqlLiteral(schema, true)} AND LOWER(c.TABLE_NAME) = ${sqlLiteral(name, true)})`).join(" OR ")
+        : "1 = 0";
+      const bareSql = bareNames.length
+        ? `LOWER(c.TABLE_NAME) IN (${bareNames.map((name) => sqlLiteral(name, true)).join(", ")})`
+        : "1 = 0";
+      const [rows] = await db.query(
+        `SELECT c.TABLE_SCHEMA AS s, c.TABLE_NAME AS t, t.TABLE_TYPE AS k, c.COLUMN_NAME AS name, c.DATA_TYPE AS dt,
+                CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS pk
+         FROM INFORMATION_SCHEMA.COLUMNS c
+         JOIN INFORMATION_SCHEMA.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+         LEFT JOIN (
+           SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
+           FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+           JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+             ON ku.CONSTRAINT_NAME = tc.CONSTRAINT_NAME AND ku.TABLE_SCHEMA = tc.TABLE_SCHEMA AND ku.TABLE_NAME = tc.TABLE_NAME
+           WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+         ) pk ON pk.TABLE_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME AND pk.COLUMN_NAME = c.COLUMN_NAME
+         WHERE c.TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest')
+           AND (${pairSql} OR ${bareSql})
+         ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION`,
+      );
+      const tables = new Map<string, LiveTable>();
+      for (const row of rows) {
+        const schema = String(cell(row, "s") ?? "");
+        const name = String(cell(row, "t") ?? "");
+        if (!schema || !name || SQLSERVER_SYSTEM.has(schema.toLowerCase())) continue;
+        const key = `${schema}.${name}`;
+        const kind = String(cell(row, "k") ?? "").toUpperCase();
+        const table = tables.get(key) ?? { schema, name, kind: kind === "BASE TABLE" ? "table" : kind === "VIEW" ? "view" : "other", columns: [] };
+        const dataType = String(cell(row, "dt") ?? "");
+        table.columns.push({
+          name: String(cell(row, "name") ?? ""),
+          type: mapSqlServerType(dataType),
+          cast: sqlServerCast(dataType),
+          generated: false,
+          isPrimaryKey: Number(cell(row, "pk") ?? 0) === 1,
+        });
+        tables.set(key, table);
+      }
+      return [...tables.values()];
+    },
+    async run(sql, params) {
+      const text = inlineParams(sql, params, true);
+      assertSelect(text);
+      const [rows] = await db.query(text);
+      return rows[0] ?? {};
+    },
+  };
+}
+
+function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Session {
+  return {
+    async catalog(qualified, bare) {
+      const wanted = new Set<string>();
+      const logical = schema.toLowerCase();
+      for (const table of qualified) {
+        const home = (table.schema ?? logical).toLowerCase();
+        if (home !== logical && home !== "main") continue;
+        wanted.add(table.name.toLowerCase());
+      }
+      for (const name of bare) wanted.add(name.toLowerCase());
+      if (wanted.size === 0) return [];
+      const [master] = db.query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`);
+      const tables: LiveTable[] = [];
+      for (const row of master) {
+        const name = String(cell(row, "name") ?? "");
+        if (!wanted.has(name.toLowerCase())) continue;
+        const kind = String(cell(row, "type") ?? "").toLowerCase() === "view" ? "view" : "table";
+        const [info] = db.query(`PRAGMA table_info(${quoteSqlite(name)})`, "internal");
+        tables.push({
+          schema,
+          name,
+          kind,
+          columns: info.map((column) => {
+            const declared = String(cell(column, "type") ?? "");
+            return {
+              name: String(cell(column, "name") ?? ""),
+              type: mapSqliteType(declared),
+              cast: sqliteCast(declared),
+              generated: false,
+              isPrimaryKey: Number(cell(column, "pk") ?? 0) > 0,
+            };
+          }),
+        });
+      }
+      return tables;
+    },
+    async run(sql, params) {
+      const text = inlineParams(sql, params, false);
+      assertSelect(text);
+      const [rows] = db.query(text, "select");
+      return rows[0] ?? {};
+    },
+  };
+}
+
 /** Opens a read-only session on the configured database, runs the work inside it and always closes it. */
 export async function withGuardSession<T>(target: Target, work: (session: Session) => Promise<T>): Promise<T> {
-  if (target.settings.engine === "sqlserver" || target.settings.engine === "sqlite") {
-    throw new DbError("retrieve_only", "This engine is retrieve-only. Guard allows reads and denies writes without opening a write session.");
+  if (target.settings.engine === "sqlserver") {
+    return await withSqlServer(target, SESSION_BUDGET_MS, (conn) => work(sqlServerSession(conn)));
+  }
+  if (target.settings.engine === "sqlite") {
+    return await withSqlite(target, (conn) => work(sqliteSession(conn, target.settings.schema)));
   }
   if (target.settings.engine === "postgres") {
     return await withPostgres(target, {
@@ -195,7 +409,7 @@ export async function withGuardSession<T>(target: Target, work: (session: Sessio
       setup: [
         "set local lock_timeout = 1000",
         "set local idle_in_transaction_session_timeout = 20000",
-        "set local search_path = public",
+        `set local search_path = ${target.settings.schema === "public" ? "public" : `"${target.settings.schema.replace(/"/g, '""')}"`}`,
         "set local timezone = 'UTC'",
         "set local standard_conforming_strings = on",
       ],

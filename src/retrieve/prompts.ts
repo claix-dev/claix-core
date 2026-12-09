@@ -61,7 +61,7 @@ If no route fits:
 
 Contract:
 - One SELECT statement. No INSERT, UPDATE, DELETE, DDL, SELECT INTO, EXEC, OPENROWSET, several statements, or any function outside the list.
-- Always write tables as schema.table, usually dbo.table, exactly as the route lists them. Only tables and columns of the chosen route.
+- Always write tables as schema.table, exactly as the route lists them. The default schema is CLAIX_DB_SCHEMA (dbo unless the operator set another). Only tables and columns of the chosen route.
 - No SELECT * and no table.*. Name every column. Give every selected column a distinct alias.
 - Text only in single quotes. Names that need quoting use brackets ([order]). No double quotes, no comments, no @ variables, no backslashes.
 - This is SQL Server, not PostgreSQL: there is no ILIKE, ::, LIMIT, DISTINCT ON, FILTER (WHERE), NULLS FIRST/LAST, date_trunc, or || for concatenation.
@@ -86,7 +86,7 @@ If no route fits:
 
 Contract:
 - One SELECT statement. No INSERT, UPDATE, DELETE, DDL, SELECT INTO, ATTACH, DETACH, PRAGMA, several statements, or any function outside the list.
-- Always write tables as main.table, exactly as the route lists them. Only tables and columns of the chosen route.
+- Always write tables as schema.table, exactly as the route lists them. The default schema is CLAIX_DB_SCHEMA (main unless the operator set another). The file itself is SQLite's main database. Only tables and columns of the chosen route.
 - No SELECT * and no table.*. Name every column.
 - Text in single quotes. Quote names with double quotes. No comments.
 - This is SQLite: there is no ILIKE, ::, DISTINCT ON, FILTER (WHERE), or jsonb_*. Use CAST(value AS type). Case-insensitive search is LOWER(col) LIKE LOWER('%text%'). Paging is LIMIT n OFFSET m.

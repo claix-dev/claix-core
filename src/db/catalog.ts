@@ -431,8 +431,9 @@ async function readSqlite(target: Target, tables: string[]): Promise<Catalog> {
       if (out.length >= MAX_CATALOG_TABLES) break;
       const name = field(item, "name");
       if (!IDENT.test(name)) continue;
-      const id = `main.${name}`;
-      if (wanted.size > 0 && !wanted.has(id.toLowerCase())) continue;
+      const id = `${target.settings.schema}.${name}`;
+      const aliases = [id.toLowerCase(), `main.${name}`.toLowerCase()];
+      if (wanted.size > 0 && !aliases.some((item) => wanted.has(item))) continue;
       const [columns] = conn.query(`SELECT name, type, [notnull], pk FROM pragma_table_info('${name}')`);
       const table: CatalogTable = { name: id, kind: field(item, "type") === "view" ? "view" : "table", comment: "", primary_key: [], unique: [], checks: [], columns: [] };
       for (const column of columns) {
@@ -461,7 +462,7 @@ async function readSqlite(target: Target, tables: string[]): Promise<Catalog> {
         const fromColumn = field(fk, "from");
         const toColumn = field(fk, "to");
         if (!IDENT.test(targetName) || !IDENT.test(fromColumn) || !IDENT.test(toColumn)) continue;
-        foreignKeys.push({ from: id, from_columns: [fromColumn], to: `main.${targetName}`, to_columns: [toColumn], on_delete: "a" });
+        foreignKeys.push({ from: id, from_columns: [fromColumn], to: `${target.settings.schema}.${targetName}`, to_columns: [toColumn], on_delete: "a" });
       }
     }
     const ids = new Set(out.map((table) => table.name));

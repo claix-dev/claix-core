@@ -15,12 +15,16 @@ export type ServerSettings = {
   password: string;
   ssl: SslMode;
   ca: string | null;
+  /** Schema unqualified table names resolve to. `public`, the database name, `dbo`, or `main` unless CLAIX_DB_SCHEMA is set. */
+  schema: string;
 };
 
 export type SqliteSettings = {
   engine: "sqlite";
   path: string;
   database: string;
+  /** Name used in guards and routes. The file itself is always SQLite's `main`. */
+  schema: string;
 };
 
 export type DbSettings = ServerSettings | SqliteSettings;
@@ -106,6 +110,16 @@ const ENGINES: Record<string, Engine> = {
 const ENGINE_LIST = "postgres, mysql, mariadb, sqlserver or sqlite";
 const SQLITE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 
+function readSchema(source: Source, fallback: string, dbIssues: string[]): string | null {
+  const raw = value(source, "CLAIX_DB_SCHEMA");
+  if (raw === null) return fallback;
+  if (!SQLITE_NAME.test(raw)) {
+    dbIssues.push(`CLAIX_DB_SCHEMA must be a letter followed by letters, digits or underscores (got "${raw}").`);
+    return null;
+  }
+  return raw;
+}
+
 function readSqlite(source: Source, cwd: string): { db: DbSettings | null; dbIssues: string[] } {
   const dbIssues: string[] = [];
   const file = value(source, "CLAIX_DB_PATH");
@@ -131,8 +145,9 @@ function readSqlite(source: Source, cwd: string): { db: DbSettings | null; dbIss
   const named = value(source, "CLAIX_DB_NAME");
   const database = named ?? (SQLITE_NAME.test(stem) ? stem : "sqlite");
   if (!SQLITE_NAME.test(database)) dbIssues.push("CLAIX_DB_NAME must be a letter followed by letters, digits or underscores.");
-  if (dbIssues.length > 0) return { db: null, dbIssues };
-  return { db: { engine: "sqlite", path: full, database }, dbIssues: [] };
+  const schema = readSchema(source, "main", dbIssues);
+  if (dbIssues.length > 0 || !schema) return { db: null, dbIssues };
+  return { db: { engine: "sqlite", path: full, database, schema }, dbIssues: [] };
 }
 
 function readDb(source: Source, issues: string[], cwd: string): { db: DbSettings | null; dbIssues: string[] } {
@@ -178,8 +193,9 @@ function readDb(source: Source, issues: string[], cwd: string): { db: DbSettings
       dbIssues.push(`CLAIX_DB_SSL_CA points to ${caPath}, which cannot be read.`);
     }
   }
-  if (dbIssues.length > 0 || !engine || !host || !database || !user || !password || !ssl) return { db: null, dbIssues };
-  return { db: { engine, host, port, database, user, password, ssl, ca }, dbIssues: [] };
+  const schema = readSchema(source, engine === "postgres" ? "public" : engine === "sqlserver" ? "dbo" : (database ?? "public"), dbIssues);
+  if (dbIssues.length > 0 || !schema || !engine || !host || !database || !user || !password || !ssl) return { db: null, dbIssues };
+  return { db: { engine, host, port, database, user, password, ssl, ca, schema }, dbIssues: [] };
 }
 
 /** Reads the public environment. Throws EnvError only for what makes serving impossible. */

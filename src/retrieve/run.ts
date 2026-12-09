@@ -181,7 +181,7 @@ function groupDescribed(rows: Record<string, unknown>[], typeOf: (dataType: stri
 async function describeSqlServer(target: Target, tables: TableName[]): Promise<LiveTable[]> {
   const literals: string[] = [];
   for (const table of tables) {
-    const schema = table.schema ?? "dbo";
+    const schema = table.schema ?? target.settings.schema;
     if (!IDENT.test(schema) || !IDENT.test(table.name)) continue;
     literals.push(`N'${schema}.${table.name}'`);
   }
@@ -212,7 +212,9 @@ async function describeSqlite(target: Target, tables: TableName[]): Promise<Live
   return await withSqlite(target, async (conn) => {
     const out: LiveTable[] = [];
     for (const table of tables) {
-      if ((table.schema && table.schema.toLowerCase() !== "main") || !IDENT.test(table.name)) continue;
+      const logical = target.settings.schema;
+      const asked = table.schema?.toLowerCase();
+      if ((asked && asked !== logical.toLowerCase() && asked !== "main") || !IDENT.test(table.name)) continue;
       const [rows] = conn.query(`SELECT name, type, pk FROM pragma_table_info('${table.name}')`);
       const columns = rows.filter((row) => IDENT.test(cell(row, "name"))).map((row) => ({
         name: cell(row, "name"),
@@ -222,7 +224,7 @@ async function describeSqlite(target: Target, tables: TableName[]): Promise<Live
         isPrimaryKey: cell(row, "pk") !== "0" && cell(row, "pk") !== "",
       }));
       if (columns.length === 0) continue;
-      out.push({ schema: "main", name: table.name, kind: "table", columns });
+      out.push({ schema: target.settings.schema, name: table.name, kind: "table", columns });
     }
     return out;
   });

@@ -21,12 +21,9 @@ export class ConfigError extends Error {
   }
 }
 
-/** `public` on PostgreSQL, `dbo` on SQL Server, `main` on SQLite. On MySQL/MariaDB a schema is the database. */
+/** Unqualified table names. Defaults are `public`, the database name, `dbo`, and `main`. `CLAIX_DB_SCHEMA` overrides any of them. */
 export function defaultSchemaFor(db: CoreEnv["db"]): string {
-  if (!db || db.engine === "postgres") return "public";
-  if (db.engine === "sqlserver") return "dbo";
-  if (db.engine === "sqlite") return "main";
-  return db.database;
+  return db?.schema ?? "public";
 }
 
 /** Loads and validates every config file. Throws ConfigError listing every problem at once. */

@@ -13,6 +13,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | The database agents read. Not used for SQLite. |
 | `CLAIX_DB_PASSWORD` / `_FILE` | Not used for SQLite. |
 | `CLAIX_DB_PATH` | SQLite file. Claix opens it read-only. |
+| `CLAIX_DB_SCHEMA` | Schema for unqualified table names. Default `public`, `CLAIX_DB_NAME`, `dbo`, or `main`. |
 | `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. |
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
@@ -22,7 +23,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 
 `CLAIX_GUARD_UNMATCHED` is accepted so older env files still boot. It does not change a decision. A statement is allowed only when a permission covers it, which is the same rule Claix Cloud uses.
 
-Use a read-only database role. Claix reads rows to evaluate a write. It never runs the write. SQL Server and SQLite are retrieve-only: Guard allows a plain `SELECT` and denies every write, and there is no row planner for them. SQL Server needs TLS. SQLite is `CLAIX_DB_PATH` to a file on this machine.
+Use a read-only database role. Claix reads rows to evaluate a write. It never runs the write. SQL Server and SQLite go through the same row checker as PostgreSQL and MySQL. SQL Server needs TLS. SQLite is `CLAIX_DB_PATH` to a file on this machine. `CLAIX_DB_SCHEMA` chooses the schema name in guards and routes.
 
 ```text
 claix init       .env and a claix/ skeleton

@@ -235,8 +235,8 @@ export async function check(input: CheckInput): Promise<Decision> {
       : dialect === "mysql"
         ? analyzeMysql(input.sql, input.params)
         : dialect === "sqlite"
-          ? analyzeSqlite(input.sql)
-          : analyzeSqlServer(input.sql);
+          ? analyzeSqlite(input.sql, input.params)
+          : analyzeSqlServer(input.sql, input.params);
   } catch (error) {
     if (!(error instanceof Denied)) throw error;
     if (rules.length === 0) return noGuards(input);
@@ -256,10 +256,6 @@ export async function check(input: CheckInput): Promise<Decision> {
     return decision(false, "unsupported_statement", reason, { violations: [statementViolation("unsupported_statement", reason)] });
   }
   if (analysis.kind === "structural") return decideStructural(analysis, input, watches, norm);
-  if (dialect === "sqlserver" || dialect === "sqlite") {
-    const reason = "This engine is retrieve-only. Guard allows a read and denies every write.";
-    return decision(false, "not_permitted", reason, { violations: [statementViolation("not_permitted", reason)] });
-  }
 
   const { operation, target } = analysis;
   if (analysis.conflictUpdate) {
@@ -377,7 +373,7 @@ export async function check(input: CheckInput): Promise<Decision> {
     try {
       rows = dialect === "postgres"
         ? await buildPgRows(analysis.plan as PgPlan, liveTarget, [...needed], input.params)
-        : buildMysqlRows(analysis.plan as MysqlPlan, liveTarget, [...needed], input.params);
+        : buildMysqlRows(analysis.plan as MysqlPlan, liveTarget, [...needed], input.params, dialect === "sqlserver" || dialect === "sqlite" ? dialect : "mysql");
     } catch (error) {
       if (!(error instanceof Denied)) throw error;
       return decision(false, error.code, error.reason, { ...extra, violations: [statementViolation(error.code, error.reason), ...violations] });

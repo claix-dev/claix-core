@@ -91,17 +91,21 @@ const SUBQUERY_FORBIDDEN = new Set([
 ]);
 
 const CAST_TYPES = new Set([
-  "SIGNED", "UNSIGNED", "INTEGER", "INT", "DECIMAL", "CHAR", "NCHAR", "DATE", "DATETIME", "TIME", "JSON", "BINARY",
-  "DOUBLE", "FLOAT", "REAL",
+  "SIGNED", "UNSIGNED", "INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "NUMERIC", "CHAR", "NCHAR",
+  "VARCHAR", "NVARCHAR", "DATE", "DATETIME", "DATETIME2", "TIME", "JSON", "BINARY", "BIT", "BOOLEAN", "BOOL",
+  "TEXT", "BLOB", "MONEY", "DOUBLE", "FLOAT", "REAL",
 ]);
 
 const COMPARE = new Set(["=", "<=>", "<", ">", "<=", ">=", "<>", "!="]);
+
+/** MySQL is the default. SQL Server and SQLite reuse this parser; the mode only changes quoting. */
+export type SqlMode = "mysql" | "sqlserver" | "sqlite";
 
 function deny(code: string, reason: string): never {
   throw new Denied(code, reason);
 }
 
-export function tokenize(sql: string): Tok[] {
+export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
   const toks: Tok[] = [];
   let i = 0;
   let params = 0;
@@ -141,7 +145,9 @@ export function tokenize(sql: string): Tok[] {
       space = true;
       continue;
     }
-    if (ch === "'") {
+    const national = mode === "sqlserver" && (ch === "N" || ch === "n") && next === "'";
+    if (ch === "'" || national) {
+      if (national) i += 1;
       let value = "";
       i += 1;
       for (;;) {
@@ -164,7 +170,28 @@ export function tokenize(sql: string): Tok[] {
       push("str", value);
       continue;
     }
-    if (ch === '"') deny("ambiguous_sql", "Double quotes change meaning under ANSI_QUOTES. Use single quotes for text and `backticks` for names.");
+    if (ch === '"') {
+      if (mode !== "sqlite") deny("ambiguous_sql", "Double quotes change meaning under ANSI_QUOTES. Use single quotes for text and `backticks` for names.");
+      let value = "";
+      i += 1;
+      for (;;) {
+        if (i >= sql.length) deny("parse_error", "There is an unterminated quoted name.");
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            value += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!value) deny("parse_error", "There is an empty quoted name.");
+      push("qident", value);
+      continue;
+    }
     if (ch === "`") {
       let value = "";
       i += 1;
@@ -230,6 +257,28 @@ export function tokenize(sql: string): Tok[] {
     if (ch === "(" || ch === ")" || ch === "," || ch === "." || ch === ";") {
       push(ch, ch);
       i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      if (mode !== "sqlserver") deny("ambiguous_sql", `Character ${ch} is not allowed.`);
+      let value = "";
+      i += 1;
+      for (;;) {
+        if (i >= sql.length) deny("parse_error", "There is an unterminated bracketed name.");
+        if (sql[i] === "]") {
+          if (sql[i + 1] === "]") {
+            value += "]";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!value) deny("parse_error", "There is an empty bracketed name.");
+      push("qident", value);
       continue;
     }
     if (ch === "@") deny("unsupported_sql", "@ and @@ variables depend on the session and cannot be checked.");
@@ -502,10 +551,13 @@ class Parser {
     if (word === "DOUBLE" && this.word() === "PRECISION") this.i += 1;
     if (this.is("(")) {
       this.i += 1;
-      this.expectNum();
-      if (this.is(",")) {
-        this.i += 1;
+      if (this.word() === "MAX") this.i += 1;
+      else {
         this.expectNum();
+        if (this.is(",")) {
+          this.i += 1;
+          this.expectNum();
+        }
       }
       this.expect(")");
     }
@@ -803,7 +855,7 @@ function onTable(toks: Tok[], from: number): TableName | null {
 }
 
 /** Statements that are not single-table INSERT, UPDATE or DELETE. Null lets the DML parser continue. */
-function classifyMysql(toks: Tok[]): Analysis | null {
+function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   const first = wordAt(toks, 0);
   if (first === "SELECT" || first === "WITH" || toks[0]?.t === "(") {
     for (let i = 0; i < toks.length - 1; i += 1) {
@@ -831,8 +883,20 @@ function classifyMysql(toks: Tok[]): Analysis | null {
     const read = readQual(toks, i);
     return struct("merge_replace", [first === "MERGE" ? "merge" : "replace"], read ? [read.table] : [], "table");
   }
+  if (first === "INSERT" && mode === "sqlite" && wordAt(toks, 1) === "OR" && wordAt(toks, 2) === "REPLACE") {
+    let at = 3;
+    if (wordAt(toks, at) === "INTO") at += 1;
+    const read = readQual(toks, at);
+    return struct("merge_replace", ["replace"], read ? [read.table] : [], "table");
+  }
   if (first === "DO") return struct("routine", ["do"], [], "global");
   if (first === "CALL") return struct("routine", ["call"], [], "global");
+  if ((first === "EXEC" || first === "EXECUTE") && mode === "sqlserver") {
+    if (wordAt(toks, 1) === "AS") return lockOf("execute_as");
+    const name = wordAt(toks, 1);
+    if (!name || name === "SP_EXECUTESQL" || name.startsWith("XP_")) return { kind: "other", statement: "EXEC" };
+    return struct("routine", ["call"], [], "global");
+  }
   if (first === "GRANT" || first === "REVOKE") {
     const actions = [first === "GRANT" ? "grant" : "revoke"];
     if (hasWord(toks, "ALL")) actions.push("grant_all");
@@ -851,8 +915,8 @@ function classifyMysql(toks: Tok[]): Analysis | null {
   if (first !== "CREATE" && first !== "ALTER" && first !== "DROP") return null;
 
   let i = 1;
-  while (["OR", "REPLACE", "TEMPORARY", "TEMP", "UNIQUE", "FULLTEXT", "SPATIAL", "ONLINE", "OFFLINE", "DEFINER"].includes(wordAt(toks, i))) {
-    i += wordAt(toks, i) === "OR" && wordAt(toks, i + 1) === "REPLACE" ? 2 : 1;
+  while (["OR", "REPLACE", "TEMPORARY", "TEMP", "UNIQUE", "FULLTEXT", "SPATIAL", "ONLINE", "OFFLINE", "DEFINER", "CLUSTERED", "NONCLUSTERED", "COLUMNSTORE"].includes(wordAt(toks, i))) {
+    i += wordAt(toks, i) === "OR" && ["REPLACE", "ALTER"].includes(wordAt(toks, i + 1)) ? 2 : 1;
   }
   const kind = wordAt(toks, i);
   const cascade = hasWord(toks, "CASCADE") ? ["cascade"] : [];
@@ -918,6 +982,10 @@ function classifyMysql(toks: Tok[]): Analysis | null {
     const rel = kind === "TRIGGER" ? onTable(toks, nameAt) : null;
     return struct("routine", actions, rel ? [rel] : [], rel ? "table" : "global");
   }
+  if (kind === "LOGIN" && mode === "sqlserver") {
+    const verb = first === "CREATE" ? "create" : first === "ALTER" ? "alter" : "drop";
+    return struct("grant_revoke", [`${verb}_user`], [], "global");
+  }
   if (kind === "USER" || kind === "ROLE") {
     const noun = kind === "USER" ? "user" : "role";
     const verb = first === "CREATE" ? "create" : first === "ALTER" ? "alter" : "drop";
@@ -931,9 +999,9 @@ function classifyMysql(toks: Tok[]): Analysis | null {
   return struct("create", ["other"], [], "global");
 }
 
-/** Reads one MySQL/MariaDB statement and classifies it. */
-export function analyzeMysql(sql: string, params: unknown[]): Analysis {
-  const toks = tokenize(sql);
+/** Reads one statement and classifies it. The mode defaults to MySQL so existing callers stay the same. */
+export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "mysql"): Analysis {
+  const toks = tokenize(sql, mode);
   while (toks.at(-1)?.t === ";") toks.pop();
   if (toks.length === 0) deny("empty_sql", "The SQL is empty.");
   if (toks.some((tok) => tok.t === ";")) deny("multiple_statements", "Send one statement per check.");
@@ -941,7 +1009,7 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
   if (used > params.length) deny("missing_param", `The SQL uses ${used} ? parameters and ${params.length} were sent.`);
 
   const first = toks[0].t === "word" ? toks[0].up : "";
-  const classified = classifyMysql(toks);
+  const classified = classifyMysql(toks, mode);
   if (classified) return classified;
   if (first === "SELECT" || first === "WITH" || toks[0].t === "(") {
     try {
@@ -1018,6 +1086,26 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
     if (!p.done()) deny("parse_error", `Unexpected "${p.peek()!.v}" at this position.`);
   };
 
+  const skipTop = () => {
+    if (mode !== "sqlserver" || p.word() !== "TOP") return;
+    p.i += 1;
+    if (p.is("(")) {
+      p.i += 1;
+      let depth = 1;
+      while (!p.done() && depth > 0) {
+        if (p.is("(")) depth += 1;
+        if (p.is(")")) depth -= 1;
+        p.i += 1;
+      }
+    } else if (!p.done()) p.i += 1;
+    p.eatWord("PERCENT");
+    if (p.word() === "WITH" && p.word(1) === "TIES") p.i += 2;
+  };
+  const skipOutput = () => {
+    if (mode !== "sqlserver" || !p.eatWord("OUTPUT")) return;
+    while (!p.done() && !["WHERE", "ORDER", "OPTION"].includes(p.word())) p.i += 1;
+  };
+
   if (first === "INSERT" || first === "REPLACE") {
     while (["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"].includes(p.word())) p.i += 1;
     p.eatWord("INTO");
@@ -1084,6 +1172,7 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
 
   if (first === "UPDATE") {
     while (["LOW_PRIORITY", "IGNORE"].includes(p.word())) p.i += 1;
+    skipTop();
     const target = readTable();
     if (p.word() === "PARTITION") deny("unsupported_sql", "PARTITION is not supported.");
     if (p.word() !== "SET") alias = readAlias();
@@ -1101,6 +1190,7 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
         }
       }
     }
+    skipOutput();
     const rest = tail();
     end();
     const plan: MysqlPlan = {
@@ -1120,8 +1210,9 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
   }
 
   while (["LOW_PRIORITY", "QUICK", "IGNORE"].includes(p.word())) p.i += 1;
-  if (p.word() !== "FROM") deny("multi_table", "Guard checks DELETE FROM table. The multi-table form is not supported.");
-  p.i += 1;
+  skipTop();
+  if (p.word() === "FROM") p.i += 1;
+  else if (mode !== "sqlserver") deny("multi_table", "Guard checks DELETE FROM table. The multi-table form is not supported.");
   const target = readTable();
   if (p.word() === "PARTITION") deny("unsupported_sql", "PARTITION is not supported.");
   if (!["WHERE", "ORDER", "LIMIT", "RETURNING", "USING"].includes(p.word()) && !p.is(",") && !p.done()) alias = readAlias();
@@ -1146,7 +1237,20 @@ export function analyzeMysql(sql: string, params: unknown[]): Analysis {
 
 export const quoteMysql = (name: string) => "`" + name.replace(/`/g, "``") + "`";
 
-function emit(toks: Tok[], frag: Frag, params: unknown[], out: unknown[]): string {
+export type RowEngine = "mysql" | "sqlite" | "sqlserver";
+
+function quoteIdentFor(engine: RowEngine, name: string): string {
+  if (engine === "sqlserver") return `[${name.replace(/]/g, "]]")}]`;
+  if (engine === "sqlite") return `"${name.replace(/"/g, '""')}"`;
+  return quoteMysql(name);
+}
+
+function boolSql(engine: RowEngine, on: boolean): string {
+  if (engine === "sqlserver") return on ? "CAST(1 AS bit)" : "CAST(0 AS bit)";
+  return on ? "TRUE" : "FALSE";
+}
+
+function emit(toks: Tok[], frag: Frag, params: unknown[], out: unknown[], engine: RowEngine): string {
   let text = "";
   for (let j = frag.s; j < frag.e; j += 1) {
     const tok = toks[j];
@@ -1159,7 +1263,7 @@ function emit(toks: Tok[], frag: Frag, params: unknown[], out: unknown[]): strin
         text += `'${tok.v.replace(/'/g, "''")}'`;
         break;
       case "qident":
-        text += quoteMysql(tok.v);
+        text += quoteIdentFor(engine, tok.v);
         break;
       case "param":
         text += "?";
@@ -1179,13 +1283,15 @@ function findColumn(live: LiveTable, name: string): LiveColumn {
 }
 
 /** Builds the SELECT over the rows this statement would write, with only the columns the rules read. */
-export function buildMysqlRows(plan: MysqlPlan, live: LiveTable, needed: string[], params: unknown[]): RowSet {
+export function buildMysqlRows(plan: MysqlPlan, live: LiveTable, needed: string[], params: unknown[], engine: RowEngine = "mysql"): RowSet {
   const out: unknown[] = [];
   const cols = needed.map((name) => findColumn(live, name));
   const index = new Map(needed.map((name, i) => [name, i]));
   const cast = (text: string, col: LiveColumn) => col.cast ? `CAST((${text}) AS ${col.cast})` : `(${text})`;
-  const table = `${quoteMysql(live.schema)}.${quoteMysql(live.name)}`;
-  const ref = (name: string) => plan.alias ? `${quoteMysql(plan.alias)}.${quoteMysql(name)}` : `${table}.${quoteMysql(name)}`;
+  const physical = engine === "sqlite" ? "main" : live.schema;
+  const table = `${quoteIdentFor(engine, physical)}.${quoteIdentFor(engine, live.name)}`;
+  const ref = (name: string) => plan.alias ? `${quoteIdentFor(engine, plan.alias)}.${quoteIdentFor(engine, name)}` : `${table}.${quoteIdentFor(engine, name)}`;
+  const marker = engine === "sqlserver" ? "1 AS __claix_x" : "TRUE AS __claix_x";
   const base = {
     params: out,
     index,
@@ -1221,11 +1327,11 @@ export function buildMysqlRows(plan: MysqlPlan, live: LiveTable, needed: string[
       const items: string[] = [];
       cols.forEach((col, i) => {
         const cell = row[i];
-        items.push(`${cell.frag && !cell.unknown ? cast(emit(plan.tokens, cell.frag, params, out), col) : "NULL"} AS n_${i}`);
-        if (unknown.has(col.name)) items.push(`${cell.unknown ? "TRUE" : "FALSE"} AS u_${i}`);
-        if (written.get(col.name) === "row") items.push(`${cell.written ? "TRUE" : "FALSE"} AS w_${i}`);
+        items.push(`${cell.frag && !cell.unknown ? cast(emit(plan.tokens, cell.frag, params, out, engine), col) : "NULL"} AS n_${i}`);
+        if (unknown.has(col.name)) items.push(`${boolSql(engine, cell.unknown)} AS u_${i}`);
+        if (written.get(col.name) === "row") items.push(`${boolSql(engine, cell.written)} AS w_${i}`);
       });
-      if (items.length === 0) items.push("TRUE AS __claix_x");
+      if (items.length === 0) items.push(marker);
       return `SELECT ${items.join(", ")}`;
     });
     return { ...base, sql: selects.join(" UNION ALL "), unknown, written };
@@ -1239,22 +1345,26 @@ export function buildMysqlRows(plan: MysqlPlan, live: LiveTable, needed: string[
     if (plan.kind !== "update") return;
     const value = sets.get(col.name);
     if (value === "default" || (col.generated && sets.size > 0)) {
-      items.push(`NULL AS n_${i}`, `TRUE AS u_${i}`);
+      items.push(`NULL AS n_${i}`, `${boolSql(engine, true)} AS u_${i}`);
       unknown.add(col.name);
     } else {
-      items.push(`${value ? cast(emit(plan.tokens, value, params, out), col) : ref(col.name)} AS n_${i}`);
+      items.push(`${value ? cast(emit(plan.tokens, value, params, out, engine), col) : ref(col.name)} AS n_${i}`);
     }
   });
-  if (items.length === 0) items.push("TRUE AS __claix_x");
-  let sql = `SELECT ${items.join(", ")} FROM ${table}${plan.alias ? ` AS ${quoteMysql(plan.alias)}` : ""}`;
-  if (plan.where) sql += ` WHERE (${emit(plan.tokens, plan.where, params, out)})`;
+  if (items.length === 0) items.push(marker);
+  let sql = `SELECT ${items.join(", ")} FROM ${table}${plan.alias ? ` AS ${quoteIdentFor(engine, plan.alias)}` : ""}`;
+  if (plan.where) sql += ` WHERE (${emit(plan.tokens, plan.where, params, out, engine)})`;
   let cap: number | null = null;
   if (plan.limit !== null) {
     const primary = live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name.toLowerCase());
     const ordered = new Set(plan.orderCols.map((name) => name.toLowerCase()));
     const exact = plan.order !== null && primary.length > 0 && primary.every((name) => ordered.has(name));
-    if (exact) sql += ` ORDER BY ${emit(plan.tokens, plan.order!, params, out)} LIMIT ${plan.limit}`;
-    else cap = plan.limit;
+    if (exact) {
+      const order = emit(plan.tokens, plan.order!, params, out, engine);
+      sql += engine === "sqlserver"
+        ? ` ORDER BY ${order} OFFSET 0 ROWS FETCH NEXT ${plan.limit} ROWS ONLY`
+        : ` ORDER BY ${order} LIMIT ${plan.limit}`;
+    } else cap = plan.limit;
   }
   const pins = new Set<string>();
   for (const name of plan.pins) {

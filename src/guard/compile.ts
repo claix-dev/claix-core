@@ -31,7 +31,12 @@ type Scope = Map<string, LiveTable>;
 
 const TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
 
-export const quoteIdent = (dialect: Dialect, name: string) => dialect === "postgres" ? `"${name.replace(/"/g, '""')}"` : quoteMysql(name);
+export const quoteIdent = (dialect: Dialect, name: string) =>
+  dialect === "postgres" || dialect === "sqlite"
+    ? `"${name.replace(/"/g, '""')}"`
+    : dialect === "sqlserver"
+      ? `[${name.replace(/]/g, "]]")}]`
+      : quoteMysql(name);
 const quoteText = (value: string) => `'${value.replace(/'/g, "''")}'`;
 
 /** ISO timestamp with offset -> UTC "YYYY-MM-DD HH:MM:SS.ffffff", keeping microseconds. */
@@ -46,12 +51,30 @@ export function utcDatetime(value: string): string {
   return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${fraction}`;
 }
 
+function flag(dialect: Dialect, on: boolean): string {
+  if (dialect === "sqlserver") return on ? "(1=1)" : "(1=0)";
+  return on ? "TRUE" : "FALSE";
+}
+
+/** SQL Server has no boolean result, so a predicate becomes bit 1, bit 0, or NULL. */
+function bitExpr(dialect: Dialect, predicate: string): string {
+  if (dialect !== "sqlserver") return predicate;
+  return `(CASE WHEN ${predicate} THEN CAST(1 AS bit) WHEN NOT (${predicate}) THEN CAST(0 AS bit) ELSE NULL END)`;
+}
+
 function numberLit(dialect: Dialect, value: string) {
-  return dialect === "postgres" ? `${quoteText(value)}::numeric` : `CAST(${quoteText(value)} AS DECIMAL(65,30))`;
+  if (dialect === "postgres") return `${quoteText(value)}::numeric`;
+  if (dialect === "sqlite") return `CAST(${quoteText(value)} AS NUMERIC)`;
+  if (dialect === "sqlserver") return `CAST(${quoteText(value)} AS decimal(38,10))`;
+  return `CAST(${quoteText(value)} AS DECIMAL(65,30))`;
 }
 
 function timestampLit(dialect: Dialect, value: string) {
-  return dialect === "postgres" ? `${quoteText(value)}::timestamptz` : `CAST(${quoteText(utcDatetime(value))} AS DATETIME(6))`;
+  const utc = quoteText(utcDatetime(value));
+  if (dialect === "postgres") return `${utc}::timestamptz`;
+  if (dialect === "sqlite") return utc;
+  if (dialect === "sqlserver") return `CAST(${utc} AS datetime2)`;
+  return `CAST(${utc} AS DATETIME(6))`;
 }
 
 /**
@@ -79,7 +102,10 @@ function mysqlLikePattern(pattern: string) {
 }
 
 function textLit(dialect: Dialect, value: string) {
-  return dialect === "postgres" ? `${quoteText(value)}::text` : mysqlText(value);
+  if (dialect === "postgres") return `${quoteText(value)}::text`;
+  if (dialect === "sqlserver") return `CAST(${quoteText(value)} AS nvarchar(max))`;
+  if (dialect === "sqlite") return quoteText(value);
+  return mysqlText(value);
 }
 
 export function literal(dialect: Dialect, lit: Lit): string {
@@ -89,7 +115,7 @@ export function literal(dialect: Dialect, lit: Lit): string {
     case "text":
       return textLit(dialect, String(lit.value));
     case "boolean":
-      return lit.value ? "TRUE" : "FALSE";
+      return flag(dialect, lit.value === true);
     case "timestamp":
       return timestampLit(dialect, String(lit.value));
   }
@@ -112,7 +138,10 @@ function typed(dialect: Dialect, ref: string, type: ValueType): string {
  * accent-insensitive with PAD SPACE), so the same rule would mean different things.
  */
 function exactText(dialect: Dialect, sql: string): string {
-  return dialect === "postgres" ? `(${sql} COLLATE "C")` : `CAST(CONVERT(${sql} USING utf8mb4) AS BINARY)`;
+  if (dialect === "postgres") return `(${sql} COLLATE "C")`;
+  if (dialect === "sqlite") return `CAST(${sql} AS BLOB)`;
+  if (dialect === "sqlserver") return `CAST(${sql} AS varbinary(max))`;
+  return `CAST(CONVERT(${sql} USING utf8mb4) AS BINARY)`;
 }
 
 const unique = (list: string[]) => [...new Set(list)];
@@ -237,7 +266,11 @@ class Compiler {
         const not = e.op === "not_like" ? "NOT " : "";
         let sql: string;
         if (d === "postgres") sql = `(${arg.sql} ${not}${e.case_insensitive ? "ILIKE" : "LIKE"} ${quoteText(e.pattern)} ESCAPE '\\')`;
-        else {
+        else if (d === "sqlserver" || d === "sqlite") {
+          const side = (x: string) => e.case_insensitive ? `LOWER(${x})` : x;
+          const binary = d === "sqlite" && !e.case_insensitive ? " COLLATE BINARY" : "";
+          sql = `(${side(arg.sql)} ${not}LIKE ${side(quoteText(e.pattern))} ESCAPE '\\'${binary})`;
+        } else {
           const utf8 = (x: string) => e.case_insensitive ? `LOWER(CONVERT(${x} USING utf8mb4)) COLLATE utf8mb4_bin` : `CONVERT(${x} USING utf8mb4) COLLATE utf8mb4_bin`;
           sql = `(${utf8(arg.sql)} ${not}LIKE ${utf8(mysqlText(mysqlLikePattern(e.pattern)))} ESCAPE '!')`;
         }
@@ -266,25 +299,32 @@ class Compiler {
           const element = { number: "numeric", text: "text", boolean: "boolean", timestamp: "timestamptz" }[e.value.type];
           return { sql: `(${literal(d, e.value)} = ANY((${arg.sql})::${element}[]))`, unk: arg.unk };
         }
+        if (d !== "mysql") throw new Unsupported("array_contains is only available on MySQL and MariaDB.");
         const text = e.value.type === "boolean" ? (e.value.value ? "1" : "0") : e.value.type === "timestamp" ? utcDatetime(String(e.value.value)) : String(e.value.value);
         return { sql: `(FIND_IN_SET(${mysqlText(text)}, ${arg.sql}) > 0)`, unk: arg.unk };
       }
       case "changed": {
-        if (!rows.setColumns.has(e.column)) return { sql: "FALSE", unk: [] };
+        if (!rows.setColumns.has(e.column)) return { sql: flag(d, false), unk: [] };
         const type = this.columnType(e.column);
         const json = type === "json" && d === "postgres" ? "::jsonb" : "";
         const exact = (x: string) => type === "text" ? exactText(d, d === "postgres" ? `${x}::text` : x) : x;
         const n = exact(`${this.rowColumn(row, "n", e.column)}${json}`);
         const o = exact(`${this.rowColumn(row, "o", e.column)}${json}`);
         const unk = rows.unknown.has(e.column) ? [this.rowColumn(row, "u", e.column)] : [];
-        const sql = d === "postgres" ? `(${n} IS DISTINCT FROM ${o})` : `(NOT (${n} <=> ${o}))`;
+        const sql = d === "postgres"
+          ? `(${n} IS DISTINCT FROM ${o})`
+          : d === "sqlite"
+            ? `(${n} IS NOT ${o})`
+            : d === "sqlserver"
+              ? `(CASE WHEN ${n} = ${o} OR (${n} IS NULL AND ${o} IS NULL) THEN 0 ELSE 1 END = 1)`
+              : `(NOT (${n} <=> ${o}))`;
         return { sql: guarded(sql, unk), unk };
       }
       case "written": {
-        if (this.ctx.operation === "update") return { sql: rows.setColumns.has(e.column) ? "TRUE" : "FALSE", unk: [] };
+        if (this.ctx.operation === "update") return { sql: flag(d, rows.setColumns.has(e.column)), unk: [] };
         const state = rows.written.get(e.column) ?? "never";
-        if (state === "row") return { sql: `(${this.rowColumn(row, "w", e.column)} = TRUE)`, unk: [] };
-        return { sql: state === "always" ? "TRUE" : "FALSE", unk: [] };
+        if (state === "row") return { sql: `(${this.rowColumn(row, "w", e.column)} = ${d === "sqlserver" ? "CAST(1 AS bit)" : "TRUE"})`, unk: [] };
+        return { sql: flag(d, state === "always"), unk: [] };
       }
       case "exists":
       case "not_exists": {
@@ -323,7 +363,7 @@ class Compiler {
       case "where_pins": {
         const hit = (name: string) => rows.pins.has(name);
         const pinned = e.mode === "all" ? e.columns.every(hit) : e.columns.some(hit);
-        return { sql: pinned ? "TRUE" : "FALSE", unk: [] };
+        return { sql: flag(d, pinned), unk: [] };
       }
     }
   }
@@ -365,12 +405,13 @@ class Compiler {
       case "trim":
         return { sql: `${e.name.toUpperCase()}(${a})`, unk };
       case "length":
-        return { sql: `CHAR_LENGTH(${a})`, unk };
+        return { sql: d === "sqlite" ? `length(${a})` : d === "sqlserver" ? `LEN(${a})` : `CHAR_LENGTH(${a})`, unk };
       case "abs":
       case "floor":
       case "round":
         return { sql: `${e.name.toUpperCase()}(${a})`, unk };
       case "ceil":
+        if (d === "sqlite") return { sql: `(CAST(${a} AS INTEGER) + CASE WHEN ${a} > CAST(${a} AS INTEGER) THEN 1 ELSE 0 END)`, unk };
         return { sql: `CEILING(${a})`, unk };
       case "coalesce":
         return { sql: guarded(`COALESCE(${args.map((arg) => arg.sql).join(", ")})`, unk), unk };
@@ -380,21 +421,37 @@ class Compiler {
       case "hour":
       case "minute":
         if (d === "postgres") return { sql: `EXTRACT(${e.name.toUpperCase()} FROM ${utc(a)})`, unk };
+        if (d === "sqlite") {
+          const part = { year: "%Y", month: "%m", day: "%d", hour: "%H", minute: "%M" }[e.name];
+          return { sql: `CAST(strftime('${part}', ${a}) AS INTEGER)`, unk };
+        }
+        if (d === "sqlserver") return { sql: `DATEPART(${e.name}, ${a})`, unk };
         return { sql: `${e.name === "day" ? "DAYOFMONTH" : e.name.toUpperCase()}(${a})`, unk };
       case "dow":
-        return { sql: d === "postgres" ? `EXTRACT(DOW FROM ${utc(a)})` : `(DAYOFWEEK(${a}) - 1)`, unk };
+        if (d === "postgres") return { sql: `EXTRACT(DOW FROM ${utc(a)})`, unk };
+        if (d === "sqlite") return { sql: `CAST(strftime('%w', ${a}) AS INTEGER)`, unk };
+        if (d === "sqlserver") return { sql: `(DATEDIFF(day, '19000107', ${a}) % 7)`, unk };
+        return { sql: `(DAYOFWEEK(${a}) - 1)`, unk };
       case "seconds_between":
         return {
           sql: d === "postgres"
             ? `EXTRACT(EPOCH FROM ((${b})::timestamptz - (${a})::timestamptz))`
-            : `(TIMESTAMPDIFF(MICROSECOND, ${a}, ${b}) / 1000000)`,
+            : d === "sqlite"
+              ? `((julianday(${b}) - julianday(${a})) * 86400)`
+              : d === "sqlserver"
+                ? `DATEDIFF(second, ${a}, ${b})`
+                : `(TIMESTAMPDIFF(MICROSECOND, ${a}, ${b}) / 1000000)`,
           unk,
         };
       case "add_seconds":
         return {
           sql: d === "postgres"
             ? `((${a})::timestamptz + (${b}) * INTERVAL '1 second')`
-            : `TIMESTAMPADD(MICROSECOND, CAST(ROUND((${b}) * 1000000) AS SIGNED), ${a})`,
+            : d === "sqlite"
+              ? `datetime(${a}, (${b}) || ' seconds')`
+              : d === "sqlserver"
+                ? `DATEADD(second, ${b}, ${a})`
+                : `TIMESTAMPADD(MICROSECOND, CAST(ROUND((${b}) * 1000000) AS SIGNED), ${a})`,
           unk,
         };
     }
@@ -406,8 +463,11 @@ export type CompiledRule = { sql: string; flags: string };
 
 export function compileRule(rule: PolicyRule, ctx: CompileCtx, target: LiveTable): CompiledRule {
   const out = new Compiler(ctx, target).expr(rule.deny_when, new Map(), ROW);
-  const flags = unique(out.unk);
-  return { sql: out.sql, flags: flags.length ? `(${flags.join(" OR ")})` : "FALSE" };
+  const flags = unique(out.unk).map((name) => ctx.dialect === "sqlserver" ? `(${name} = 1)` : name);
+  return {
+    sql: bitExpr(ctx.dialect, out.sql),
+    flags: bitExpr(ctx.dialect, flags.length ? `(${flags.join(" OR ")})` : flag(ctx.dialect, false)),
+  };
 }
 
 /** One query: the rows CTE, then per rule whether it fired, could not decide, or read a value the statement leaves out. */
@@ -417,10 +477,12 @@ export function checkQuery(dialect: Dialect, rows: RowSet, rules: CompiledRule[]
   if (rows.repeats) head.push(`(SELECT COUNT(*) - COUNT(DISTINCT (__claix_toid, __claix_rid)) FROM ${ROWS}) AS repeats`);
   const inner: string[] = [];
   rules.forEach((rule, i) => {
+    const hit = dialect === "sqlserver" ? `e_${i} = 1` : `e_${i}`;
+    const omit = dialect === "sqlserver" ? `f_${i} = 1` : `f_${i}`;
     head.push(
-      `COALESCE(SUM(CASE WHEN e_${i} THEN 1 ELSE 0 END), 0) AS hit_${i}`,
+      `COALESCE(SUM(CASE WHEN ${hit} THEN 1 ELSE 0 END), 0) AS hit_${i}`,
       `COALESCE(MAX(CASE WHEN e_${i} IS NULL THEN 1 ELSE 0 END), 0) AS unk_${i}`,
-      `COALESCE(MAX(CASE WHEN e_${i} IS NULL AND f_${i} THEN 1 ELSE 0 END), 0) AS omit_${i}`,
+      `COALESCE(MAX(CASE WHEN e_${i} IS NULL AND ${omit} THEN 1 ELSE 0 END), 0) AS omit_${i}`,
     );
     inner.push(`${rule.sql} AS e_${i}`, `${rule.flags} AS f_${i}`);
   });

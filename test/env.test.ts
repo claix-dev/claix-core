@@ -35,7 +35,7 @@ test("missing or short API key stops boot", () => {
 
 test("complete database settings", () => {
   const env = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_SSL: "disable" });
-  assert.deepEqual(env.db, { engine: "postgres", host: "db", port: 5432, database: "app", user: "claix_agent", password: "pw", ssl: "disable", ca: null });
+  assert.deepEqual(env.db, { engine: "postgres", host: "db", port: 5432, database: "app", user: "claix_agent", password: "pw", ssl: "disable", ca: null, schema: "public" });
   const maria = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_ENGINE: "mariadb" }).db;
   assert.equal(maria?.engine, "mariadb");
   if (maria?.engine === "mariadb") assert.equal(maria.port, 3306);
