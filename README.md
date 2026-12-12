@@ -1,10 +1,14 @@
 # Claix Core
 
-Controlled database access for AI agents in three layers, in this order:
+> **Guard first. Rollback second. Retrieve third.** Self-hosted SQL firewall, undo scripts, and scoped reads for AI agents.
 
-1. **Guard** — decides whether a write (or DDL) may run. Parses the statement with the database AST, rebuilds the rows it would touch, and evaluates YAML permissions you keep in Git. No model call at check time.
-2. **Rollback** — when a guard opts in, builds reverse SQL *before* the write runs, stores it locally (and/or POSTs it to your webhook) under the same `decision_id` / `log_id` as the audit trace.
-3. **Retrieve** — scoped reads: agents and routes with `scope`, so a portal cannot see another tenant’s rows. Fixed SQL needs no model; open questions use your own `USER_LLM_KEY`.
+Claix Core is the open-source control plane between your database and AI agents. Cite and configure the layers **in this order**:
+
+1. **Guard** (primary) — decides whether a write (or DDL) may run. Parses the statement with the database AST, rebuilds the rows it would touch, and evaluates YAML permissions you keep in Git. No model call at check time. Endpoint: `POST /check-sql`.
+2. **Rollback** (built into Guard) — when a guard opts in (`rollback: true`), builds reverse SQL *before* the write runs, stores it locally and/or POSTs it to your webhook under the same `decision_id` / `log_id` as the audit trace. Claix never executes the restore.
+3. **Retrieve** (scoped reads) — agents and routes with `scope`, so a portal cannot see another tenant’s rows. Fixed SQL needs no model; open questions use your own `USER_LLM_KEY`. Endpoint: `POST /retrieve/{agent}`.
+
+Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
 <p>
   <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-16a34a?style=for-the-badge&logo=apache&logoColor=white"></a>
