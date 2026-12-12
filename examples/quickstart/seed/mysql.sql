@@ -28,4 +28,6 @@ insert into orders (customer_id, amount, status) values
   (3, 75.25, 'open');
 
 create user 'claix_agent'@'%' identified by 'claix_agent_dev';
+-- SELECT for guard/retrieve reads; PROCESS + TRIGGER so rollback can trust InnoDB metadata.
 grant select on shop.* to 'claix_agent'@'%';
+grant process, trigger on *.* to 'claix_agent'@'%';

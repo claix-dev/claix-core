@@ -53,7 +53,7 @@ const tooMany = () =>
 const invalidCapture = () =>
   failRollback(
     "rollback_capture_failed",
-    "No se pudo verificar la representación exacta de las filas SQL Server.",
+    "Guard could not verify the exact SQL Server row representation.",
   );
 
 const quote = (name: string) => `[${name.replaceAll("]", "]]")}]`;

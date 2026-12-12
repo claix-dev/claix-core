@@ -226,8 +226,8 @@ const ownerCheck = (rel: Relation, objtype: "r" | "i"): string =>
   );
 
 async function create(read: Read, tag: string, body: Node, o: Name): Promise<Inverse> {
-  if (body.if_not_exists) unsupported("IF NOT EXISTS puede ocultar que la creación no ejecutó ningún cambio.");
-  if (await relation(read, o)) unsupported("Ya existe un objeto con el nombre que se quiere crear.");
+  if (body.if_not_exists) unsupported("IF NOT EXISTS can hide that creation applied no change.");
+  if (await relation(read, o)) unsupported("An object with that name already exists.");
   const checkTarget = (kind: string, extra: string) =>
     must(
       target(o, kind) + ` AND ${byName(o, extra)}`,

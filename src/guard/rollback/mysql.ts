@@ -61,31 +61,31 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function ambiguous(): never {
   return failRollback(
     "rollback_ambiguous_dml",
-    "Guard no puede comprobar sin ambigüedad esta escritura de MySQL.",
+    "Guard cannot unambiguously check this MySQL write for rollback.",
   );
 }
 function requiresPk(): never {
   return failRollback(
     "rollback_requires_pk",
-    "El rollback de MySQL necesita todos los componentes de una clave primaria entera explícita.",
+    "MySQL rollback needs every column of an explicit integer primary key.",
   );
 }
 function rowLimit(): never {
   return failRollback(
     "rollback_row_limit",
-    "La escritura supera el límite de filas configurado para rollback.",
+    "The write exceeds the configured row limit for rollback.",
   );
 }
 function unverified(): never {
   return failRollback(
     "rollback_capture_failed",
-    "Guard no pudo verificar la captura de MySQL.",
+    "Guard could not verify the MySQL rollback capture.",
   );
 }
 function unverifiedMetadata(): never {
   return failRollback(
     "rollback_ambiguous_dml",
-    "Guard no pudo confirmar que la tabla InnoDB no tenga triggers ni claves foráneas.",
+    "Guard could not confirm the InnoDB table has no triggers or inbound foreign keys.",
   );
 }
 
@@ -184,7 +184,8 @@ function canSeeTriggers(server: Server, s: string, t: string): string {
   )`;
 }
 
-// Use InnoDB's own FK dictionary so hidden child schemas cannot be missed.
+// InnoDB FK dictionary: reject inbound FKs (other tables → this). Outbound
+// child→parent FKs are allowed; restore DML keeps foreign_key_checks on.
 function unsafeTable(
   server: Server,
   s: string,
@@ -203,7 +204,7 @@ function unsafeTable(
     exactName("g.EVENT_OBJECT_TABLE", t)
   })
     OR EXISTS (SELECT 1 FROM information_schema.${foreign} f
-      WHERE LOWER(f.FOR_NAME) = LOWER(${dict}) OR LOWER(f.REF_NAME) = LOWER(${dict}))
+      WHERE LOWER(f.REF_NAME) = LOWER(${dict}))
   )`;
 }
 

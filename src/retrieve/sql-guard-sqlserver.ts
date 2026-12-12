@@ -742,7 +742,7 @@ class Parser {
       }
       const fn = parts[0].key;
       if (!FUNCTIONS.has(fn)) {
-        throw new GuardError(`La función "${fn}" is not allowed. Use only read functions from the list.`);
+        throw new GuardError(`Function "${fn}" is not allowed. Use only read functions from the list.`);
       }
       this.parseCall(fn);
       this.postfix();
