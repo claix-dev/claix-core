@@ -36,7 +36,7 @@ const identifier = (value: unknown): string => {
   return value;
 };
 function unsupported(
-  detail = "La forma de esta sentencia o sus dependencias no permiten un rollback estructural seguro.",
+  detail = "This statement shape or its dependencies do not allow a safe structural rollback.",
 ): never {
   failRollback("rollback_unsupported_ddl", detail);
 }
@@ -91,7 +91,7 @@ async function relation(read: Read, o: Name, kind?: string): Promise<Relation | 
     [o.schema, o.name],
   );
   if (!row) {
-    if (kind) unsupported("El objeto original no existe con ese nombre y esquema.");
+    if (kind) unsupported("The original object does not exist with that name and schema.");
     return null;
   }
   if (kind && (row.kind !== kind || row.ordinary !== true)) unsupported();
