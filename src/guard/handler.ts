@@ -87,7 +87,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
   const target = ctx.target;
   const dialect = target ? dialectOf(target.settings.engine) : "postgres";
   const rollbackCfg = ctx.config.rollback;
-  const rollbackRoot = resolveRollbackRoot(process.cwd(), rollbackCfg.dir);
+  const rollbackRoot = resolveRollbackRoot(ctx.env.dataDir, rollbackCfg.dir);
   maybeAutoPrune(rollbackRoot, rollbackCfg);
 
   let result: Decision;

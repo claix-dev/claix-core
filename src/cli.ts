@@ -177,9 +177,9 @@ async function validate() {
   process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${where}\n`);
 }
 
-function rollbackRootFromConfig(cwd: string) {
-  const { config } = boot();
-  const root = resolveRollbackRoot(cwd, config.rollback.dir);
+function rollbackRootFromConfig() {
+  const { env, config } = boot();
+  const root = resolveRollbackRoot(env.dataDir, config.rollback.dir);
   maybeAutoPrune(root, config.rollback);
   return { root, config };
 }
@@ -196,7 +196,7 @@ function rollbackCommand(cwd: string, argv: string[]) {
 `);
     return;
   }
-  const { root, config } = rollbackRootFromConfig(cwd);
+  const { root, config } = rollbackRootFromConfig();
   if (action === "list") {
     const args = parseArgs({
       args: argv.slice(1),
@@ -254,7 +254,7 @@ function start() {
   const log = createLogger(env.logLevel);
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const ctx = createContext(env, config, tracer, log);
-  maybeAutoPrune(resolveRollbackRoot(process.cwd(), config.rollback.dir), config.rollback);
+  maybeAutoPrune(resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
   const app = createApp(ctx);
   const server = serve({ fetch: app.fetch, hostname: env.bind, port: env.port }, (info) => {
     log.info("server.listening", {
@@ -297,7 +297,7 @@ function startMcp() {
   const { env, config } = booted;
   const log = createLogger(env.logLevel, (line) => process.stderr.write(line + "\n"));
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
-  maybeAutoPrune(resolveRollbackRoot(process.cwd(), config.rollback.dir), config.rollback);
+  maybeAutoPrune(resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
   serveMcpStdio(createContext(env, config, tracer, log));
 }
 

@@ -106,8 +106,9 @@ function rowOf(raw: Record<string, unknown>): RollbackRecord {
   };
 }
 
-export function resolveRollbackRoot(cwd: string, configured: string): string {
-  return path.isAbsolute(configured) ? configured : path.resolve(cwd, configured);
+/** Absolute `configured` wins; otherwise resolve under `base` (CLAIX_DATA_DIR for the server). */
+export function resolveRollbackRoot(base: string, configured: string): string {
+  return path.isAbsolute(configured) ? configured : path.resolve(base, configured);
 }
 
 export function saveRollback(input: {

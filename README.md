@@ -270,7 +270,7 @@ CLAIX_DB_PATH=/var/claix/shop.sqlite
 
 ## Your database
 
-Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (and traces). Compose sets `CLAIX_DATA_DIR=/data` and quickstart `rollback.dir: /data/rollbacks`.
+Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (and traces). Relative `rollback.dir` resolves under `CLAIX_DATA_DIR` (image default `/data`, so quickstart `dir: rollbacks` → `/data/rollbacks`).
 
 ```yaml
 services:

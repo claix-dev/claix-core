@@ -7,7 +7,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_API_KEY` / `_FILE` | API auth, at least 16 characters. `x-api-key` or `Authorization: Bearer`. |
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address. `127.0.0.1` by default, `0.0.0.0` in the image. |
 | `CLAIX_CONFIG_DIR` | YAML root. Default `./claix`. |
-| `CLAIX_DATA_DIR` | `traces.jsonl`. Default `./data`. |
+| `CLAIX_DATA_DIR` | `traces.jsonl` and relative `rollback.dir`. Default `./data`. |
 | `CLAIX_TRACES`, `CLAIX_LOG_LEVEL` | Tracing, and `debug` / `info` / `warn`. |
 | `CLAIX_DB_ENGINE` | `postgres`, `mysql`, `mariadb`, `sqlserver`, or `sqlite`. |
 | `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | The database agents read. Not used for SQLite. |
@@ -43,7 +43,7 @@ When a guard has `rollback: true`, an allowed check captures reverse SQL before 
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `enabled` | `true` | Global kill switch for capture. |
-| `dir` | `.claix/rollbacks` | Gzip SQL + `index.sqlite`. |
+| `dir` | `.claix/rollbacks` | Gzip SQL + `index.sqlite`. Relative paths resolve under `CLAIX_DATA_DIR`; absolute paths are kept. |
 | `max_rows` | `500` | Hard cap per statement. |
 | `retention_days` | `7` | Auto-prune age. |
 | `max_storage_mb` | `100` | Auto-prune size (FIFO). |
