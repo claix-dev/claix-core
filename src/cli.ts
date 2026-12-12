@@ -102,7 +102,7 @@ CLAIX_DB_SSL=disable
 # Accepted so older files still boot. A statement is allowed only when a permission covers it.
 CLAIX_GUARD_UNMATCHED=deny
 
-# Optional. Only needed for open questions, razonada answers, guard authoring and data maps.
+# Optional. Only needed for open questions, reasoned answers, guard authoring and data maps.
 # Guard checks and fixed routes never call a model.
 # USER_LLM_KEY=
 # USER_LLM_BASE_URL=http://localhost:11434/v1

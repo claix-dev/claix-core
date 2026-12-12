@@ -57,7 +57,7 @@ function deps(script: Script | null): RetrieveDeps & { calls: Completion[]; ran:
 const isFixed = (call: Completion) => call.system.includes("FIXED_ROUTES");
 const noFixed = { route_id: null, variables: {}, reasoning: "not a single order" };
 
-test("the quickstart loads two routes and three agents (one paused razonada example)", () => {
+test("the quickstart loads two routes and three agents (one paused reasoned example)", () => {
   assert.deepEqual(config.routes.map((route) => [route.name, route.kind]).sort(), [["order-status", "fixed"], ["orders", "open"]]);
   assert.deepEqual(config.agents.map((item) => item.name).sort(), ["acme-portal", "shop", "shop-summary"]);
   assert.equal(config.agents.find((item) => item.name === "shop-summary")!.active, false);
@@ -151,7 +151,7 @@ test("a scope that leaves a table out removes the routes that read it", async ()
   await assert.rejects(retriever.direct("order-status", { order_id: 1 }, { question: "x", format: null }), (e: any) => e.code === "route_out_of_scope");
 });
 
-test("razonada types the answer and retries a value of the wrong type", async () => {
+test("reasoned mode types the answer and retries a value of the wrong type", async () => {
   const d = deps((call, calls) => {
     if (isFixed(call)) return noFixed;
     if (call.system.includes("into one typed value")) {
@@ -160,12 +160,12 @@ test("razonada types the answer and retries a value of the wrong type", async ()
     }
     return { route_id: "orders", sql: "select count(*) as n from public.orders o where o.status = 'open'", reasoning: "count" };
   });
-  const trace = await new Retriever(agent("shop", { responseMode: "razonada" }), d).ask({ question: "How many open orders?", format: "int" });
+  const trace = await new Retriever(agent("shop", { responseMode: "reasoned" }), d).ask({ question: "How many open orders?", format: "int" });
   assert.equal(trace.value, 2);
 });
 
-test("razonada direct call needs a format and a model", async () => {
-  const reasoned = agent("shop", { responseMode: "razonada" });
+test("reasoned direct call needs a format and a model", async () => {
+  const reasoned = agent("shop", { responseMode: "reasoned" });
   await assert.rejects(new Retriever(reasoned, deps(null)).direct("order-status", { order_id: 1 }, { question: "x", format: null }), (e: any) => e.code === "missing_format");
   await assert.rejects(new Retriever(reasoned, deps(null)).direct("order-status", { order_id: 1 }, { question: "x", format: "string" }), (e: any) => e.code === "user_llm_key_required");
 });

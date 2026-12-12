@@ -1,5 +1,5 @@
 // POST /retrieve/:agent. Two bodies:
-//   { "route": "<fixed route>", "variables": { ... } }   no model in bruto mode
+//   { "route": "<fixed route>", "variables": { ... } }   no model in raw mode
 //   { "question": "...", "format": "int" }  or  { "questions": [ ... ] }   needs USER_LLM_KEY
 import { loadDataMap } from "../datamap/document.ts";
 import type { AgentConfig } from "../config/agents.ts";
@@ -34,14 +34,14 @@ function readQuestion(item: unknown, index: number, reasoned: boolean): Question
     throw new HttpError(400, "invalid_format", `Question ${n} has an unknown format. Use one of: ${FORMATS.join(", ")}.`);
   }
   if (reasoned && !format) {
-    throw new HttpError(400, "missing_format", `This agent answers in razonada mode, so question ${n} needs "format": one of ${FORMATS.join(", ")}.`);
+    throw new HttpError(400, "missing_format", `This agent answers in reasoned mode, so question ${n} needs "format": one of ${FORMATS.join(", ")}.`);
   }
   return { question, format };
 }
 
 export function parseRetrieveRequest(raw: Record<string, unknown>, agent: AgentConfig): RetrieveRequest {
   const explain = raw.explain === true;
-  const reasoned = agent.responseMode === "razonada";
+  const reasoned = agent.responseMode === "reasoned";
   if (raw.route !== undefined) {
     if (typeof raw.route !== "string" || !raw.route.trim()) throw new HttpError(400, "invalid_route", "\"route\" must be the name of a fixed route.");
     const variables = raw.variables ?? {};
@@ -140,7 +140,7 @@ export function findAgent(ctx: CoreContext, name: string): AgentConfig {
 
 export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: RetrieveRequest): Promise<Record<string, unknown>> {
   const started = Date.now();
-  if (request.kind === "questions" || agent.responseMode === "razonada") requireLlm(ctx.env.llm);
+  if (request.kind === "questions" || agent.responseMode === "reasoned") requireLlm(ctx.env.llm);
   const target = ctx.target;
   if (!target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));
   const deps: RetrieveDeps = {
@@ -176,7 +176,7 @@ export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: Re
       const traceId = record(trace.error ? "error" : "success");
       ctx.log.info("retrieve.answered", { agent: agent.name, route: trace.route, mode: "direct", ok: !trace.error, ms: Date.now() - started });
       if (trace.error) throw new HttpError(502, "query_failed", trace.error, { trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) });
-      const value = agent.responseMode === "bruto" ? trace.value as Record<string, unknown> : { value: trace.value };
+      const value = agent.responseMode === "raw" ? trace.value as Record<string, unknown> : { value: trace.value };
       return { route: trace.route, ...value, trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) };
     }
     for (const question of request.questions) traces.push(await retriever.ask(question));

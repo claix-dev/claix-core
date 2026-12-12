@@ -5,7 +5,7 @@ import { compileScopeDocument, type CompiledScope } from "../retrieve/scope-rewr
 import type { ConfigDocument, ConfigIssue } from "./files.ts";
 import type { RouteConfig } from "./routes.ts";
 
-export type ResponseMode = "bruto" | "razonada";
+export type ResponseMode = "raw" | "reasoned";
 export type CallLimitPeriod = "day" | "week" | "month" | "unlimited";
 
 export type AgentConfig = {
@@ -21,7 +21,14 @@ export type AgentConfig = {
   active: boolean;
 };
 
-const MODES: Record<string, ResponseMode> = { bruto: "bruto", raw: "bruto", rows: "bruto", razonada: "razonada", reasoned: "razonada" };
+/** Canonical: raw | reasoned. Legacy aliases: bruto/rows → raw, razonada → reasoned. */
+const MODES: Record<string, ResponseMode> = {
+  raw: "raw",
+  rows: "raw",
+  bruto: "raw",
+  reasoned: "reasoned",
+  razonada: "reasoned",
+};
 
 const scalar = z.union([z.string().trim().min(1).max(200), z.number().finite()]);
 const scopeSchema = z.object({
@@ -68,8 +75,8 @@ export function loadAgents(documents: ConfigDocument[], routes: RouteConfig[], r
     }
     const raw = parsed.data;
     const problems: string[] = [];
-    const mode = MODES[(raw.response_mode ?? "bruto").toLowerCase()];
-    if (!mode) problems.push(`response_mode must be bruto or razonada (got "${raw.response_mode}").`);
+    const mode = MODES[(raw.response_mode ?? "raw").toLowerCase()];
+    if (!mode) problems.push(`response_mode must be raw or reasoned (got "${raw.response_mode}").`);
     const assigned: RouteConfig[] = [];
     for (const name of [...new Set(raw.routes)]) {
       const route = byName.get(name);

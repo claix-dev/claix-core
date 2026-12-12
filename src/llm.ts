@@ -1,5 +1,5 @@
 // The operator's own model, used only by the calls that need one (open questions,
-// fixed-route matching, razonada answers, guard authoring, data maps). Guard checks
+// fixed-route matching, reasoned answers, guard authoring, data maps). Guard checks
 // and direct fixed routes never reach this file.
 import type { LlmSettings } from "./env.ts";
 import { HttpError } from "./http.ts";

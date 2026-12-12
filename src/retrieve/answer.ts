@@ -167,7 +167,7 @@ export class Retriever {
     return this.plannerPrompt;
   }
 
-  /** razonada: second model call that types the answer from the rows. */
+  /** reasoned: second model call that types the answer from the rows. */
   async reason(route: RouteConfig, question: Question, result: QueryResult, trace: QuestionTrace): Promise<QuestionTrace> {
     const scope = this.agent.scope;
     const scopedEmpty = scope != null && result.rows.length === 0;
@@ -223,11 +223,11 @@ export class Retriever {
     return trace;
   }
 
-  /** bruto returns rows; razonada types them. */
+  /** raw returns rows; reasoned types them. */
   async finish(route: RouteConfig, question: Question, result: QueryResult, trace: QuestionTrace): Promise<QuestionTrace> {
     trace.rows = result.rows.length;
     trace.error = null;
-    if (this.agent.responseMode === "bruto") {
+    if (this.agent.responseMode === "raw") {
       const notice = this.agent.scope && result.rows.length === 0 ? { scope_notice: this.agent.scope.notice } : {};
       trace.value = { rows: result.rows, truncated: result.truncated, ...notice };
       return trace;
@@ -235,7 +235,7 @@ export class Retriever {
     return await this.reason(route, question, result, trace);
   }
 
-  /** Direct call: a fixed route and its variables. No model unless the agent is razonada. */
+  /** Direct call: a fixed route and its variables. No model unless the agent is reasoned. */
   async direct(routeName: string, variables: Record<string, unknown>, question: Question): Promise<QuestionTrace> {
     const route = this.agent.routes.find((item) => item.name === routeName);
     if (!route) throw new HttpError(404, "route_not_assigned", `Route "${routeName}" is not assigned to agent "${this.agent.name}".`);
@@ -243,8 +243,8 @@ export class Retriever {
     if (!routeAllowed(route, this.agent, this.deps.engine, this.deps.defaultSchema)) {
       throw new HttpError(403, "route_out_of_scope", `Route "${routeName}" reads tables outside this agent's scope.`);
     }
-    if (this.agent.responseMode === "razonada") {
-      if (!question.format) throw new HttpError(400, "missing_format", `This agent answers in razonada mode, so send "format": one of ${FORMATS.join(", ")}.`);
+    if (this.agent.responseMode === "reasoned") {
+      if (!question.format) throw new HttpError(400, "missing_format", `This agent answers in reasoned mode, so send "format": one of ${FORMATS.join(", ")}.`);
       this.deps.model();
     }
     const trace: QuestionTrace = { route: route.name, mode: "fixed", sql: null, reasoning: null, rows: null, error: null, value: null };

@@ -31,7 +31,7 @@ function tools(ctx: CoreContext) {
       description: [
         "Read data through a Claix Retrieve agent on PostgreSQL, MySQL, MariaDB, SQL Server, or SQLite.",
         "Either call a fixed route with its variables (fast, exact), or ask up to 5 questions in plain language.",
-        "Results are rows (bruto agents) or typed values (razonada agents, which need a format per question).",
+        "Results are rows (raw agents) or typed values (reasoned agents, which need a format per question).",
         agents.length ? `Agents:\n${catalog}` : "No agent is configured yet.",
       ].join(" "),
       inputSchema: {
@@ -42,7 +42,7 @@ function tools(ctx: CoreContext) {
           variables: { type: "object", description: "Values for the fixed route placeholders.", additionalProperties: true },
           question: { type: "string", description: "One question in plain language." },
           questions: { type: "array", maxItems: 5, items: { type: "string" }, description: "Several questions, answered in order." },
-          format: { type: "string", description: "Answer type for razonada agents: string, int, boolean, date, timestamp, timestamptz, json, array:string, array:int." },
+          format: { type: "string", description: "Answer type for reasoned agents: string, int, boolean, date, timestamp, timestamptz, json, array:string, array:int." },
         },
         required: ["agent"],
         additionalProperties: false,

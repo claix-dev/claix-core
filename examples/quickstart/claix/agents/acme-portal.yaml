@@ -2,7 +2,7 @@ display_name: Acme customer portal
 description: The same shop data, seen by one customer. Every query is limited to Acme's rows.
 business_prompt: You answer questions from Acme Tools about their own orders.
 routes: [order-status, orders]
-response_mode: bruto
+response_mode: raw
 call_limit:
   period: day
   limit: 500

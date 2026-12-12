@@ -2,7 +2,7 @@
 #   docker compose up -d
 #   curl -s localhost:8787/check-sql -H "x-api-key: quickstart-key-change-me" \
 #     -H "content-type: application/json" -d '{"sql":"delete from orders"}'
-# Questions / razonada need USER_LLM_KEY. Enable agents/shop-summary.yaml (remove status: paused) to try razonada.
+# Questions / reasoned answers need USER_LLM_KEY. Enable agents/shop-summary.yaml (remove status: paused) to try reasoned mode.
 # A statement is allowed only when a guard permission covers it (same rule as Claix Cloud).
 # For your own database, drop sample-db and point CLAIX_DB_* at it (see README).
 services:

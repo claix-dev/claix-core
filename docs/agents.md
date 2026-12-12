@@ -9,7 +9,7 @@ Scope is deterministic isolation for a portal, a customer slice, or a role (a VI
 ```yaml
 display_name: Acme customer portal
 routes: [order-status, orders]
-response_mode: bruto
+response_mode: raw
 scope:
   rules:
     - tables: [orders]
@@ -19,6 +19,8 @@ scope:
       any_of:
         - id: 1
 ```
+
+`response_mode` is `raw` (return rows) or `reasoned` (type the answer with your model). Legacy YAML values `bruto` / `razonada` still load as aliases.
 
 ## Routes
 
@@ -41,7 +43,7 @@ Open routes list the tables and columns the model may use. The proposed statemen
 
 | Body | Model key | What comes back |
 | --- | --- | --- |
-| `{ "route", "variables" }` on a bruto agent | Not used | `{ route, rows, truncated, trace_id }` |
-| `{ "question" }`, an open route, or `razonada` | `USER_LLM_KEY` required | One answer per question, up to 5 |
+| `{ "route", "variables" }` on a raw agent | Not used | `{ route, rows, truncated, trace_id }` |
+| `{ "question" }`, an open route, or reasoned | `USER_LLM_KEY` required | One answer per question, up to 5 |
 
 `"explain": true` adds the SQL. `call_limit` caps calls per period. `status: paused` takes the agent out of service. Guard stays one policy for the whole deployment: every `claix/guards/*.yaml` applies to every `POST /check-sql`.

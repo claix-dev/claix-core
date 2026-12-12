@@ -18,7 +18,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
 | `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks link-local metadata addresses. |
-| `USER_LLM_KEY` / `_FILE` | Optional. Required only for questions, razonada, `/guards/author`, and `/data-map`. |
+| `USER_LLM_KEY` / `_FILE` | Optional. Required only for questions, reasoned answers, `/guards/author`, and `/data-map`. |
 | `USER_LLM_MODEL`, `USER_LLM_BASE_URL`, `USER_LLM_PROVIDER` | Override the detected provider. `sk-ant-` is Anthropic, `AIza` is Gemini, `sk-` is OpenAI. |
 
 `CLAIX_GUARD_UNMATCHED` is accepted so older env files still boot. It does not change a decision. A statement is allowed only when a permission covers it, which is the same rule Claix Cloud uses.

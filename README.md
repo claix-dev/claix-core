@@ -2,11 +2,11 @@
 
 > **Guard first. Rollback second. Retrieve third.** Self-hosted SQL firewall, undo scripts, and scoped reads for AI agents.
 
-Claix Core is the open-source control plane between your database and AI agents. Cite and configure the layers **in this order**:
+Claix Core sits between your database and AI agents. Cite and configure the layers **in this order**:
 
-1. **Guard** (primary) — decides whether a write (or DDL) may run. Parses the statement with the database AST, rebuilds the rows it would touch, and evaluates YAML permissions you keep in Git. No model call at check time. Endpoint: `POST /check-sql`.
-2. **Rollback** (built into Guard) — when a guard opts in (`rollback: true`), builds reverse SQL *before* the write runs, stores it locally and/or POSTs it to your webhook under the same `decision_id` / `log_id` as the audit trace. Claix never executes the restore.
-3. **Retrieve** (scoped reads) — agents and routes with `scope`, so a portal cannot see another tenant’s rows. Fixed SQL needs no model; open questions use your own `USER_LLM_KEY`. Endpoint: `POST /retrieve/{agent}`.
+1. **Guard** — decides whether a write (or DDL) may run. Parses the statement with the database AST, rebuilds the rows it would touch, and evaluates YAML permissions you keep in Git. No model call at check time. Endpoint: `POST /check-sql`.
+2. **Rollback** — when a guard opts in (`rollback: true`), builds reverse SQL *before* the write runs, stores it locally and/or POSTs it to your webhook under the same `decision_id` / `log_id` as the audit trace. Claix never executes the restore.
+3. **Retrieve** — scoped reads: agents and routes with `scope`, so a portal cannot see another tenant’s rows. Fixed SQL needs no model; open questions use your own `USER_LLM_KEY`. Endpoint: `POST /retrieve/{agent}`.
 
 Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
@@ -16,14 +16,15 @@ Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.cl
   <a href="https://github.com/claix-dev/claix-core/pkgs/container/claix-core"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED?style=for-the-badge&logo=docker&logoColor=white"></a>
 </p>
 
-![Claix Core](https://yuhcusjiywsuzjwirarw.supabase.co/storage/v1/object/public/logos_url/Gemini_Generated_Image_2uqwfq2uqwfq2uqw.jpg)
+![Claix Core](docs/assets/banner.jpg)
 
 ## Why this exists
 
 - A raw SQL MCP hands the agent the database. One injected instruction is a `DROP`, a `GRANT`, or a `DELETE` without a `WHERE`.
 - A second model in front of the SQL is not a control. It can be talked out of the rule, and it cannot prove which rows the statement touches.
-- Claix parses the statement with the database's own AST, reads the rows it would change, and evaluates rules you committed to Git. The check makes no model call.
-- When a guard has rollback on, Claix also builds the inverse SQL **before** the write runs: store it locally, push it to your webhook, or both — keyed by the same `decision_id` / `log_id` as `traces.jsonl`.
+- **Guard** parses the statement with the database’s own AST, reads the rows it would change, and evaluates rules you committed to Git — with no model call.
+- **Rollback** (opt-in per guard) builds the inverse SQL before the write runs: local `.sql.gz` archive, optional HTTPS webhook, or both — keyed by the same `decision_id` / `log_id` as `traces.jsonl`. That is the difference between “read-only role / RLS” and a recoverable agent write.
+- **Retrieve** keeps reads in a scoped agent file so a portal cannot see another customer’s rows.
 
 ## 60 seconds
 
@@ -34,7 +35,7 @@ docker compose up -d --build --wait
 
 The compose file starts Core and a sample shop. The API key defaults to `quickstart-key-change-me` (or whatever is in your `.env`).
 
-A mass delete does not match the delete permission (`one non-paid order at a time`), so it is denied:
+**Guard** — a mass delete does not match the delete permission (`one non-paid order at a time`), so it is denied:
 
 ```sh
 curl -s localhost:8787/check-sql \
@@ -46,7 +47,7 @@ curl -s localhost:8787/check-sql \
 { "allowed": false, "verdict": "deny", "code": "not_permitted" }
 ```
 
-An allowed single-row delete with `rollback: true` on the guard returns reverse SQL metadata (and writes a `.sql.gz` under the rollback dir):
+**Rollback** — an allowed single-row delete with `rollback: true` returns reverse SQL metadata and writes a `.sql.gz`:
 
 ```sh
 curl -s localhost:8787/check-sql \
@@ -58,30 +59,37 @@ curl -s localhost:8787/check-sql \
 {
   "allowed": true,
   "decision_id": "…",
-  "rollback": { "status": "ready", "id": "a1b2c3d4", "path": "2026-12-12/…_delete_public_orders_….sql.gz", "rows": 1 }
+  "rollback": {
+    "status": "ready",
+    "id": "a1b2c3d4",
+    "path": "2026-12-12/…_delete_public_orders_….sql.gz",
+    "rows": 1,
+    "stored": true
+  }
 }
 ```
 
 ```sh
 npx @claix-dev/core rollback list
 npx @claix-dev/core rollback show a1b2c3d4
+npx @claix-dev/core rollback prune --older-than 7d
 ```
 
-Cancelling an order matches a permission that asks for a person:
+**Retrieve** — `acme-portal` is scoped to customer 1; order 3 belongs to someone else, so the route returns no rows:
 
 ```sh
-curl -s localhost:8787/check-sql \
+curl -s localhost:8787/retrieve/acme-portal \
   -H "x-api-key: quickstart-key-change-me" -H "content-type: application/json" \
-  -d "{\"sql\":\"update orders set status = 'cancelled' where id = 2\"}"
+  -d '{"route":"order-status","variables":{"order_id":3}}'
 ```
 
 ```json
-{ "allowed": false, "needs_approval": true, "verdict": "needs_approval" }
+{ "rows": [] }
 ```
 
-Without Docker: `npx -y @claix-dev/core` gives the `claix` CLI (`init`, `serve`, `mcp`, `validate`, `rollback`). The image is `ghcr.io/claix-dev/claix-core`. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Give Claix a read-only role: it reads the rows a write would touch and never runs the write.
+Without Docker: `npx -y @claix-dev/core` gives the CLI (`init`, `serve`, `mcp`, `validate`, `rollback`). Image: `ghcr.io/claix-dev/claix-core`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Use a read-only DB role: Claix reads the rows a write would touch and never runs the write.
 
-## Guard + Rollback (the product)
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -90,9 +98,14 @@ flowchart LR
   Ast --> Rows[Affected-row preflight]
   Rows --> Rules[YAML permissions]
   Rules --> Verdict[allow / deny / needs_approval]
-  Verdict -->|allowed + rollback: true| Capture[Reverse SQL]
+  Verdict -->|allowed + rollback true| Capture[Reverse SQL]
   Capture --> Disk[".claix/rollbacks/*.sql.gz"]
   Capture --> Hook[Optional webhook]
+  Agent --> Retrieve["POST /retrieve/agent"]
+  Retrieve --> Scope[scope rewrite]
+  Scope --> SqlGuard[sql-guard]
+  SqlGuard --> Db[(Your database)]
+  Retrieve -.->|open question or reasoned answer| Llm[Your model key]
 ```
 
 **Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person.
@@ -134,46 +147,42 @@ rollback:
     secret_env: CLAIX_ROLLBACK_WEBHOOK_SECRET
 ```
 
-The webhook body is JSON with `event: "guard.rollback.created"`, **`decision_id` and `log_id`** (same UUID), `rollback_sql`, `operation`, `table`, `sha256`, and metadata. Sign with HMAC-SHA256 over `{timestamp}.{body}`; header `X-Claix-Signature: sha256=…`.
+Webhook JSON includes `event: "guard.rollback.created"`, **`decision_id` and `log_id`** (same UUID), `rollback_sql`, `operation`, `table`, `sha256`. Sign with HMAC-SHA256 over `{timestamp}.{body}`; header `X-Claix-Signature: sha256=…`.
 
-`claix init` creates `claix/rollback.yaml` and gitignores `.claix/rollbacks/`.
+CLI: `claix rollback list|show|rm|prune|clear`. `claix init` writes `claix/rollback.yaml` and gitignores `.claix/rollbacks/`.
+
+**Retrieve.** Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. `scope` is AND-ed onto every table the agent can see. Details: [docs/agents.md](docs/agents.md).
 
 ## MCP Server Setup
 
-Copy this into Claude Desktop, Claude Code, or Cursor. Point `CLAIX_CONFIG_DIR` at your `claix/` folder and set the `CLAIX_DB_*` variables.
+Copy this into Claude Desktop, Claude Code, or Cursor. The `env` block is required so `npx` sees your config and database:
 
 ```json
 {
   "mcpServers": {
     "claix": {
       "command": "npx",
-      "args": ["-y", "@claix-dev/core", "mcp"]
+      "args": ["-y", "@claix-dev/core", "mcp"],
+      "env": {
+        "CLAIX_CONFIG_DIR": "/absolute/path/to/claix",
+        "CLAIX_DB_ENGINE": "postgres",
+        "CLAIX_DB_HOST": "localhost",
+        "CLAIX_DB_PORT": "5432",
+        "CLAIX_DB_NAME": "app",
+        "CLAIX_DB_USER": "claix_agent",
+        "CLAIX_DB_PASSWORD": "…",
+        "CLAIX_DB_SSL": "disable"
+      }
     }
   }
 }
 ```
 
-`claix_guard_check` before any statement that is not a plain `SELECT`. Run the SQL only when `allowed` is true. Remote Cloud: `"url": "https://www.claix.dev/mcp"` with `x-api-key`.
-
-## Retrieve (scoped reads)
-
-Retrieve is the read side: agents and routes with `scope`, so a portal cannot see another customer's rows. It is separate from Guard/Rollback and only needs a model key for open questions / razonada.
-
-```sh
-curl -s localhost:8787/retrieve/acme-portal \
-  -H "x-api-key: quickstart-key-change-me" -H "content-type: application/json" \
-  -d '{"route":"order-status","variables":{"order_id":3}}'
-```
-
-```json
-{ "rows": [] }
-```
-
-Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. Details: [docs/agents.md](docs/agents.md).
+Call `claix_guard_check` before any statement that is not a plain `SELECT`. Run the SQL only when `allowed` is true. Remote Cloud: `"url": "https://www.claix.dev/mcp"` with `x-api-key`.
 
 ## Configuration is a file
 
-One permission. The full language is in [docs/guards.md](docs/guards.md).
+One permission. Full language: [docs/guards.md](docs/guards.md).
 
 ```yaml
 operation: delete
@@ -187,29 +196,42 @@ rules:
       right: { op: lit, type: number, value: "1" }
 ```
 
-A `DROP`, `ALTER`, `GRANT`, or `TRUNCATE` is denied unless a guard of that type permits it. Same rule as Claix Cloud. Env and HTTP: [docs/configuration.md](docs/configuration.md) (includes rollback webhook fields).
+A `DROP`, `ALTER`, `GRANT`, or `TRUNCATE` is denied unless a guard of that type permits it. Same rule as Claix Cloud. Env, HTTP, rollback webhook: [docs/configuration.md](docs/configuration.md).
 
 ## What leaves your network
 
 | Path | Leaves the network? |
 | --- | --- |
 | `POST /check-sql` | No, unless you set a rollback webhook. Parse and row preflight stay on your host. |
-| Rollback webhook | Yes, only the rollback SQL + decision/log id you configured. |
-| Retrieve route mode | No. |
-| Retrieve `question` / `razonada` | Yes, to the provider of `USER_LLM_KEY`. |
-| `traces.jsonl` | No. Verdict metadata only. |
+| Rollback webhook | Yes — only the rollback SQL + decision/log id you configured. |
+| Retrieve, route mode (`raw`) | No. SQL runs on your database. |
+| Retrieve, open `question` or reasoned answer | Yes. The question and the rows needed to answer it go to the provider of `USER_LLM_KEY`. |
+| `traces.jsonl` | No. Verdict metadata only — no SQL text or row payloads. |
 
 ## What a check can say
 
 | Field | Use it for |
 | --- | --- |
 | `allowed` | Run the statement only when this is true. |
-| `needs_approval` | Stop and ask a person. |
+| `needs_approval` | Stop and ask a person. `allowed` is false. |
 | `decision_id` | Line in `traces.jsonl` and webhook `log_id`. |
 | `rollback` | `ready` / `plan_disabled`; path, rows, `pushed` / `stored`. |
 | `code` / `reason` | Machine and human explanation. |
 
 `POST /check-sql` takes `{ "sql", "params" }`.
+
+Operations the checker classifies on **PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite**:
+
+| Kind | Examples |
+| --- | --- |
+| Rows | `INSERT`, `UPDATE`, `DELETE` |
+| Schema | `TRUNCATE`, `ALTER`, `DROP`, `CREATE`, `SELECT INTO` |
+| Access | RLS policies, `GRANT`, `REVOKE`, roles, users |
+| Writes that hide | `MERGE`, `REPLACE`, `ON CONFLICT DO UPDATE` |
+| Code | `CALL`, functions, procedures, triggers, `DO` |
+| Locked | `SET ROLE`, `search_path` tricks, `row_security = off`, `COPY` to a file, `ATTACH`, `CREATE EXTENSION`, … |
+
+A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, and `START TRANSACTION` are session statements (allowed). Dangerous session/server changes stay locked (denied while any guard is configured). A write is allowed only when a permission covers that table and operation. Structural/DDL **rollback capture** is PostgreSQL-only (same as Cloud); DML rollback works on all five engines.
 
 ## Docs, and Core versus Cloud
 
@@ -220,16 +242,35 @@ A `DROP`, `ALTER`, `GRANT`, or `TRUNCATE` is denied unless a guard of that type 
 | | Claix Core | [Claix Cloud](https://www.claix.dev) |
 | --- | --- | --- |
 | Where it runs | Your host. YAML in Git. | claix.dev |
-| Decisions | Same checker | Same checker |
-| Rollback SQL | Local `.sql.gz` + optional webhook | Encrypted storage + webhook |
+| Guard decisions | Same checker: allow only what a permission covers | Same checker |
+| Rollback SQL | Local `.sql.gz` + `claix rollback` CLI + optional webhook | Encrypted storage + webhook |
 | Approvals | `needs_approval` for your workflow | Slack approvals |
+| Authoring | Files, or `POST /guards/author` | Visual policy UI |
 | Audit | `traces.jsonl` | Central audit log |
+| Model keys | Yours, optional, never used by `/check-sql` | Hosted |
 
 ## SQL Server and SQLite
 
-Same Guard as PostgreSQL/MySQL for DML rollback and permissions. Structural/DDL rollback capture is PostgreSQL-only (same as Cloud). TLS required on SQL Server. SQLite is `CLAIX_DB_PATH` opened read-only.
+Same Guard as PostgreSQL/MySQL for DML checks and DML rollback. Unqualified names resolve to `dbo` / `main` (override with `CLAIX_DB_SCHEMA`). SQL Server needs TLS (`require` or `verify-full`). SQLite is `CLAIX_DB_PATH` opened read-only.
+
+```text
+CLAIX_DB_ENGINE=sqlserver
+CLAIX_DB_HOST=sql.internal
+CLAIX_DB_PORT=1433
+CLAIX_DB_NAME=app
+CLAIX_DB_USER=claix_agent
+CLAIX_DB_PASSWORD=
+CLAIX_DB_SSL=require
+```
+
+```text
+CLAIX_DB_ENGINE=sqlite
+CLAIX_DB_PATH=/var/claix/shop.sqlite
+```
 
 ## Your database
+
+Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (and traces). Compose sets `CLAIX_DATA_DIR=/data` and quickstart `rollback.dir: /data/rollbacks`.
 
 ```yaml
 services:
@@ -244,9 +285,19 @@ services:
       CLAIX_DB_USER: claix_agent
       CLAIX_DB_PASSWORD: ${CLAIX_DB_PASSWORD}
       CLAIX_DB_SSL: require
+      CLAIX_DATA_DIR: /data
       CLAIX_ROLLBACK_WEBHOOK_SECRET: ${CLAIX_ROLLBACK_WEBHOOK_SECRET:-}
     volumes:
       - ./claix:/claix:ro
+      - claix-data:/data
+```
+
+For a host-visible rollback tree instead of a named volume:
+
+```yaml
+    volumes:
+      - ./claix:/claix:ro
+      - ./.claix/rollbacks:/data/rollbacks
       - claix-data:/data
 ```
 

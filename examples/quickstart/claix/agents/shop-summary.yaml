@@ -3,5 +3,5 @@ display_name: Shop summary
 description: Returns one typed value per question (counts, dates, booleans).
 business_prompt: Answer with a single typed value using only the rows Claix returns.
 routes: [orders]
-response_mode: razonada
+response_mode: reasoned
 status: paused
