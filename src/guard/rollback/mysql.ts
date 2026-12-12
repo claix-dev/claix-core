@@ -28,6 +28,8 @@ type Column =
   & (
     | { kind: "integer"; min: bigint; max: bigint }
     | { kind: "text"; chars: number; bytes: number }
+    | { kind: "decimal"; precision: number; scale: number }
+    | { kind: "temporal"; sqlType: "timestamp" | "datetime" }
   );
 type Image = Cell[];
 type Change = { before: Image | null; after: Image | null; keys: string[] };
@@ -229,13 +231,21 @@ const textTypes = new Set([
   "longtext",
 ]);
 
+const allowedExtra = new Set([
+  "",
+  "auto_increment",
+  "DEFAULT_GENERATED",
+  "DEFAULT_GENERATED on update CURRENT_TIMESTAMP",
+  "on update CURRENT_TIMESTAMP",
+]);
+
 function column(row: RecordRow): Column {
   const { name, datatype, coltype, nullable, charset, extra, keytype, fp } =
     row;
   if (
     typeof name !== "string" || !namePattern.test(name) ||
     typeof datatype !== "string" || typeof coltype !== "string" ||
-    (extra !== "" && extra !== "auto_increment") ||
+    typeof extra !== "string" || !allowedExtra.has(extra) ||
     (nullable !== "YES" && nullable !== "NO") ||
     typeof keytype !== "string" || typeof fp !== "string" ||
     !/^[0-9a-f]{64}$/.test(fp)
@@ -262,6 +272,27 @@ function column(row: RecordRow): Column {
       max: magnitude - 1n,
     };
   }
+  if (
+    (datatype === "decimal" || datatype === "numeric") && charset === null &&
+    !common.auto
+  ) {
+    const match = /^(?:decimal|numeric)\(([0-9]{1,2}),([0-9]{1,2})\)$/.exec(
+      coltype,
+    );
+    if (match) {
+      const precision = Number(match[1]);
+      const scale = Number(match[2]);
+      if (precision >= 1 && precision <= 65 && scale >= 0 && scale <= precision) {
+        return { ...common, kind: "decimal", precision, scale };
+      }
+    }
+  }
+  if (
+    (datatype === "timestamp" || datatype === "datetime") && charset === null &&
+    !common.auto && /^(?:timestamp|datetime)(?:\([0-6]\))?$/.test(coltype)
+  ) {
+    return { ...common, kind: "temporal", sqlType: datatype };
+  }
   if (textTypes.has(datatype) && charset === "utf8mb4" && !common.auto) {
     const chars = Number(integer(row.char_limit));
     const bytes = Number(integer(row.byte_limit));
@@ -275,6 +306,10 @@ function column(row: RecordRow): Column {
   return ambiguous();
 }
 
+const decimalValue = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+const temporalValue =
+  /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.[0-9]{1,6})?$/;
+
 function valueFor(col: Column, value: unknown): Cell {
   if (value === null && col.nullable) return null;
   if (col.kind === "integer") {
@@ -285,6 +320,27 @@ function valueFor(col: Column, value: unknown): Cell {
       return ambiguous();
     }
     return hex(String(num));
+  }
+  if (col.kind === "decimal") {
+    const text = typeof value === "number" && Number.isFinite(value)
+      ? String(value)
+      : typeof value === "string"
+      ? value.trim()
+      : null;
+    if (text === null || !decimalValue.test(text) || text.length > 80) {
+      return ambiguous();
+    }
+    const [whole, frac = ""] = text.replace(/^-/, "").split(".");
+    if (whole.length > col.precision - col.scale || frac.length > col.scale) {
+      return ambiguous();
+    }
+    return hex(text);
+  }
+  if (col.kind === "temporal") {
+    if (typeof value !== "string" || !temporalValue.test(value)) {
+      return ambiguous();
+    }
+    return hex(value);
   }
   if (
     typeof value !== "string" || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value) ||
@@ -357,7 +413,10 @@ function readPlan(
     const negative = punct("op", "-");
     const tok = tokens[at++];
     let raw: unknown;
-    if (tok?.t === "num" && columns[i].kind === "integer") {
+    if (
+      tok?.t === "num" &&
+      (columns[i].kind === "integer" || columns[i].kind === "decimal")
+    ) {
       raw = `${negative ? "-" : ""}${tok.v}`;
     } else if (!negative && tok?.t === "str") raw = tok.v;
     else if (!negative && tok?.t === "param") raw = params[tok.param];
@@ -684,12 +743,18 @@ export function emitMysqlRollbackSql(
   const t = textSql(c.table);
   const dict = textSql(`${c.schema}/${c.table}`);
   const names = c.columns.map((col) => quoteMysql(col.name));
-  const values = (cell: Cell, i: number) =>
-    cell === null
-      ? "NULL"
-      : c.columns[i].kind === "integer"
-      ? `CAST(${unhex(cell)} AS DECIMAL(20,0))`
-      : `CONVERT(X'${cell}' USING utf8mb4)`;
+  const values = (cell: Cell, i: number) => {
+    if (cell === null) return "NULL";
+    const col = c.columns[i];
+    if (col.kind === "integer") return `CAST(${unhex(cell)} AS DECIMAL(20,0))`;
+    if (col.kind === "decimal") {
+      return `CAST(CONVERT(X'${cell}' USING utf8mb4) AS DECIMAL(${col.precision},${col.scale}))`;
+    }
+    if (col.kind === "temporal") {
+      return `CAST(CONVERT(X'${cell}' USING utf8mb4) AS ${col.sqlType})`;
+    }
+    return `CONVERT(X'${cell}' USING utf8mb4)`;
+  };
   const where = (r: Change) => matchingKeys(c.columns, c.pk, (j) => r.keys[j]);
   const exactImage = (image: Image) =>
     image.map((cell, i) =>
