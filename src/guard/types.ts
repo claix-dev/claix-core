@@ -20,6 +20,10 @@ export type LiveColumn = {
   cast: string | null;
   generated: boolean;
   isPrimaryKey: boolean;
+  /** PostgreSQL pg_catalog typname for rollback capture, or null when not a built-in type. */
+  pgRollbackType?: string | null;
+  /** PostgreSQL GENERATED ALWAYS AS IDENTITY. */
+  identityAlways?: boolean;
 };
 
 export type LiveTable = {
@@ -27,6 +31,8 @@ export type LiveTable = {
   name: string;
   kind: "table" | "view" | "other";
   columns: LiveColumn[];
+  /** md5 fingerprint of a safe PostgreSQL table layout, used to refuse stale rollback scripts. */
+  pgRollbackSignature?: string;
 };
 
 export type Analysis =

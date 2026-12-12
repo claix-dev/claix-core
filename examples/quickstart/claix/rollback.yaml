@@ -1,0 +1,14 @@
+# Local rollback archive + optional delivery webhook.
+# Docker Compose mounts CLAIX_DATA_DIR at /data (writable). Locally use .claix/rollbacks
+# (claix init gitignores that folder).
+rollback:
+  enabled: true
+  dir: /data/rollbacks
+  max_rows: 500
+  retention_days: 7
+  max_storage_mb: 100
+  # webhook:
+  #   mode: local_and_push   # local | local_and_push | push_only
+  #   url: https://hooks.example.com/claix-rollback
+  #   # Prefer an env var over an inline secret:
+  #   secret_env: CLAIX_ROLLBACK_WEBHOOK_SECRET

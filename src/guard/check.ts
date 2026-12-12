@@ -7,12 +7,16 @@ import { actionCovered, type StatementOperation, type StructuralOperation } from
 import { checkQuery, type CompileCtx, type CompiledRule, compileRule, Unsupported } from "./compile.ts";
 import { analyzeMysql, buildMysqlRows, type MysqlPlan } from "./mysql.ts";
 import { analyzePg, buildPgRows, type PgPlan } from "./pg.ts";
+import { prepareRollback } from "./rollback/prepare.ts";
+import type { RollbackDefaults } from "./rollback/store.ts";
+import type { RollbackPreparation } from "./rollback/types.ts";
 import { analyzeSqlServer } from "./sqlserver.ts";
 import { analyzeSqlite } from "./sqlite.ts";
 import type { Session } from "./session.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
+type Dml = Extract<Analysis, { kind: "dml" }>;
 
 export type StoredRule = {
   guardId: string;
@@ -21,6 +25,8 @@ export type StoredRule = {
   operation: GuardOperation;
   id: string;
   rule: PolicyRule;
+  /** Set when the guard has rollback enabled; absolute row cap before min with global defaults. */
+  rollbackMaxRows?: number;
 };
 
 export type Violation = {
@@ -42,6 +48,7 @@ export type Decision = {
   rowCount: number | null;
   violations: Violation[];
   rulesChecked: number;
+  rollback?: RollbackPreparation;
 };
 
 export type CheckInput = {
@@ -56,6 +63,8 @@ export type CheckInput = {
   now: string;
   open: <T>(work: (session: Session) => Promise<T>) => Promise<T>;
   recent: (windowSeconds: number, sameTable: boolean, operation: GuardOperation, table: string) => Promise<number>;
+  /** When set, allowed writes capture reverse SQL under the given decision id. */
+  rollback?: { decisionId: string; defaults: RollbackDefaults };
 };
 
 const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
@@ -89,6 +98,45 @@ const ruleViolation = (rule: StoredRule, code: string, message: string): Violati
   code,
   message,
 });
+
+/** Fail-closed capture: when a matching guard has rollback on, a capture error denies the write. */
+async function attachRollback(
+  input: CheckInput,
+  result: Decision,
+  matching: StoredRule[],
+  analysis: Dml | Structural,
+  session?: Session,
+  table?: LiveTable,
+): Promise<Decision> {
+  const limits = matching.flatMap((rule) => rule.rollbackMaxRows === undefined ? [] : [rule.rollbackMaxRows]);
+  if (!result.allowed || !input.rollback || limits.length === 0) return result;
+  if (!input.rollback.defaults.enabled) return { ...result, rollback: { status: "plan_disabled" } };
+  const maxRows = Math.min(input.rollback.defaults.maxRows, ...limits);
+  try {
+    const rollback = await prepareRollback({
+      dialect: input.dialect,
+      sql: input.sql,
+      params: input.params,
+      analysis,
+      decisionId: input.rollback.decisionId,
+      maxRows,
+      retentionDays: input.rollback.defaults.retentionDays,
+      session,
+      table,
+      open: input.open,
+    });
+    return { ...result, rollback };
+  } catch (error) {
+    if (!(error instanceof Denied)) throw error;
+    return decision(false, error.code, error.reason, {
+      operation: result.operation,
+      table: result.table,
+      rowCount: result.rowCount,
+      rulesChecked: result.rulesChecked,
+      violations: [statementViolation(error.code, error.reason)],
+    });
+  }
+}
 
 function split(qualified: string): TableName {
   const dot = qualified.indexOf(".");
@@ -255,7 +303,16 @@ export async function check(input: CheckInput): Promise<Decision> {
     const reason = `Guard cannot check ${analysis.statement} and guards are configured, so it denies it.`;
     return decision(false, "unsupported_statement", reason, { violations: [statementViolation("unsupported_statement", reason)] });
   }
-  if (analysis.kind === "structural") return decideStructural(analysis, input, watches, norm);
+  if (analysis.kind === "structural") {
+    const regular = decideStructural(analysis, input, watches, norm);
+    const matching = rules.filter((rule) =>
+      rule.operation === analysis.operation &&
+      analysis.actions.some((action) => actionCovered(rule.rule.actions, analysis.operation, action)) &&
+      (rule.rule.applies_to.includes("*") || (analysis.scope === "table" && analysis.targets.some((target) =>
+        watches(rule, analysis.operation, { ...target, schema: target.schema ?? input.sessionSchema }))))
+    );
+    return await attachRollback(input, regular, matching, analysis);
+  }
 
   const { operation, target } = analysis;
   if (analysis.conflictUpdate) {
@@ -280,6 +337,11 @@ export async function check(input: CheckInput): Promise<Decision> {
   const candidates = rules.filter((rule) => watches(rule, operation, target));
   const crossOps = (analysis.conflictUpdate ? rules.filter((rule) => watches(rule, "update", target)) : [])
     .concat(analysis.replace ? rules.filter((rule) => watches(rule, "delete", target)) : []);
+  const upsertRollback = analysis.conflictUpdate
+    ? rules.filter((rule) =>
+      watches(rule, "merge_replace", target) && actionCovered(rule.rule.actions, "merge_replace", "upsert_update")
+    )
+    : [];
   const written = target.schema ? `${target.schema}.${target.name}` : target.name;
   if (candidates.length === 0 && crossOps.length === 0) {
     if (rules.length === 0) return noGuards(input, { operation, table: written });
@@ -490,6 +552,13 @@ export async function check(input: CheckInput): Promise<Decision> {
         violations: approvalBlocked,
       });
     }
-    return decision(true, "allowed", allowlist ? "This write matches an active permission." : "No rule forbids this operation.", checked);
+    const allowed = decision(
+      true,
+      "allowed",
+      allowlist ? "This write matches an active permission." : "No rule forbids this operation.",
+      checked,
+    );
+    const rollbackRules = [...active, ...upsertRollback.filter(applies)].filter((rule) => rule.rollbackMaxRows !== undefined);
+    return await attachRollback(input, allowed, rollbackRules, analysis, session, liveTarget);
   });
 }

@@ -1,10 +1,21 @@
 // POST /check-sql: is this proposed statement (a write, DDL, grant or routine) allowed by the configured guards?
 // Deterministic. No model is called, even when USER_LLM_KEY is set. Claix never
 // executes the statement; it only reads the rows the statement would touch.
+import { randomUUID } from "node:crypto";
 import { activeRules } from "../config/guards.ts";
 import type { CoreContext } from "../context.ts";
 import { HttpError } from "../http.ts";
 import { check, type Decision } from "./check.ts";
+import {
+  maybeAutoPrune,
+  resolveRollbackRoot,
+  saveRollback,
+} from "./rollback/store.ts";
+import {
+  postRollbackWebhook,
+  shouldPushRollback,
+  shouldStoreRollback,
+} from "./rollback/webhook.ts";
 import { dialectOf, explainDbError, withGuardSession } from "./session.ts";
 
 const MAX_SQL_CHARS = 200_000;
@@ -38,13 +49,47 @@ export type CheckResponse = {
   violations: Decision["violations"];
   rules_checked: number;
   latency_ms: number;
+  rollback?: {
+    status: "ready" | "plan_disabled";
+    id?: string;
+    path?: string;
+    scope?: string;
+    rows?: number;
+    bytes?: number;
+    stored?: boolean;
+    pushed?: boolean;
+  };
 };
+
+function denyRollback(result: Decision, code: string, reason: string): Decision {
+  return {
+    ...result,
+    allowed: false,
+    needsApproval: false,
+    code,
+    reason,
+    rollback: undefined,
+    violations: [{
+      guard_id: null,
+      guard_name: null,
+      rule_id: null,
+      rule_title: null,
+      code,
+      message: reason,
+    }],
+  };
+}
 
 export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise<CheckResponse> {
   const started = Date.now();
+  const decisionId = randomUUID();
   const rules = activeRules(ctx.config.guards);
   const target = ctx.target;
   const dialect = target ? dialectOf(target.settings.engine) : "postgres";
+  const rollbackCfg = ctx.config.rollback;
+  const rollbackRoot = resolveRollbackRoot(process.cwd(), rollbackCfg.dir);
+  maybeAutoPrune(rollbackRoot, rollbackCfg);
+
   let result: Decision;
   try {
     result = await check({
@@ -61,6 +106,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
         return withGuardSession(target, work);
       },
       recent: async (windowSeconds, sameTable, operation, table) => ctx.tracer.recentAllowed(windowSeconds, sameTable, operation, table),
+      rollback: { decisionId, defaults: rollbackCfg },
     });
   } catch (error) {
     const detail = error instanceof HttpError ? error.message : explainDbError(error);
@@ -78,8 +124,88 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
       rulesChecked: 0,
     };
   }
+
+  let rollbackMeta: CheckResponse["rollback"];
+  if (result.rollback?.status === "plan_disabled") {
+    rollbackMeta = { status: "plan_disabled" };
+  } else if (result.rollback?.status === "ready" && result.allowed) {
+    const prepared = result.rollback;
+    const artifact = prepared.artifact;
+    const mode = rollbackCfg.webhook.mode;
+    let pushed = false;
+
+    if (shouldPushRollback(mode, rollbackCfg.webhook)) {
+      const delivery = await postRollbackWebhook(rollbackCfg.webhook, {
+        decisionId,
+        artifact,
+        capturedAt: prepared.capturedAt,
+        expiresAt: prepared.expiresAt,
+        dialect,
+        operation: result.operation,
+        table: result.table,
+      });
+      if (!delivery.ok) {
+        ctx.log.warn("guard.rollback_webhook_failed", {
+          reason: delivery.reason,
+          status: delivery.status,
+          detail: delivery.detail?.slice(0, 200),
+        });
+        if (mode === "push_only") {
+          result = denyRollback(
+            result,
+            "rollback_webhook_failed",
+            `Guard could not deliver rollback SQL to the webhook (${delivery.reason}), so it denies the write.`,
+          );
+        }
+      } else {
+        pushed = true;
+      }
+    }
+
+    if (result.allowed && shouldStoreRollback(mode)) {
+      try {
+        const record = saveRollback({
+          root: rollbackRoot,
+          decisionId,
+          capturedAt: prepared.capturedAt,
+          operation: result.operation,
+          table: result.table,
+          dialect,
+          artifact,
+        });
+        rollbackMeta = {
+          status: "ready",
+          id: record.id,
+          path: record.relativePath,
+          scope: record.scope,
+          rows: record.rowCount,
+          bytes: record.bytes,
+          stored: true,
+          pushed,
+        };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "unknown";
+        ctx.log.warn("guard.rollback_save_failed", { detail: detail.slice(0, 300) });
+        result = denyRollback(
+          result,
+          "rollback_capture_failed",
+          `Guard captured rollback SQL but could not save it, so it denies the write. ${detail}`.slice(0, 500),
+        );
+      }
+    } else if (result.allowed && pushed) {
+      rollbackMeta = {
+        status: "ready",
+        scope: artifact.scope,
+        rows: artifact.rowCount,
+        bytes: Buffer.byteLength(artifact.sql, "utf8"),
+        stored: false,
+        pushed: true,
+      };
+    }
+  }
+
   const latency = Date.now() - started;
-  const decisionId = ctx.tracer.write({
+  ctx.tracer.write({
     kind: "guard.check",
     allowed: result.allowed,
     needs_approval: result.needsApproval,
@@ -89,8 +215,15 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
     affected_rows: result.rowCount,
     rules_checked: result.rulesChecked,
     latency_ms: latency,
+  }, decisionId);
+  ctx.log.info("guard.decided", {
+    allowed: result.allowed,
+    code: result.code,
+    operation: result.operation,
+    table: result.table,
+    ms: latency,
+    rollback_pushed: rollbackMeta?.pushed === true,
   });
-  ctx.log.info("guard.decided", { allowed: result.allowed, code: result.code, operation: result.operation, table: result.table, ms: latency });
   return {
     allowed: result.allowed,
     needs_approval: result.needsApproval,
@@ -104,5 +237,6 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
     violations: result.violations,
     rules_checked: result.rulesChecked,
     latency_ms: latency,
+    ...(rollbackMeta ? { rollback: rollbackMeta } : {}),
   };
 }

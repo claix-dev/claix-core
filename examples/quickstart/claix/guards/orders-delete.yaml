@@ -1,5 +1,7 @@
 description: Deletes are rare, one at a time, and never touch paid orders.
 operation: delete
+rollback: true
+rollback_max_rows: 50
 rules:
   - id: single-non-paid-delete
     title: Delete one non-paid order at a time

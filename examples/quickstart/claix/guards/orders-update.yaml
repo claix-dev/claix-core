@@ -1,5 +1,6 @@
 description: Updates must match an explicit permission; paid amounts are frozen; cancellations need a person.
 operation: update
+rollback: true
 rules:
   - id: order-updates
     title: Updates except changing a paid order amount

@@ -15,6 +15,10 @@ export type GuardConfig = {
   description: string;
   operation: GuardOperation;
   enabled: boolean;
+  /** When true, allowed checks capture reverse SQL (subject to rollback.yaml defaults). */
+  rollbackEnabled: boolean;
+  /** Optional per-guard row cap; defaults come from rollback.yaml / built-in defaults. */
+  rollbackMaxRows: number | null;
   rules: StoredRule[];
 };
 
@@ -46,6 +50,10 @@ const guardSchema = z.object({
   /** Informational, on hosted deployments. Each rule's applies_to decides what it watches. */
   tables: z.array(z.string().min(1).max(129)).max(50).optional(),
   enabled: z.boolean().optional(),
+  /** Capture reverse SQL for allowed checks of this guard. Alias: rollback_enabled. */
+  rollback: z.boolean().optional(),
+  rollback_enabled: z.boolean().optional(),
+  rollback_max_rows: z.number().int().min(1).max(25_000).optional(),
   prompt: z.string().max(2000).optional(),
   needs_approval_prompt: z.string().max(2000).nullable().optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),
@@ -129,6 +137,13 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       continue;
     }
     const enabled = parsed.data.enabled !== false;
+    if (parsed.data.rollback !== undefined && parsed.data.rollback_enabled !== undefined &&
+      parsed.data.rollback !== parsed.data.rollback_enabled) {
+      issues.push({ file: doc.file, message: "rollback and rollback_enabled disagree." });
+      continue;
+    }
+    const rollbackEnabled = parsed.data.rollback ?? parsed.data.rollback_enabled ?? false;
+    const rollbackMaxRows = parsed.data.rollback_max_rows ?? null;
     const rules: StoredRule[] = [];
     const ids = new Set<string>();
     let broken = false;
@@ -182,6 +197,8 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         revision: 1,
         operation: parsed.data.operation,
         id: `${doc.name}#${id}`,
+        // Placeholder 25_000 is the schema max; prepareRollback mins this with rollback.yaml max_rows.
+        rollbackMaxRows: rollbackEnabled ? (rollbackMaxRows ?? 25_000) : undefined,
         rule: completeRule({ ...rule.data, deny_when: condition.deny_when, effect: condition.effect }, defaultSchema),
       });
     });
@@ -196,6 +213,8 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       description: parsed.data.description ?? "",
       operation: parsed.data.operation,
       enabled,
+      rollbackEnabled,
+      rollbackMaxRows,
       rules,
     });
   }

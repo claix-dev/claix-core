@@ -1,13 +1,24 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { parseEnv } from "node:util";
+import { parseArgs, parseEnv } from "node:util";
 import { serve } from "@hono/node-server";
 import { ConfigError, defaultSchemaFor, loadConfig } from "./config/index.ts";
 import { createContext, createLogger } from "./context.ts";
 import { EnvError, readEnv } from "./env.ts";
+import {
+  clearRollbacks,
+  formatRollbackTable,
+  findRollback,
+  listRollbacks,
+  maybeAutoPrune,
+  pruneRollbacks,
+  readRollbackSql,
+  removeRollback,
+  resolveRollbackRoot,
+} from "./guard/rollback/store.ts";
 import { validateGuards } from "./guard/validate.ts";
 import { validateRoutes } from "./retrieve/validate.ts";
 import { serveMcpStdio } from "./mcp.ts";
@@ -22,12 +33,30 @@ Usage:
   claix serve             Start the HTTP server
   claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
   claix validate          Check config files, then every route and guard rule against the live database
+  claix rollback list     List saved rollback scripts (.claix/rollbacks)
+  claix rollback show <id>
+  claix rollback rm <id>
+  claix rollback prune --older-than <duration>
+  claix rollback clear
   claix version           Print the version
 
 Configuration comes from the environment. A .env file in the current directory is
 read first; variables already set in the environment win.
 
 Docs: https://github.com/claix-dev/claix-core`;
+
+const ROLLBACK_YAML = `# Optional. Defaults shown below; omit the file to keep them.
+rollback:
+  enabled: true
+  dir: .claix/rollbacks
+  max_rows: 500
+  retention_days: 7
+  max_storage_mb: 100
+  # webhook:
+  #   mode: local_and_push   # local | local_and_push | push_only
+  #   url: https://hooks.example.com/claix-rollback
+  #   secret_env: CLAIX_ROLLBACK_WEBHOOK_SECRET
+`;
 
 /** Loads ./.env without overriding variables that are already set. */
 function loadDotEnv(cwd: string) {
@@ -80,6 +109,19 @@ CLAIX_GUARD_UNMATCHED=deny
 # USER_LLM_MODEL=llama3.1
 `;
 
+function ensureGitignore(cwd: string, created: string[]) {
+  const file = path.join(cwd, ".gitignore");
+  const line = ".claix/rollbacks/";
+  if (!existsSync(file)) {
+    writeFileSync(file, `${line}\n`);
+    created.push(".gitignore");
+    return;
+  }
+  const text = readFileSync(file, "utf8");
+  if (text.split(/\r?\n/).some((row) => row.trim() === line || row.trim() === ".claix/" || row.trim() === ".claix")) return;
+  appendFileSync(file, text.endsWith("\n") || text.length === 0 ? `${line}\n` : `\n${line}\n`);
+}
+
 function init(cwd: string) {
   const envFile = path.join(cwd, ".env");
   const created: string[] = [];
@@ -97,6 +139,14 @@ function init(cwd: string) {
       created.push(`${dir}/`);
     }
   }
+  const rollbackFile = path.join(cwd, "claix", "rollback.yaml");
+  if (!existsSync(rollbackFile)) {
+    mkdirSync(path.dirname(rollbackFile), { recursive: true });
+    writeFileSync(rollbackFile, ROLLBACK_YAML);
+    created.push("claix/rollback.yaml");
+  }
+  mkdirSync(path.join(cwd, ".claix", "rollbacks"), { recursive: true });
+  ensureGitignore(cwd, created);
   if (created.length) process.stdout.write(`Created ${created.join(", ")}\n`);
   process.stdout.write("Next: fill in CLAIX_DB_* in .env, add YAML files under claix/, then run `claix serve`.\n");
 }
@@ -127,11 +177,84 @@ async function validate() {
   process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${where}\n`);
 }
 
+function rollbackRootFromConfig(cwd: string) {
+  const { config } = boot();
+  const root = resolveRollbackRoot(cwd, config.rollback.dir);
+  maybeAutoPrune(root, config.rollback);
+  return { root, config };
+}
+
+function rollbackCommand(cwd: string, argv: string[]) {
+  const action = argv[0];
+  if (!action || action === "help" || action === "--help" || action === "-h") {
+    process.stdout.write(`Usage:
+  claix rollback list [--table <name>] [--last <n>]
+  claix rollback show <id>
+  claix rollback rm <id>
+  claix rollback prune --older-than <duration>
+  claix rollback clear
+`);
+    return;
+  }
+  const { root, config } = rollbackRootFromConfig(cwd);
+  if (action === "list") {
+    const args = parseArgs({
+      args: argv.slice(1),
+      options: {
+        table: { type: "string" },
+        last: { type: "string" },
+      },
+      allowPositionals: false,
+    });
+    const last = args.values.last ? Number(args.values.last) : 50;
+    if (!Number.isFinite(last) || last < 1) fatal("invalid --last", ["expected a positive integer"]);
+    process.stdout.write(formatRollbackTable(listRollbacks(root, { table: args.values.table, last })) + "\n");
+    return;
+  }
+  if (action === "show") {
+    const id = argv[1];
+    if (!id) fatal("missing id", ["usage: claix rollback show <id>"]);
+    const record = findRollback(root, id);
+    if (!record) fatal("not found", [`no rollback matches "${id}"`]);
+    const sql = readRollbackSql(root, record);
+    process.stdout.write(sql.endsWith("\n") ? sql : `${sql}\n`);
+    return;
+  }
+  if (action === "rm") {
+    const id = argv[1];
+    if (!id) fatal("missing id", ["usage: claix rollback rm <id>"]);
+    if (!removeRollback(root, id)) fatal("not found", [`no rollback matches "${id}"`]);
+    process.stdout.write(`removed ${id}\n`);
+    return;
+  }
+  if (action === "prune") {
+    const args = parseArgs({
+      args: argv.slice(1),
+      options: {
+        "older-than": { type: "string" },
+      },
+      allowPositionals: false,
+    });
+    const olderThan = args.values["older-than"];
+    if (!olderThan) fatal("missing --older-than", ["example: claix rollback prune --older-than 1d"]);
+    const removed = pruneRollbacks(root, { olderThan, maxStorageMb: config.rollback.maxStorageMb });
+    process.stdout.write(`pruned ${removed} rollback(s)\n`);
+    return;
+  }
+  if (action === "clear") {
+    const removed = clearRollbacks(root);
+    process.stdout.write(`cleared ${removed} rollback(s)\n`);
+    return;
+  }
+  fatal(`unknown rollback action "${action}"`, ["see: claix rollback help"]);
+}
+
 function start() {
   const { env, config } = boot();
   const log = createLogger(env.logLevel);
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const ctx = createContext(env, config, tracer, log);
+  maybeAutoPrune(resolveRollbackRoot(process.cwd(), config.rollback.dir), config.rollback);
   const app = createApp(ctx);
   const server = serve({ fetch: app.fetch, hostname: env.bind, port: env.port }, (info) => {
     log.info("server.listening", {
@@ -174,6 +297,7 @@ function startMcp() {
   const { env, config } = booted;
   const log = createLogger(env.logLevel, (line) => process.stderr.write(line + "\n"));
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
+  maybeAutoPrune(resolveRollbackRoot(process.cwd(), config.rollback.dir), config.rollback);
   serveMcpStdio(createContext(env, config, tracer, log));
 }
 
@@ -187,6 +311,7 @@ async function main(argv: string[]) {
   if (command === "serve") return start();
   if (command === "mcp") return startMcp();
   if (command === "validate") return await validate();
+  if (command === "rollback") return rollbackCommand(cwd, argv.slice(1));
   process.stderr.write(`Unknown command "${command}".\n\n${HELP}\n`);
   process.exit(2);
 }

@@ -26,12 +26,34 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 Use a read-only database role. Claix reads rows to evaluate a write. It never runs the write. SQL Server and SQLite go through the same row checker as PostgreSQL and MySQL. SQL Server needs TLS. SQLite is `CLAIX_DB_PATH` to a file on this machine. `CLAIX_DB_SCHEMA` chooses the schema name in guards and routes.
 
 ```text
-claix init       .env and a claix/ skeleton
-claix serve      HTTP server (the CLI default; the image default is mcp)
-claix mcp        MCP on stdin/stdout
-claix validate   config plus the live schema
+claix init              .env and a claix/ skeleton
+claix serve             HTTP server (the CLI default; the image default is mcp)
+claix mcp               MCP on stdin/stdout
+claix validate          config plus the live schema
+claix rollback list     saved rollback scripts
+claix rollback show <id>
+claix rollback rm|prune|clear
 claix version
 ```
+
+## Rollback archive (`claix/rollback.yaml`)
+
+When a guard has `rollback: true`, an allowed check captures reverse SQL before the agent runs the write.
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `enabled` | `true` | Global kill switch for capture. |
+| `dir` | `.claix/rollbacks` | Gzip SQL + `index.sqlite`. |
+| `max_rows` | `500` | Hard cap per statement. |
+| `retention_days` | `7` | Auto-prune age. |
+| `max_storage_mb` | `100` | Auto-prune size (FIFO). |
+| `webhook.mode` | `local` | `local`, `local_and_push`, or `push_only`. |
+| `webhook.url` | — | HTTPS endpoint (or `http://localhost…`). |
+| `webhook.secret_env` | `CLAIX_ROLLBACK_WEBHOOK_SECRET` | HMAC signing secret from the environment. |
+
+`push_only` does not keep a local copy: if the webhook does not return 2xx, Guard denies the write. `local_and_push` stores locally and still POSTs; a webhook failure is logged and the check stays allowed.
+
+The POST body includes `decision_id` / `log_id` (same UUID as `traces.jsonl`), `rollback_sql`, `operation`, `table`, and `sha256`. Headers: `X-Claix-Event`, `X-Claix-Timestamp`, `X-Claix-Signature: sha256=…`.
 
 | Method | Path | Notes |
 | --- | --- | --- |

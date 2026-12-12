@@ -1,5 +1,7 @@
 description: Only routine agent orders are allowed; everything else is denied.
 operation: insert
+# INSERT rollback needs every non-generated column listed (incl. serial/defaults).
+# Enable with `rollback: true` once your agents send complete row images.
 rules:
   - id: routine-order
     title: Orders up to 10000 for non-blocked customers

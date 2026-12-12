@@ -85,8 +85,7 @@ export class Tracer {
     if (event.kind === "retrieve" && event.answered > 0) this.answered.push({ at, agent: event.agent, count: event.answered });
   }
 
-  write(event: TraceEvent): string {
-    const id = crypto.randomUUID();
+  write(event: TraceEvent, id = crypto.randomUUID()): string {
     const stamped: Stamped = { id, at: new Date().toISOString(), ...event };
     this.remember(event, Date.now());
     this.prune();

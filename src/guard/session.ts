@@ -5,6 +5,7 @@ import type { MysqlConnection } from "../db/mysql.ts";
 import type { SqlServerConnection } from "../db/sqlserver.ts";
 import type { SqliteConnection } from "../db/sqlite.ts";
 import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqlite } from "../db/target.ts";
+import { pgTableSignature, safePgTable } from "./rollback/pg-catalog.ts";
 import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 
 const STATEMENT_TIMEOUT_MS = 5_000;
@@ -13,10 +14,13 @@ const SESSION_BUDGET_MS = 25_000;
 export type Session = {
   catalog(qualified: TableName[], bare: string[]): Promise<LiveTable[]>;
   run(sql: string, params: unknown[]): Promise<Record<string, unknown>>;
+  /** Multi-row read used only while capturing rollback SQL. Optional when rollback is off. */
+  rollbackRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
 };
 
 const PG_CATALOG = `
 select n.nspname as schema, c.relname as name, c.relkind::text as kind,
+  case when ${safePgTable} then ${pgTableSignature} end as rollback_signature,
   coalesce((
     select json_agg(json_build_object(
       'name', a.attname,
@@ -24,7 +28,11 @@ select n.nspname as schema, c.relname as name, c.relkind::text as kind,
       'array', t.typcategory = 'A',
       'format', format_type(a.atttypid, a.atttypmod),
       'generated', a.attgenerated <> '',
-      'pk', exists (select 1 from pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any (i.indkey))
+      'identity_always', a.attidentity = 'a',
+      'native_type', case when t.typnamespace = 'pg_catalog'::regnamespace then t.typname else null end,
+      'pk', exists (select 1 from pg_index i where i.indrelid = c.oid and i.indisprimary
+        and exists (select 1 from unnest(i.indkey) with ordinality as att(num, pos)
+          where att.num = a.attnum and att.pos <= i.indnkeyatts))
     ) order by a.attnum)
     from pg_attribute a join pg_type t on t.oid = a.atttypid
     where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -56,12 +64,15 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
         schema: String(row.schema),
         name: String(row.name),
         kind: pgKind(String(row.kind)),
+        pgRollbackSignature: typeof row.rollback_signature === "string" ? row.rollback_signature : undefined,
         columns: (JSON.parse(String(row.columns)) as Record<string, unknown>[]).map((col): LiveColumn => ({
           name: String(col.name),
           type: mapPgType(String(col.typname), col.array === true),
           cast: String(col.format),
           generated: col.generated === true,
           isPrimaryKey: col.pk === true,
+          pgRollbackType: typeof col.native_type === "string" ? col.native_type : null,
+          identityAlways: col.identity_always === true,
         })),
       }));
     },
@@ -69,6 +80,7 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
       const rows = await query(sql, params.map(pgParam));
       return rows[0] ?? {};
     },
+    rollbackRead: (sql, params) => query(sql, params.map(pgParam)),
   };
 }
 
@@ -174,6 +186,10 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
       const [rows] = await db.query(sql, params);
       return rows[0] ?? {};
     },
+    async rollbackRead(sql, params) {
+      assertSelect(sql);
+      return (await db.query(sql, params))[0];
+    },
   };
 }
 
@@ -229,8 +245,39 @@ function inlineParams(sql: string, params: unknown[], national: boolean): string
 }
 
 function assertSelect(sql: string) {
-  const text = sql.trim();
-  if (!/^(select|with)\b/i.test(text)) throw new DbError("not_select", "Guard only runs a SELECT while it checks a write.");
+  const head = sql.trim().replace(/^\(+/, "").trim();
+  if (!/^(select|with)\b/i.test(head)) throw new DbError("not_select", "Guard only runs a SELECT while it checks a write.");
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (quote) {
+      if (ch === quote && sql[i + 1] === quote) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";") throw new DbError("multiple_statements", "The check can only be one SELECT.");
+  }
+}
+
+/** SQL Server has no READ ONLY transaction mode; keep rollback capture to a single trusted SELECT. */
+function assertSqlServerRollbackRead(sql: string) {
+  const tokens = sql.match(/N?'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|"(?:\"\"|[^"])*"|[A-Za-z_][A-Za-z_0-9]*|--|\/\*|;|['"\[]/gi) ?? [];
+  if (
+    !/^(select|with)$/i.test(tokens[0] ?? "") ||
+    tokens.some((token) =>
+      /^(?:into|insert|update|delete|merge|exec(?:ute)?|create|alter|drop|truncate|backup|restore|openrowset|openquery|opendatasource|;|--|\/\*|['"\[])$/i
+        .test(token)
+    )
+  ) {
+    throw new DbError("not_select", "Guard only reads the customer database during rollback capture.");
+  }
 }
 
 function cell(row: Record<string, unknown>, name: string): unknown {
@@ -344,6 +391,11 @@ function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
       const [rows] = await db.query(text);
       return rows[0] ?? {};
     },
+    async rollbackRead(sql, params) {
+      assertSqlServerRollbackRead(sql);
+      const text = inlineParams(sql, params, true);
+      return (await db.query(text))[0];
+    },
   };
 }
 
@@ -389,6 +441,10 @@ function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Ses
       assertSelect(text);
       const [rows] = db.query(text, "select");
       return rows[0] ?? {};
+    },
+    async rollbackRead(sql, params) {
+      assertSelect(sql);
+      return db.query(sql, params, "select")[0];
     },
   };
 }

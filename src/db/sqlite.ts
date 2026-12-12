@@ -8,9 +8,23 @@ import { DatabaseSync } from "node:sqlite";
 const SQLITE_HEADER = "SQLite format 3";
 
 export type SqliteConnection = {
-  query: (sql: string, mode?: "select" | "internal") => [Record<string, unknown>[]];
+  /** `params` bind as `?`. Mode defaults to select; pass "internal" for PRAGMA used by catalog/rollback. */
+  query: (
+    sql: string,
+    paramsOrMode?: unknown[] | "select" | "internal",
+    mode?: "select" | "internal",
+  ) => [Record<string, unknown>[]];
   destroy: () => void;
 };
+
+function sqliteBind(value: unknown): string | number | bigint | Uint8Array | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") return value;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (value instanceof Uint8Array) return value;
+  if (Buffer.isBuffer(value)) return value;
+  throw withCode(new Error("bind"), "SQLITE_BIND");
+}
 
 function withCode(error: unknown, code: string): Error {
   const err = error instanceof Error ? error : new Error(code);
@@ -65,15 +79,17 @@ export function openSqliteFile(filePath: string): SqliteConnection {
   const database = db;
   let closed = false;
   return {
-    query(sql: string, mode: "select" | "internal" = "select") {
+    query(sql: string, paramsOrMode: unknown[] | "select" | "internal" = [], mode: "select" | "internal" = "select") {
+      const params = Array.isArray(paramsOrMode) ? paramsOrMode : [];
+      const useMode = paramsOrMode === "select" || paramsOrMode === "internal" ? paramsOrMode : mode;
       const text = sql.trim().replace(/;+\s*$/u, "");
-      assertReadable(text, mode);
+      assertReadable(text, useMode);
       try {
-        const rows = database.prepare(text).all() as Record<string, unknown>[];
+        const rows = database.prepare(text).all(...params.map(sqliteBind)) as Record<string, unknown>[];
         return [rows];
       } catch (error) {
         const code = (error as { code?: unknown }).code;
-        if (code === "SQLITE_WRITE" || code === "NOT_SQLITE" || code === "SQLITE_WRITABLE") throw error;
+        if (code === "SQLITE_WRITE" || code === "NOT_SQLITE" || code === "SQLITE_WRITABLE" || code === "SQLITE_BIND") throw error;
         throw withCode(error, "SQLITE_ERROR");
       }
     },

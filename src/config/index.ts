@@ -1,5 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import type { CoreEnv } from "../env.ts";
+import { DEFAULT_ROLLBACK, loadRollbackDefaults } from "../guard/rollback/config.ts";
+import type { RollbackDefaults } from "../guard/rollback/store.ts";
 import { type AgentConfig, loadAgents } from "./agents.ts";
 import { type ConfigIssue, readDocuments } from "./files.ts";
 import { type GuardConfig, loadGuards } from "./guards.ts";
@@ -13,6 +15,7 @@ export type CoreConfig = {
   routes: RouteConfig[];
   agents: AgentConfig[];
   guards: GuardConfig[];
+  rollback: RollbackDefaults;
 };
 
 export class ConfigError extends Error {
@@ -30,11 +33,14 @@ export function defaultSchemaFor(db: CoreEnv["db"]): string {
 export function loadConfig(dir: string, defaultSchema = "public"): CoreConfig {
   const issues: ConfigIssue[] = [];
   const exists = existsSync(dir) && statSync(dir).isDirectory();
-  if (!exists) return { dir, exists, defaultSchema, routes: [], agents: [], guards: [] };
+  if (!exists) {
+    return { dir, exists, defaultSchema, routes: [], agents: [], guards: [], rollback: { ...DEFAULT_ROLLBACK } };
+  }
   const routeDocs = readDocuments(dir, "routes", issues);
   const routes = loadRoutes(routeDocs, issues, defaultSchema);
   const agents = loadAgents(readDocuments(dir, "agents", issues), routes, new Set(routeDocs.map((doc) => doc.name)), issues, defaultSchema);
   const guards = loadGuards(readDocuments(dir, "guards", issues), issues, defaultSchema);
+  const rollback = loadRollbackDefaults(dir, issues);
   if (issues.length > 0) throw new ConfigError(issues);
-  return { dir, exists, defaultSchema, routes, agents, guards };
+  return { dir, exists, defaultSchema, routes, agents, guards, rollback };
 }
