@@ -83,6 +83,9 @@ jobs:
   npm:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -95,6 +98,7 @@ jobs:
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: "true"
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
@@ -105,4 +109,4 @@ jobs:
           fi
           TAG=latest
           case "$VERSION" in *-*) TAG=next ;; esac
-          npm publish --access public --tag "$TAG"
+          npm publish --access public --tag "$TAG" --provenance

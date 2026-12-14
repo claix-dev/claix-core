@@ -11,7 +11,10 @@ Claix Core sits between your database and AI agents. Cite and configure the laye
 Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
 <p>
+  <a href="https://github.com/claix-dev/claix-core/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/claix-dev/claix-core/ci.yml?branch=main&style=for-the-badge&label=Tests&logo=github"></a>
+  <a href="https://github.com/claix-dev/claix-core/actions/workflows/codeql.yml"><img alt="CodeQL" src="https://img.shields.io/github/actions/workflow/status/claix-dev/claix-core/codeql.yml?branch=main&style=for-the-badge&label=CodeQL&logo=github"></a>
   <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-16a34a?style=for-the-badge&logo=apache&logoColor=white"></a>
+  <a href="https://www.npmjs.com/package/@claix-dev/core"><img alt="npm provenance" src="https://img.shields.io/badge/npm-provenance-16a34a?style=for-the-badge&logo=npm&logoColor=white"></a>
   <a href="https://www.npmjs.com/package/@claix-dev/core"><img alt="npm" src="https://img.shields.io/npm/v/@claix-dev/core?style=for-the-badge&logo=npm&logoColor=white&label=npm&color=CB3837"></a>
   <a href="https://github.com/claix-dev/claix-core/pkgs/container/claix-core"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED?style=for-the-badge&logo=docker&logoColor=white"></a>
 </p>
