@@ -4,8 +4,8 @@
 
 Report vulnerabilities privately through either channel:
 
-- Claix Core (this repository): use [Report a vulnerability](https://github.com/claix-dev/claix-core/security/advisories/new) on the repository's Security tab, or email security@claix.dev.
-- Claix Cloud: email security@claix.dev.
+- Claix Core (this repository): use [Report a vulnerability](https://github.com/claix-dev/claix-core/security/advisories/new) on the repository's Security tab, or email info@claix.dev.
+- Claix Cloud: email info@claix.dev.
 
 Please do not open GitHub issues, pull requests, discussions or Slack threads about a vulnerability before a fix is released.
 
