@@ -128,8 +128,8 @@ test("scoped agent: every table is filtered, even bare names in fixed SQL", asyn
   const own = deps(null);
   const mine = await new Retriever(portal, own).direct("order-status", { order_id: 1 }, { question: "x", format: null });
   assert.deepEqual((mine.value as any).rows.map((row: any) => row.customer), ["Acme Tools"]);
-  assert.match(own.ran[0], /\(SELECT \* FROM orders WHERE "customer_id" = 1\) AS o/);
-  assert.match(own.ran[0], /\(SELECT \* FROM customers WHERE "id" = 1\) AS c/);
+  assert.match(own.ran[0], /\(SELECT "id", "customer_id", "amount", "status", "created_at" FROM orders WHERE "customer_id" = 1\) AS o/);
+  assert.match(own.ran[0], /\(SELECT "id", "name", "country" FROM customers WHERE "id" = 1\) AS c/);
 
   const open = deps((call) => {
     if (isFixed(call)) return noFixed;

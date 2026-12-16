@@ -11,6 +11,14 @@ import { completeJson, requireLlm } from "../llm.ts";
 import { FORMATS, normalizeFormat, type Question, type QuestionTrace, Retriever, type RetrieveDeps } from "./answer.ts";
 import type { CatalogTable, PromptEngine } from "./prompts.ts";
 import { describeTables, runSelect } from "./run.ts";
+import {
+  parseTenantConfValue,
+  parseTenantVarsValue,
+  resolveRuntimeScope,
+  type TenantConfInput,
+  type TenantVarsInput,
+} from "./scope-resolve.ts";
+import type { CompiledScope } from "./scope-rewrite.ts";
 
 export const RETRIEVE_MAX_BODY_BYTES = 262_144;
 const MAX_QUESTIONS = 5;
@@ -20,6 +28,14 @@ const CATALOG_TTL_MS = 5 * 60_000;
 export type RetrieveRequest =
   | { kind: "direct"; route: string; variables: Record<string, unknown>; question: Question; explain: boolean }
   | { kind: "questions"; questions: Question[]; explain: boolean };
+
+/** Optional tenant filter from the REST body and/or MCP transport headers (never tool args). */
+export type RetrieveTenantInput = {
+  conf?: unknown;
+  confPresent?: boolean;
+  vars?: unknown;
+  varsPresent?: boolean;
+};
 
 function readQuestion(item: unknown, index: number, reasoned: boolean): Question {
   const n = index + 1;
@@ -138,11 +154,67 @@ export function findAgent(ctx: CoreContext, name: string): AgentConfig {
   return agent;
 }
 
-export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: RetrieveRequest): Promise<Record<string, unknown>> {
+function tenantFromBody(raw: Record<string, unknown>): RetrieveTenantInput {
+  return {
+    conf: raw.tenant_conf,
+    confPresent: Object.prototype.hasOwnProperty.call(raw, "tenant_conf"),
+    vars: raw.tenant_vars,
+    varsPresent: Object.prototype.hasOwnProperty.call(raw, "tenant_vars"),
+  };
+}
+
+function mergeTenant(body: RetrieveTenantInput, headers?: RetrieveTenantInput): { conf: TenantConfInput; vars: TenantVarsInput } {
+  const confPresent = Boolean(body.confPresent) || Boolean(headers?.confPresent);
+  const varsPresent = Boolean(body.varsPresent) || Boolean(headers?.varsPresent);
+  const confRaw = body.confPresent ? body.conf : headers?.confPresent ? headers.conf : undefined;
+  const varsRaw = body.varsPresent ? body.vars : headers?.varsPresent ? headers.vars : undefined;
+  return {
+    conf: parseTenantConfValue(confRaw, confPresent),
+    vars: parseTenantVarsValue(varsRaw, varsPresent),
+  };
+}
+
+function applyRuntimeScope(agent: AgentConfig, scope: CompiledScope | null): AgentConfig {
+  return { ...agent, scope };
+}
+
+export async function retrieve(
+  ctx: CoreContext,
+  agent: AgentConfig,
+  request: RetrieveRequest,
+  tenant: RetrieveTenantInput = {},
+): Promise<Record<string, unknown>> {
   const started = Date.now();
   if (request.kind === "questions" || agent.responseMode === "reasoned") requireLlm(ctx.env.llm);
   const target = ctx.target;
   if (!target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));
+  const { conf, vars } = mergeTenant(tenant);
+  const scope = resolveRuntimeScope(agent, conf, vars);
+  if (scope === "tenant_not_allowed") {
+    throw new HttpError(
+      400,
+      "tenant_conf_not_allowed_for_scope_mode",
+      "tenant_conf and tenant_vars are only allowed when scope_mode is dynamic.",
+    );
+  }
+  if (scope === "missing_tenant") {
+    throw new HttpError(
+      400,
+      "tenant_conf_required",
+      "This agent uses dynamic multi-tenant scope. Send tenant_conf (full document) or tenant_vars (when the agent has a $var template). On MCP use header x-claix-tenant-conf or x-claix-tenant-vars, never a tool argument.",
+    );
+  }
+  if (scope === "missing_var") {
+    throw new HttpError(400, "tenant_vars_incomplete", "tenant_vars does not cover every $placeholder in the agent's scope template.");
+  }
+  if (scope === "invalid") {
+    throw new HttpError(
+      400,
+      "invalid_tenant_conf",
+      'tenant_conf/tenant_vars are invalid. tenant_conf uses { "rules": [{ "tables": [...], "any_of": [{ "column": value }] }] }; several keys in the same object are AND.',
+    );
+  }
+  const scopedAgent = applyRuntimeScope(agent, scope);
   const deps: RetrieveDeps = {
     engine: engineOf(target),
     defaultSchema: ctx.config.defaultSchema,
@@ -154,8 +226,8 @@ export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: Re
     catalog: (route) => routeCatalog(ctx, target, route),
   };
   const incoming = request.kind === "direct" ? 1 : request.questions.length;
-  assertCallLimit(ctx, agent, incoming);
-  const retriever = new Retriever(agent, deps);
+  assertCallLimit(ctx, scopedAgent, incoming);
+  const retriever = new Retriever(scopedAgent, deps);
 
   const traces: QuestionTrace[] = [];
   const record = (status: "success" | "error") => ctx.tracer.write({
@@ -174,9 +246,9 @@ export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: Re
       const trace = await retriever.direct(request.route, request.variables, request.question);
       traces.push(trace);
       const traceId = record(trace.error ? "error" : "success");
-      ctx.log.info("retrieve.answered", { agent: agent.name, route: trace.route, mode: "direct", ok: !trace.error, ms: Date.now() - started });
+      ctx.log.info("retrieve.answered", { agent: scopedAgent.name, route: trace.route, mode: "direct", ok: !trace.error, ms: Date.now() - started });
       if (trace.error) throw new HttpError(502, "query_failed", trace.error, { trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) });
-      const value = agent.responseMode === "raw" ? trace.value as Record<string, unknown> : { value: trace.value };
+      const value = scopedAgent.responseMode === "raw" ? trace.value as Record<string, unknown> : { value: trace.value };
       return { route: trace.route, ...value, trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) };
     }
     for (const question of request.questions) traces.push(await retriever.ask(question));
@@ -187,7 +259,7 @@ export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: Re
   }
   const failed = traces.some((trace) => trace.error);
   const traceId = record(failed ? "error" : "success");
-  ctx.log.info("retrieve.answered", { agent: agent.name, questions: traces.length, failed: traces.filter((trace) => trace.error).length, ms: Date.now() - started });
+  ctx.log.info("retrieve.answered", { agent: scopedAgent.name, questions: traces.length, failed: traces.filter((trace) => trace.error).length, ms: Date.now() - started });
   return {
     user_ask: request.questions.map((question) => ({ question: question.question, format: question.format })),
     ia_response: traces.map((trace) => trace.error ? { error: trace.error } : trace.value),
@@ -195,3 +267,5 @@ export async function retrieve(ctx: CoreContext, agent: AgentConfig, request: Re
     ...(request.explain ? { explain: traces.map(explainOf) } : {}),
   };
 }
+
+export { tenantFromBody };

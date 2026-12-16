@@ -67,8 +67,31 @@ export function routeAllowed(route: RouteConfig, agent: AgentConfig, engine: Pro
   return declared.length > 0;
 }
 
-export function enforceScope(sql: string, agent: AgentConfig, engine: PromptEngine, defaultSchema: string): { ok: true; sql: string } | { ok: false; reason: string } {
-  return agent.scope ? applyRowScope(sql, scopeEngine(engine), agent.scope, defaultSchema) : { ok: true, sql };
+export function columnsByTableOf(...routes: RouteConfig[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const route of routes) {
+    for (const table of route.tables) {
+      const key = table.name.toLowerCase();
+      const columns = map.get(key) ?? [];
+      for (const column of table.columns) {
+        if (!columns.includes(column.name)) columns.push(column.name);
+      }
+      map.set(key, columns);
+    }
+  }
+  return map;
+}
+
+export function enforceScope(
+  sql: string,
+  agent: AgentConfig,
+  engine: PromptEngine,
+  defaultSchema: string,
+  route: RouteConfig,
+): { ok: true; sql: string } | { ok: false; reason: string } {
+  return agent.scope
+    ? applyRowScope(sql, scopeEngine(engine), agent.scope, defaultSchema, columnsByTableOf(route, ...agent.routes))
+    : { ok: true, sql };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -250,7 +273,7 @@ export class Retriever {
     const trace: QuestionTrace = { route: route.name, mode: "fixed", sql: null, reasoning: null, rows: null, error: null, value: null };
     const bound = bindFixedSql(route.fixedSql, route.variables.map((item) => item.name), variables);
     if (!bound.ok) throw new HttpError(400, "invalid_variables", bound.reason);
-    const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema);
+    const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
     if (!scoped.ok) throw new HttpError(400, "scope_failed", scoped.reason);
     trace.sql = scoped.sql;
     try {
@@ -305,7 +328,7 @@ export class Retriever {
           feedback = bound.reason;
           continue;
         }
-        const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema);
+        const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
         if (!scoped.ok) {
           feedback = scoped.reason;
           continue;
@@ -374,7 +397,7 @@ export class Retriever {
         feedback = checked.reason;
         continue;
       }
-      const scoped = enforceScope(checked.sql, this.agent, this.deps.engine, this.deps.defaultSchema);
+      const scoped = enforceScope(checked.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
       if (!scoped.ok) {
         feedback = scoped.reason;
         continue;

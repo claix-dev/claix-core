@@ -6,6 +6,7 @@ response_mode: raw
 call_limit:
   period: day
   limit: 500
+scope_mode: static
 scope:
   rules:
     - tables: [orders]

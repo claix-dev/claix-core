@@ -1,5 +1,10 @@
 kind: fixed
 description: Status, amount and customer of one order, by order id.
+tables:
+  - name: orders
+    columns: [id, customer_id, amount, status, created_at]
+  - name: customers
+    columns: [id, name, country]
 fixed_sql: |
   select o.id, o.status, o.amount, c.name as customer
   from orders o

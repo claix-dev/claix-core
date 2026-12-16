@@ -4,7 +4,7 @@
 import type { CoreContext } from "./context.ts";
 import { checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { errorBody, HttpError } from "./http.ts";
-import { findAgent, parseRetrieveRequest, retrieve } from "./retrieve/handler.ts";
+import { findAgent, parseRetrieveRequest, retrieve, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
 
 export const MCP_MAX_BODY_BYTES = 262_144;
@@ -32,6 +32,7 @@ function tools(ctx: CoreContext) {
         "Read data through a Claix Retrieve agent on PostgreSQL, MySQL, MariaDB, SQL Server, or SQLite.",
         "Either call a fixed route with its variables (fast, exact), or ask up to 5 questions in plain language.",
         "Results are rows (raw agents) or typed values (reasoned agents, which need a format per question).",
+        "Do not pass tenant_conf or tenant_vars in tool arguments. For dynamic multi-tenant agents, set HTTP headers x-claix-tenant-conf or x-claix-tenant-vars on the MCP session (or CLAIX_TENANT_CONF / CLAIX_TENANT_VARS for stdio).",
         agents.length ? `Agents:\n${catalog}` : "No agent is configured yet.",
       ].join(" "),
       inputSchema: {
@@ -67,15 +68,48 @@ function tools(ctx: CoreContext) {
   ];
 }
 
-async function callTool(ctx: CoreContext, name: unknown, args: unknown) {
+function tenantFromStdioEnv(): RetrieveTenantInput {
+  const confRaw = process.env.CLAIX_TENANT_CONF?.trim();
+  const varsRaw = process.env.CLAIX_TENANT_VARS?.trim();
+  const out: RetrieveTenantInput = {};
+  if (confRaw) {
+    out.confPresent = true;
+    try {
+      out.conf = JSON.parse(confRaw);
+    } catch {
+      throw new HttpError(400, "invalid_tenant_conf", "CLAIX_TENANT_CONF must be valid JSON.");
+    }
+  }
+  if (varsRaw) {
+    out.varsPresent = true;
+    try {
+      out.vars = JSON.parse(varsRaw);
+    } catch {
+      throw new HttpError(400, "invalid_tenant_conf", "CLAIX_TENANT_VARS must be valid JSON.");
+    }
+  }
+  return out;
+}
+
+async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHeaders?: RetrieveTenantInput) {
   const input = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {};
   try {
     let result: Record<string, unknown>;
     if (name === RETRIEVE_TOOL) {
       if (typeof input.agent !== "string") throw new HttpError(400, "missing_agent", "Send \"agent\": the id of a Claix agent.");
+      if ("tenant_conf" in input || "tenant_vars" in input) {
+        throw new HttpError(
+          400,
+          "tenant_conf_not_in_tool_args",
+          "Do not pass tenant_conf or tenant_vars in MCP tool arguments. Use headers x-claix-tenant-conf / x-claix-tenant-vars (or CLAIX_TENANT_CONF / CLAIX_TENANT_VARS for stdio).",
+        );
+      }
       const agent = findAgent(ctx, input.agent);
       const { agent: _agent, ...body } = input;
-      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent));
+      const tenant = tenantHeaders?.confPresent || tenantHeaders?.varsPresent
+        ? tenantHeaders
+        : tenantFromStdioEnv();
+      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenant);
     } else if (name === GUARD_TOOL) {
       result = await checkSql(ctx, parseCheckRequest(input)) as Record<string, unknown>;
     } else {
@@ -90,7 +124,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown) {
 }
 
 /** One JSON-RPC message in, its response out (null for notifications). */
-export async function handleMcpMessage(ctx: CoreContext, message: Message): Promise<JsonRpcResponse | null> {
+export async function handleMcpMessage(ctx: CoreContext, message: Message, tenantHeaders?: RetrieveTenantInput): Promise<JsonRpcResponse | null> {
   const id = message.id ?? null;
   const fail = (code: number, text: string): JsonRpcResponse => ({ jsonrpc: "2.0", id, error: { code, message: text } });
   if (message.jsonrpc !== "2.0" || typeof message.method !== "string") return message.id === undefined ? null : fail(-32600, "Invalid JSON-RPC request.");
@@ -107,7 +141,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message): Prom
             protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "claix-core", title: "Claix Core", version: VERSION },
-            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines.",
+            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
           },
         };
       }
@@ -116,7 +150,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message): Prom
       case "tools/list":
         return { jsonrpc: "2.0", id, result: { tools: tools(ctx) } };
       case "tools/call": {
-        const result = await callTool(ctx, params.name, params.arguments);
+        const result = await callTool(ctx, params.name, params.arguments, tenantHeaders);
         return result ? { jsonrpc: "2.0", id, result } : fail(-32602, `Unknown tool: ${String(params.name)}. Tools: ${RETRIEVE_TOOL}, ${GUARD_TOOL}.`);
       }
       default:
@@ -129,12 +163,16 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message): Prom
 }
 
 /** A body may be one message or a batch (older clients). */
-export async function handleMcpBody(ctx: CoreContext, body: unknown): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
+export async function handleMcpBody(
+  ctx: CoreContext,
+  body: unknown,
+  tenantHeaders?: RetrieveTenantInput,
+): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
   if (Array.isArray(body)) {
-    const out = (await Promise.all(body.map((item) => handleMcpMessage(ctx, item ?? {})))).filter((item): item is JsonRpcResponse => item !== null);
+    const out = (await Promise.all(body.map((item) => handleMcpMessage(ctx, item ?? {}, tenantHeaders)))).filter((item): item is JsonRpcResponse => item !== null);
     return out.length ? out : null;
   }
-  return await handleMcpMessage(ctx, (body ?? {}) as Message);
+  return await handleMcpMessage(ctx, (body ?? {}) as Message, tenantHeaders);
 }
 
 /** `claix mcp`: newline-delimited JSON-RPC on stdin/stdout. Logs go to stderr. */

@@ -2,14 +2,27 @@
 
 Retrieve answers reads. An agent is one file, `claix/agents/<name>.yaml`, and callers use `POST /retrieve/<name>`.
 
-Scope is deterministic isolation for a portal, a customer slice, or a role (a VIP portal, support versus finance). It is not a signed `tenant_id` per request, and it is not one YAML file per end user of a large SaaS. That request-scoped tenant is a hosted Claix / later Core concern.
+`response_mode` is `raw` (return rows) or `reasoned` (type the answer with your model). Legacy YAML values `bruto` / `razonada` still load as aliases.
 
-`scope` is injected into every query, fixed routes and model SQL alike. The quickstart agent `acme-portal` only sees `customer_id = 1`, so another customer's order comes back as zero rows.
+## Multi-tenant scope
+
+`scope_mode` chooses how row isolation works:
+
+| `scope_mode` | Agent YAML | Per request |
+| --- | --- | --- |
+| `static` | Concrete `scope` with fixed values | Nothing. Sending `tenant_conf` / `tenant_vars` returns HTTP 400. |
+| `dynamic` | Optional `scope` template with `$vars`, or empty | `tenant_vars` (template) or full `tenant_conf` |
+| `null` / omitted with no scope | No row filter | Sending `tenant_conf` / `tenant_vars` returns HTTP 400. |
+
+Keys in the same `any_of` object are AND; objects in the list are OR. Row rewrites project only the columns listed on the route (`SELECT col_a, col_b …`), never `SELECT *`.
+
+### Static (quickstart portal)
 
 ```yaml
 display_name: Acme customer portal
 routes: [order-status, orders]
 response_mode: raw
+scope_mode: static
 scope:
   rules:
     - tables: [orders]
@@ -20,14 +33,49 @@ scope:
         - id: 1
 ```
 
-`response_mode` is `raw` (return rows) or `reasoned` (type the answer with your model). Legacy YAML values `bruto` / `razonada` still load as aliases.
+### Dynamic template + `tenant_vars`
+
+```yaml
+scope_mode: dynamic
+scope:
+  rules:
+    - tables: [customers]
+      any_of:
+        - id: $customer_id
+    - tables: [orders, invoices]
+      any_of:
+        - customer_id: $customer_id
+          region: $region
+        - team_id: $team_ids
+```
+
+```json
+{
+  "questions": [{ "question": "How many open orders?", "format": "int" }],
+  "tenant_vars": { "customer_id": 42, "region": "eu", "team_ids": [7, 8] }
+}
+```
+
+Or send a full document as `tenant_conf` instead of using a stored template.
+
+### MCP
+
+Never put `tenant_conf` or `tenant_vars` in tool arguments (the model must not choose the filter). Pass them out of band:
+
+- HTTP MCP: headers `x-claix-tenant-conf` / `x-claix-tenant-vars`
+- stdio MCP: env `CLAIX_TENANT_CONF` / `CLAIX_TENANT_VARS`
 
 ## Routes
 
-Fixed routes bind `:name` placeholders as literals.
+Fixed routes bind `:name` placeholders as literals. List `tables` / columns so scoped rewrites can project only those columns.
 
 ```yaml
 description: One order's status, amount, and customer name.
+tables:
+  - name: orders
+    columns: [id, customer_id, amount, status, created_at]
+  - name: customers
+    columns: [id, name, country]
 fixed_sql: |
   select o.id, o.status, o.amount, c.name as customer
   from orders o join customers c on c.id = o.customer_id
@@ -45,5 +93,6 @@ Open routes list the tables and columns the model may use. The proposed statemen
 | --- | --- | --- |
 | `{ "route", "variables" }` on a raw agent | Not used | `{ route, rows, truncated, trace_id }` |
 | `{ "question" }`, an open route, or reasoned | `USER_LLM_KEY` required | One answer per question, up to 5 |
+| `tenant_vars` / `tenant_conf` | — | Only when `scope_mode` is `dynamic` |
 
 `"explain": true` adds the SQL. `call_limit` caps calls per period. `status: paused` takes the agent out of service. Guard stays one policy for the whole deployment: every `claix/guards/*.yaml` applies to every `POST /check-sql`.

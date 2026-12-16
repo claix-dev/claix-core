@@ -2,8 +2,9 @@
 //
 // When an agent has a scope document, every base table of the SQL that will
 // run is wrapped as:
-//   (SELECT * FROM schema.table WHERE <rule>) AS alias
-// A rule is the OR of its conditions. One value is equality. A list is IN.
+//   (SELECT col_a, col_b FROM schema.table WHERE <rule>) AS alias
+// any_of is DNF: keys in the same object are AND; objects in the list are OR.
+// One value is equality. A list is IN. Literals are escaped (never raw concat).
 // A table that is not in the document cannot be queried. The predicate sits
 // inside the derived table, so an outer OR / tautology cannot drop it.
 // Unscoped agents never call this module.
@@ -17,9 +18,12 @@ export type ScopePredicate = {
   values: readonly ScopeLiteral[];
 };
 
+/** AND of column predicates (one any_of object). */
+export type ScopeConjunction = readonly ScopePredicate[];
+
 export type ScopeRewrite = {
-  /** Lowercase schema.table -> OR of column predicates. */
-  tables: ReadonlyMap<string, readonly ScopePredicate[]>;
+  /** Lowercase schema.table -> OR of conjunctions (DNF). */
+  tables: ReadonlyMap<string, readonly ScopeConjunction[]>;
 };
 
 export type CompiledScope = ScopeRewrite & {
@@ -32,6 +36,7 @@ const TABLE_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}(?:\.[A-Za-z_][A-Za-z0-9_]{0,62}){
 const MAX_RULES = 20;
 const MAX_TABLES = 40;
 const MAX_CONDITIONS = 20;
+const MAX_KEYS_PER_CONDITION = 5;
 const MAX_VALUES = 64;
 const MAX_VALUE_LENGTH = 200;
 
@@ -122,7 +127,7 @@ export function compileScopeDocument(raw: unknown): CompiledScope | null | "inva
   if (rules.length === 0) return null;
   if (rules.length > MAX_RULES) return "invalid";
 
-  const byTable = new Map<string, Map<string, ScopeLiteral[]>>();
+  const byTable = new Map<string, ScopeConjunction[]>();
   for (const rule of rules) {
     if (!rule || typeof rule !== "object" || Array.isArray(rule)) return "invalid";
     const tables = (rule as { tables?: unknown }).tables;
@@ -138,43 +143,45 @@ export function compileScopeDocument(raw: unknown): CompiledScope | null | "inva
     for (const condition of anyOf) {
       if (!condition || typeof condition !== "object" || Array.isArray(condition)) return "invalid";
       const entries = Object.entries(condition as Record<string, unknown>);
-      if (entries.length !== 1) return "invalid";
-      const [column, rawValue] = entries[0];
-      if (!COLUMN_RE.test(column)) return "invalid";
-      const list = Array.isArray(rawValue) ? rawValue : [rawValue];
-      if (list.length === 0 || list.length > MAX_VALUES) return "invalid";
-      const scalars: ScopeLiteral[] = [];
-      for (const item of list) {
-        const scalar = scopeScalar(item);
-        if (scalar == null) return "invalid";
-        if (!scalars.some((current) => sameLiteral(current, scalar))) scalars.push(scalar);
-      }
-      if (scalars.length === 0) return "invalid";
-      for (const name of names) {
-        const columns = byTable.get(name) ?? new Map<string, ScopeLiteral[]>();
-        const previous = columns.get(column) ?? [];
-        for (const scalar of scalars) {
-          if (!previous.some((current) => sameLiteral(current, scalar))) previous.push(scalar);
+      if (entries.length < 1 || entries.length > MAX_KEYS_PER_CONDITION) return "invalid";
+      const conjunction: ScopePredicate[] = [];
+      const seenColumns = new Set<string>();
+      for (const [column, rawValue] of entries) {
+        if (!COLUMN_RE.test(column) || seenColumns.has(column)) return "invalid";
+        seenColumns.add(column);
+        const list = Array.isArray(rawValue) ? rawValue : [rawValue];
+        if (list.length === 0 || list.length > MAX_VALUES) return "invalid";
+        const scalars: ScopeLiteral[] = [];
+        for (const item of list) {
+          const scalar = scopeScalar(item);
+          if (scalar == null) return "invalid";
+          if (!scalars.some((current) => sameLiteral(current, scalar))) scalars.push(scalar);
         }
-        columns.set(column, previous);
-        byTable.set(name, columns);
+        if (scalars.length === 0) return "invalid";
+        conjunction.push({ column, values: scalars });
+      }
+      conjunction.sort((left, right) => left.column.localeCompare(right.column));
+      for (const name of names) {
+        const list = byTable.get(name) ?? [];
+        list.push(conjunction);
+        byTable.set(name, list);
       }
     }
   }
   if (byTable.size === 0) return "invalid";
 
-  const tables = new Map<string, ScopePredicate[]>();
+  const tables = new Map<string, ScopeConjunction[]>();
   const lines: string[] = [];
   for (const name of [...byTable.keys()].sort((left, right) => left.localeCompare(right))) {
-    const columns = byTable.get(name);
-    if (!columns || columns.size === 0) return "invalid";
-    const predicates = [...columns.entries()]
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([column, values]) => ({ column, values }));
-    tables.set(name, predicates);
-    lines.push(`- ${name}: ${predicates.map(describePredicate).join(" OR ")}`);
+    const conjunctions = byTable.get(name);
+    if (!conjunctions || conjunctions.length === 0) return "invalid";
+    if (!conjunctions.every((group) => group.length > 0 && group.every(predicateSafe))) {
+      return "invalid";
+    }
+    tables.set(name, conjunctions);
+    lines.push(`- ${name}: ${conjunctions.map(describeConjunction).join(" OR ")}`);
   }
-  const note = `\n\nROW_SCOPE:\nOnly the listed tables can be queried. In each table a row must meet one of its conditions: a single value means equality and a list accepts any of its values. A table not listed here cannot be queried.\n${lines.join("\n")}`;
+  const note = `\n\nROW_SCOPE:\nOnly the listed tables can be queried. In each table a row must meet one of the conditions (OR). Several columns in the same condition combine with AND. A single value means equality and a list accepts any of its values. A table not listed here cannot be queried.\n${lines.join("\n")}`;
   return {
     tables,
     notice: "No rows match this agent's row scope. Only rows of the allowed tables that match its values are returned.",
@@ -187,6 +194,7 @@ export function applyRowScope(
   engine: ScopeEngine,
   scope: ScopeRewrite,
   defaultSchema?: string,
+  columnsByTable?: ReadonlyMap<string, readonly string[]>,
 ): RewriteResult {
   const found = collectRelations(sql, engine, defaultSchema);
   if (!found.ok) return found;
@@ -197,8 +205,12 @@ export function applyRowScope(
   const counts = new Map<string, number>();
   for (const relation of found.relations) {
     counts.set(relation.key, (counts.get(relation.key) ?? 0) + 1);
-    const predicates = scope.tables.get(relation.key);
-    if (!predicates || predicates.length === 0 || !predicates.every(predicateSafe)) {
+    const conjunctions = scope.tables.get(relation.key);
+    if (
+      !conjunctions ||
+      conjunctions.length === 0 ||
+      !conjunctions.every((group) => group.length > 0 && group.every(predicateSafe))
+    ) {
       return fail(
         `Could not apply the row scope: table ${relation.key} is not allowed.`,
       );
@@ -210,8 +222,8 @@ export function applyRowScope(
 
   const edits: Edit[] = [...qualifiers.edits];
   for (const relation of found.relations) {
-    const predicates = scope.tables.get(relation.key);
-    if (!predicates || predicates.length === 0) {
+    const conjunctions = scope.tables.get(relation.key);
+    if (!conjunctions || conjunctions.length === 0) {
       return fail(
         `Could not apply the row scope: table ${relation.key} is not allowed.`,
       );
@@ -220,14 +232,20 @@ export function applyRowScope(
     const alias = relation.aliasStart != null
       ? sql.slice(relation.aliasStart, relation.aliasEnd ?? relation.aliasStart)
       : sql.slice(relation.tableStart, relation.tableEnd);
-    const predicate = predicateSql(predicates, engine);
+    const predicate = conjunctionsSql(conjunctions, engine);
     if (!predicate) {
       return fail("Could not apply the row scope: a value is not allowed.");
+    }
+    const selectList = projectColumnsSql(relation.key, columnsByTable, engine);
+    if (!selectList) {
+      return fail(
+        `Could not apply the row scope: the route does not expose columns for ${relation.key}.`,
+      );
     }
     edits.push({
       start: relation.start,
       end: relation.end,
-      text: `(SELECT * FROM ${tableRef} WHERE ${predicate}) AS ${alias}`,
+      text: `(SELECT ${selectList} FROM ${tableRef} WHERE ${predicate}) AS ${alias}`,
     });
   }
 
@@ -329,6 +347,11 @@ function describePredicate(predicate: ScopePredicate): string {
     : `${predicate.column} is one of ${shown.join(", ")}`;
 }
 
+function describeConjunction(group: ScopeConjunction): string {
+  const text = group.map(describePredicate).join(" AND ");
+  return group.length > 1 ? `(${text})` : text;
+}
+
 function predicateSafe(predicate: ScopePredicate): boolean {
   return COLUMN_RE.test(predicate.column) &&
     predicate.values.length > 0 &&
@@ -336,21 +359,57 @@ function predicateSafe(predicate: ScopePredicate): boolean {
     predicate.values.every((value) => scopeScalar(value) != null && sameLiteral(scopeScalar(value) as ScopeLiteral, value));
 }
 
-function predicateSql(predicates: readonly ScopePredicate[], engine: ScopeEngine): string | null {
-  const parts: string[] = [];
-  for (const predicate of predicates) {
-    const column = quoteIdent(predicate.column, engine);
-    const literals: string[] = [];
-    for (const value of predicate.values) {
-      const literal = sqlLiteral(value, engine);
-      if (!literal) return null;
-      literals.push(literal);
-    }
-    parts.push(literals.length === 1
-      ? `${column} = ${literals[0]}`
-      : `${column} IN (${literals.join(", ")})`);
+function predicateSql(predicate: ScopePredicate, engine: ScopeEngine): string | null {
+  const column = quoteIdent(predicate.column, engine);
+  const literals: string[] = [];
+  for (const value of predicate.values) {
+    const literal = sqlLiteral(value, engine);
+    if (!literal) return null;
+    literals.push(literal);
   }
+  return literals.length === 1
+    ? `${column} = ${literals[0]}`
+    : `${column} IN (${literals.join(", ")})`;
+}
+
+function conjunctionSql(group: ScopeConjunction, engine: ScopeEngine): string | null {
+  const parts: string[] = [];
+  for (const predicate of group) {
+    const part = predicateSql(predicate, engine);
+    if (!part) return null;
+    parts.push(part);
+  }
+  if (parts.length === 0) return null;
+  return parts.length === 1 ? parts[0] : `(${parts.join(" AND ")})`;
+}
+
+function conjunctionsSql(groups: readonly ScopeConjunction[], engine: ScopeEngine): string | null {
+  const parts: string[] = [];
+  for (const group of groups) {
+    const part = conjunctionSql(group, engine);
+    if (!part) return null;
+    parts.push(part);
+  }
+  if (parts.length === 0) return null;
   return parts.length === 1 ? parts[0] : `(${parts.join(" OR ")})`;
+}
+
+function projectColumnsSql(
+  tableKey: string,
+  columnsByTable: ReadonlyMap<string, readonly string[]> | undefined,
+  engine: ScopeEngine,
+): string | null {
+  if (!columnsByTable) return null;
+  const columns = columnsByTable.get(tableKey);
+  if (!columns || columns.length === 0) return null;
+  const quoted: string[] = [];
+  const seen = new Set<string>();
+  for (const column of columns) {
+    if (!COLUMN_RE.test(column) || seen.has(column.toLowerCase())) continue;
+    seen.add(column.toLowerCase());
+    quoted.push(quoteIdent(column, engine));
+  }
+  return quoted.length > 0 ? quoted.join(", ") : null;
 }
 
 function quoteIdent(name: string, engine: ScopeEngine): string {

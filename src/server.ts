@@ -8,8 +8,28 @@ import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handl
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readJsonObject } from "./http.ts";
 import { resolveLlm } from "./llm.ts";
-import { findAgent, parseRetrieveRequest, retrieve, RETRIEVE_MAX_BODY_BYTES } from "./retrieve/handler.ts";
+import { findAgent, parseRetrieveRequest, retrieve, RETRIEVE_MAX_BODY_BYTES, tenantFromBody, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
+
+function readTenantHeader(name: string, header: (name: string) => string | undefined): RetrieveTenantInput {
+  const text = header(name)?.trim();
+  if (!text) return {};
+  try {
+    const value = JSON.parse(text);
+    return name === "x-claix-tenant-conf"
+      ? { conf: value, confPresent: true }
+      : { vars: value, varsPresent: true };
+  } catch {
+    throw new HttpError(400, "invalid_tenant_conf", `Header ${name} must be valid JSON.`);
+  }
+}
+
+function tenantFromHeaders(header: (name: string) => string | undefined): RetrieveTenantInput {
+  return {
+    ...readTenantHeader("x-claix-tenant-conf", header),
+    ...readTenantHeader("x-claix-tenant-vars", header),
+  };
+}
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest();
@@ -78,7 +98,14 @@ export function createApp(ctx: CoreContext) {
       dir: ctx.config.dir,
       found: ctx.config.exists,
       routes: ctx.config.routes.map((route) => ({ name: route.name, kind: route.kind, tables: route.tables.map((table) => table.name), variables: route.variables.map((item) => item.name) })),
-      agents: ctx.config.agents.map((agent) => ({ name: agent.name, active: agent.active, response_mode: agent.responseMode, routes: agent.routes.map((route) => route.name), scoped: agent.scope !== null })),
+      agents: ctx.config.agents.map((agent) => ({
+        name: agent.name,
+        active: agent.active,
+        response_mode: agent.responseMode,
+        routes: agent.routes.map((route) => route.name),
+        scope_mode: agent.scopeMode,
+        scoped: agent.scopeMode === "static" ? agent.scope !== null : agent.scopeMode === "dynamic",
+      })),
       guards: ctx.config.guards.map((guard) => ({ name: guard.name, operation: guard.operation, enabled: guard.enabled, rules: guard.rules.length })),
       data_map: dataMapStatus(ctx.config.dir),
     },
@@ -94,7 +121,15 @@ export function createApp(ctx: CoreContext) {
   app.post("/retrieve/:agent", async (c) => {
     const agent = findAgent(ctx, c.req.param("agent"));
     const body = await readJsonObject(c, RETRIEVE_MAX_BODY_BYTES);
-    return c.json(await retrieve(ctx, agent, parseRetrieveRequest(body, agent)));
+    const headers = tenantFromHeaders((name) => c.req.header(name));
+    const fromBody = tenantFromBody(body);
+    const tenant: RetrieveTenantInput = {
+      conf: fromBody.confPresent ? fromBody.conf : headers.conf,
+      confPresent: Boolean(fromBody.confPresent || headers.confPresent),
+      vars: fromBody.varsPresent ? fromBody.vars : headers.vars,
+      varsPresent: Boolean(fromBody.varsPresent || headers.varsPresent),
+    };
+    return c.json(await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenant));
   });
 
   app.post("/guards/author", async (c) => {
@@ -116,7 +151,16 @@ export function createApp(ctx: CoreContext) {
     } catch {
       return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error." } }, 400);
     }
-    const response = await handleMcpBody(ctx, body);
+    let tenantHeaders: RetrieveTenantInput = {};
+    try {
+      tenantHeaders = tenantFromHeaders((name) => c.req.header(name));
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return c.json({ jsonrpc: "2.0", id: null, error: { code: -32602, message: error.message } }, 400);
+      }
+      throw error;
+    }
+    const response = await handleMcpBody(ctx, body, tenantHeaders);
     return response ? c.json(response) : c.body(null, 202);
   });
   app.on(["GET", "DELETE"], "/mcp", (c) => c.json({ error: "method_not_allowed", message: "This MCP endpoint is stateless: send JSON-RPC with POST." }, 405, { allow: "POST" }));

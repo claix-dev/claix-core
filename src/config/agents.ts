@@ -2,11 +2,13 @@
 // document unchanged and compiles with the ported scope-rewrite.
 import { z } from "zod";
 import { compileScopeDocument, type CompiledScope } from "../retrieve/scope-rewrite.ts";
+import { isPlaceholder, scopeLooksLikeTemplate } from "../retrieve/tenant-bind.ts";
 import type { ConfigDocument, ConfigIssue } from "./files.ts";
 import type { RouteConfig } from "./routes.ts";
 
 export type ResponseMode = "raw" | "reasoned";
 export type CallLimitPeriod = "day" | "week" | "month" | "unlimited";
+export type ScopeMode = "static" | "dynamic" | null;
 
 export type AgentConfig = {
   name: string;
@@ -17,7 +19,12 @@ export type AgentConfig = {
   routes: RouteConfig[];
   responseMode: ResponseMode;
   callLimit: { period: CallLimitPeriod; limit: number | null };
+  /** static | dynamic | null. Omitted YAML falls back from the scope document. */
+  scopeMode: ScopeMode;
+  /** Compiled concrete scope for static agents (and resolved dynamic at request time). */
   scope: CompiledScope | null;
+  /** Raw scope document for dynamic templates ($vars) or empty dynamic agents. */
+  scopeTemplate: unknown | null;
   active: boolean;
 };
 
@@ -30,12 +37,21 @@ const MODES: Record<string, ResponseMode> = {
   razonada: "reasoned",
 };
 
-const scalar = z.union([z.string().trim().min(1).max(200), z.number().finite()]);
+const scalar = z.union([
+  z.string().trim().min(1).max(200),
+  z.number().finite(),
+]);
+const scopeValue = z.union([scalar, z.array(scalar).min(1).max(64)]);
 const scopeSchema = z.object({
   rules: z.array(z.object({
     tables: z.array(z.string().trim().min(1).max(190)).min(1).max(40),
-    any_of: z.array(z.record(z.string(), z.union([scalar, z.array(scalar).min(1).max(64)]))
-      .refine((value) => Object.keys(value).length === 1, "each any_of entry names exactly one column")).min(1).max(20),
+    any_of: z.array(
+      z.record(z.string(), scopeValue)
+        .refine((value) => {
+          const keys = Object.keys(value);
+          return keys.length >= 1 && keys.length <= 5;
+        }, "each any_of entry names 1 to 5 columns (AND)"),
+    ).min(1).max(20),
   }).strict()).max(20),
 }).strict();
 
@@ -54,6 +70,7 @@ const agentSchema = z.object({
   call_limit_period: z.enum(["day", "week", "month", "unlimited"]).optional(),
   status: z.enum(["active", "paused"]).optional(),
   enabled: z.boolean().optional(),
+  scope_mode: z.union([z.enum(["static", "dynamic"]), z.null()]).optional(),
   scope: scopeSchema.nullable().optional(),
 }).strict();
 
@@ -62,6 +79,26 @@ function zodIssue(error: z.ZodError): string {
 }
 
 const qualify = (name: string, schema: string) => name.includes(".") ? name : `${schema}.${name}`;
+
+function qualifyScopeDocument(raw: { rules: { tables: string[]; any_of: Record<string, unknown>[] }[] }, defaultSchema: string) {
+  return {
+    rules: raw.rules.map((rule) => ({
+      ...rule,
+      tables: rule.tables.map((name) => qualify(name, defaultSchema)),
+    })),
+  };
+}
+
+function scopeHasPlaceholder(raw: unknown): boolean {
+  return scopeLooksLikeTemplate(raw);
+}
+
+function inferScopeMode(explicit: ScopeMode | undefined, document: unknown | null): ScopeMode {
+  if (explicit !== undefined) return explicit;
+  if (document == null) return null;
+  if (scopeHasPlaceholder(document)) return "dynamic";
+  return "static";
+}
 
 /** routeFiles: every route document name, including the ones that failed to load. */
 export function loadAgents(documents: ConfigDocument[], routes: RouteConfig[], routeFiles: Set<string>, issues: ConfigIssue[], defaultSchema: string): AgentConfig[] {
@@ -93,12 +130,55 @@ export function loadAgents(documents: ConfigDocument[], routes: RouteConfig[], r
       else callLimit = { period: raw.call_limit.period, limit: raw.call_limit.limit };
     }
 
+    const scopeDocument = raw.scope && raw.scope.rules.length > 0
+      ? qualifyScopeDocument(raw.scope, defaultSchema)
+      : null;
+    const scopeMode = inferScopeMode(raw.scope_mode === undefined ? undefined : raw.scope_mode, scopeDocument);
+
     let scope: CompiledScope | null = null;
-    if (raw.scope && raw.scope.rules.length > 0) {
-      const document = { rules: raw.scope.rules.map((rule) => ({ ...rule, tables: rule.tables.map((name) => qualify(name, defaultSchema)) })) };
-      const compiled = compileScopeDocument(document);
-      if (compiled === "invalid") problems.push("scope is not a valid scope document (table names, one column per any_of entry, at most 64 values of up to 200 characters).");
-      else scope = compiled;
+    let scopeTemplate: unknown | null = null;
+
+    if (scopeMode === "static") {
+      if (!scopeDocument) {
+        problems.push("scope_mode static needs a concrete scope document.");
+      } else if (scopeHasPlaceholder(scopeDocument)) {
+        problems.push("scope_mode static cannot use $placeholders. Use concrete values or scope_mode: dynamic.");
+      } else {
+        const compiled = compileScopeDocument(scopeDocument);
+        if (compiled === "invalid") {
+          problems.push("scope is not a valid scope document (table names, 1–5 columns per any_of entry as AND, at most 64 values of up to 200 characters).");
+        } else {
+          scope = compiled;
+        }
+      }
+    } else if (scopeMode === "dynamic") {
+      scopeTemplate = scopeDocument;
+      if (scopeDocument && !scopeHasPlaceholder(scopeDocument)) {
+        // Full concrete document stored as template still works with tenant_vars unused;
+        // prefer tenant_conf at request time when there are no placeholders.
+        const compiled = compileScopeDocument(scopeDocument);
+        if (compiled === "invalid") {
+          problems.push("scope is not a valid scope document (table names, 1–5 columns per any_of entry as AND, at most 64 values of up to 200 characters).");
+        }
+      } else if (scopeDocument) {
+        // Validate placeholder structure lightly: every leaf must be scalar, list, or $var.
+        for (const rule of (scopeDocument as { rules: { any_of: Record<string, unknown>[] }[] }).rules) {
+          for (const condition of rule.any_of) {
+            for (const value of Object.values(condition)) {
+              const list = Array.isArray(value) ? value : [value];
+              for (const item of list) {
+                if (isPlaceholder(item)) continue;
+                if (typeof item === "number" && Number.isFinite(item)) continue;
+                if (typeof item === "string" && item.trim() && !item.startsWith("$")) continue;
+                problems.push("scope template values must be numbers, strings, or $placeholders.");
+                break;
+              }
+            }
+          }
+        }
+      }
+    } else if (scopeDocument) {
+      problems.push("scope requires scope_mode: static or dynamic (or omit scope_mode to infer it).");
     }
 
     if (problems.length) {
@@ -114,7 +194,9 @@ export function loadAgents(documents: ConfigDocument[], routes: RouteConfig[], r
       routes: assigned,
       responseMode: mode!,
       callLimit,
+      scopeMode,
       scope,
+      scopeTemplate,
       active: raw.enabled !== false && raw.status !== "paused",
     });
   }
