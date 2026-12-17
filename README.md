@@ -19,7 +19,7 @@ Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.cl
   <a href="https://github.com/claix-dev/claix-core/pkgs/container/claix-core"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED?style=for-the-badge&logo=docker&logoColor=white"></a>
 </p>
 
-![Claix system flow](https://yuhcusjiywsuzjwirarw.supabase.co/storage/v1/object/public/public_videos_claix/claix-system-flow.gif)
+![Claix system flow](docs/assets/claix-system-flow.gif)
 
 ## Why this exists
 
