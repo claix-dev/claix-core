@@ -11,11 +11,18 @@ import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 const STATEMENT_TIMEOUT_MS = 5_000;
 const SESSION_BUDGET_MS = 25_000;
 
+export type SideEffects = {
+  cascade: { schema: string; table: string; on_delete: string; on_update: string }[];
+  triggers: string[];
+};
+
 export type Session = {
   catalog(qualified: TableName[], bare: string[]): Promise<LiveTable[]>;
   run(sql: string, params: unknown[]): Promise<Record<string, unknown>>;
   /** Multi-row read used only while capturing rollback SQL. Optional when rollback is off. */
   rollbackRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
+  /** Inbound FKs and user triggers for Guard preflight. Read-only catalog. */
+  sideEffects?(schema: string, table: string): Promise<SideEffects>;
 };
 
 const PG_CATALOG = `
@@ -81,6 +88,39 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
       return rows[0] ?? {};
     },
     rollbackRead: (sql, params) => query(sql, params.map(pgParam)),
+    async sideEffects(schema, table) {
+      const fks = await query(
+        `select n.nspname as schema, c.relname as table, fk.confdeltype as on_delete, fk.confupdtype as on_update
+         from pg_catalog.pg_constraint fk
+         join pg_catalog.pg_class c on c.oid = fk.conrelid
+         join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+         join pg_catalog.pg_class p on p.oid = fk.confrelid
+         join pg_catalog.pg_namespace pn on pn.oid = p.relnamespace
+         where fk.contype = 'f' and pn.nspname = $1 and p.relname = $2`,
+        [schema, table],
+      );
+      const triggers = await query(
+        `select t.tgname as name
+         from pg_catalog.pg_trigger t
+         join pg_catalog.pg_class c on c.oid = t.tgrelid
+         join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+         where n.nspname = $1 and c.relname = $2 and not t.tgisinternal and t.tgenabled <> 'D'`,
+        [schema, table],
+      );
+      const action = (code: unknown) => {
+        const value = String(code ?? "");
+        return value === "c" ? "cascade" : value === "n" ? "set_null" : value === "d" ? "set_default" : value === "r" ? "restrict" : "no_action";
+      };
+      return {
+        cascade: fks.map((row) => ({
+          schema: String(row.schema),
+          table: String(row.table),
+          on_delete: action(row.on_delete),
+          on_update: action(row.on_update),
+        })),
+        triggers: triggers.map((row) => String(row.name)),
+      };
+    },
   };
 }
 
@@ -189,6 +229,32 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
     async rollbackRead(sql, params) {
       assertSelect(sql);
       return (await db.query(sql, params))[0];
+    },
+    async sideEffects(schema, table) {
+      const [fks] = await db.query(
+        `select k.table_schema as s, k.table_name as t, r.delete_rule as on_delete, r.update_rule as on_update
+         from information_schema.referential_constraints r
+         join information_schema.key_column_usage k
+           on k.constraint_schema = r.constraint_schema and k.constraint_name = r.constraint_name
+         where r.unique_constraint_schema = ? and r.referenced_table_name = ?
+         group by k.table_schema, k.table_name, r.delete_rule, r.update_rule`,
+        [schema || database, table],
+      );
+      const [triggers] = await db.query(
+        `select trigger_name as name from information_schema.triggers
+         where event_object_schema = ? and event_object_table = ?`,
+        [schema || database, table],
+      );
+      const action = (value: unknown) => String(value ?? "RESTRICT").toLowerCase().replace(/ /g, "_");
+      return {
+        cascade: fks.map((row) => ({
+          schema: String(row.s),
+          table: String(row.t),
+          on_delete: action(row.on_delete),
+          on_update: action(row.on_update),
+        })),
+        triggers: triggers.map((row) => String(row.name)),
+      };
     },
   };
 }
@@ -396,6 +462,37 @@ function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
       const text = inlineParams(sql, params, true);
       return (await db.query(text))[0];
     },
+    async sideEffects(schema, table) {
+      const [fks] = await db.query(
+        `SELECT sch.name AS s, tab.name AS t, fk.delete_referential_action AS on_delete, fk.update_referential_action AS on_update
+         FROM sys.foreign_keys fk
+         JOIN sys.tables tab ON tab.object_id = fk.parent_object_id
+         JOIN sys.schemas sch ON sch.schema_id = tab.schema_id
+         JOIN sys.tables ref ON ref.object_id = fk.referenced_object_id
+         JOIN sys.schemas rsch ON rsch.schema_id = ref.schema_id
+         WHERE rsch.name = ${sqlLiteral(schema, true)} AND ref.name = ${sqlLiteral(table, true)}`,
+      );
+      const [triggers] = await db.query(
+        `SELECT tr.name AS name
+         FROM sys.triggers tr
+         JOIN sys.tables tab ON tab.object_id = tr.parent_id
+         JOIN sys.schemas sch ON sch.schema_id = tab.schema_id
+         WHERE sch.name = ${sqlLiteral(schema, true)} AND tab.name = ${sqlLiteral(table, true)} AND tr.is_disabled = 0`,
+      );
+      const action = (code: unknown) => {
+        const n = Number(code);
+        return n === 1 ? "cascade" : n === 2 ? "set_null" : n === 3 ? "set_default" : "no_action";
+      };
+      return {
+        cascade: fks.map((row) => ({
+          schema: String(cell(row, "s") ?? ""),
+          table: String(cell(row, "t") ?? ""),
+          on_delete: action(cell(row, "on_delete")),
+          on_update: action(cell(row, "on_update")),
+        })),
+        triggers: triggers.map((row) => String(cell(row, "name") ?? "")),
+      };
+    },
   };
 }
 
@@ -445,6 +542,29 @@ function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Ses
     async rollbackRead(sql, params) {
       assertSelect(sql);
       return db.query(sql, params, "select")[0];
+    },
+    async sideEffects(_schema, table) {
+      const [master] = db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`);
+      const cascade: SideEffects["cascade"] = [];
+      for (const row of master) {
+        const child = String(cell(row, "name") ?? "");
+        const [fks] = db.query(`PRAGMA foreign_key_list(${quoteSqlite(child)})`, "internal");
+        for (const fk of fks) {
+          if (String(cell(fk, "table") ?? "").toLowerCase() !== table.toLowerCase()) continue;
+          cascade.push({
+            schema,
+            table: child,
+            on_delete: String(cell(fk, "on_delete") ?? "NO ACTION").toLowerCase().replace(/ /g, "_"),
+            on_update: String(cell(fk, "on_update") ?? "NO ACTION").toLowerCase().replace(/ /g, "_"),
+          });
+        }
+      }
+      const [triggers] = db.query(
+        `SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`,
+        [table],
+        "internal",
+      );
+      return { cascade, triggers: triggers.map((row) => String(cell(row, "name") ?? "")) };
     },
   };
 }

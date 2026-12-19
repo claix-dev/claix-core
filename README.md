@@ -111,7 +111,7 @@ flowchart LR
   Retrieve -.->|open question or reasoned answer| Llm[Your model key]
 ```
 
-**Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person.
+**Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person. Inbound `CASCADE` and user triggers stay denied unless a rule sets `allow_cascade` or `allow_triggers`. `recent_actions` can cap `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. Redeeming a `decision_id` is single-use; if the affected rows changed, the verdict is `approval_state_drift`. Client helpers `executeGuardedWrite` / `execute_guarded_write` re-check that same `decision_id` before the write runs.
 
 **Rollback.** Opt in per guard with `rollback: true`. On an allow, Core captures inverse SQL (DML on all five engines; structural/DDL on PostgreSQL), then:
 
@@ -217,7 +217,7 @@ A `DROP`, `ALTER`, `GRANT`, or `TRUNCATE` is denied unless a guard of that type 
 | --- | --- |
 | `allowed` | Run the statement only when this is true. |
 | `needs_approval` | Stop and ask a person. `allowed` is false. |
-| `decision_id` | Line in `traces.jsonl` and webhook `log_id`. |
+| `decision_id` | Line in `traces.jsonl` and webhook `log_id`. Re-check with the same id after a person approves. |
 | `rollback` | `ready` / `plan_disabled`; path, rows, `pushed` / `stored`. |
 | `code` / `reason` | Machine and human explanation. |
 
@@ -307,5 +307,7 @@ For a host-visible rollback tree instead of a named volume:
 `claix validate` checks every guard and route against that catalog before an agent arrives.
 
 Apache-2.0.
+
+On `claix serve` / `claix mcp`, Core may send an anonymous version check (install id, version, OS, command; no IPs, SQL, or env secrets). Set `DO_NOT_TRACK=1` or `CLAIX_NO_TELEMETRY=1` to disable.
 
 ![Claix Core](docs/assets/banner.jpg)

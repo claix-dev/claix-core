@@ -5,6 +5,7 @@ import { loadDataMap } from "./datamap/document.ts";
 import { DATA_MAP_MAX_BODY_BYTES, generateDataMap, parseDataMapRequest } from "./datamap/generate.ts";
 import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/author/handler.ts";
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
+import { parseActorId } from "./guard/tenant.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readJsonObject } from "./http.ts";
 import { resolveLlm } from "./llm.ts";
@@ -115,7 +116,12 @@ export function createApp(ctx: CoreContext) {
 
   app.post("/check-sql", async (c) => {
     const body = await readJsonObject(c, CHECK_MAX_BODY_BYTES);
-    return c.json(await checkSql(ctx, parseCheckRequest(body)));
+    const actor = parseActorId(c.req.header("x-claix-actor-id"));
+    if (actor === "invalid") throw new HttpError(400, "invalid_actor_id", "Header x-claix-actor-id is not a valid actor id.");
+    return c.json(await checkSql(ctx, parseCheckRequest(body), {
+      tenant: tenantFromHeaders((name) => c.req.header(name)),
+      actorId: actor,
+    }));
   });
 
   app.post("/retrieve/:agent", async (c) => {

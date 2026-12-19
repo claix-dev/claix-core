@@ -67,6 +67,26 @@ test("without guards every write is denied by default and no database is needed"
   assert.match(res.body.decision_id, /^[0-9a-f-]{36}$/);
 });
 
+test("concurrent decision_id redeem is single-use", async () => {
+  const { ctx, call } = testApp();
+  ctx.approvals.save("redeem-once", {
+    statementHash: "unused",
+    rowCount: 1,
+    pksHash: null,
+    createdAt: Date.now(),
+  });
+  const body = { sql: "delete from orders where id = 1", decision_id: "redeem-once" };
+  const [first, second] = await Promise.all([
+    call("POST", "/check-sql", body),
+    call("POST", "/check-sql", body),
+  ]);
+  const codes = [first.body.code, second.body.code];
+  assert.equal(codes.filter((code) => code === "approval_unknown").length, 1);
+  assert.equal(first.body.allowed, false);
+  assert.equal(second.body.allowed, false);
+  assert.equal(ctx.approvals.get("redeem-once"), null);
+});
+
 test("a guarded write without a database is denied, never allowed", async () => {
   const { call, dataDir } = testApp();
   const res = await call("POST", "/check-sql", { sql: "delete from orders where id = 1" });

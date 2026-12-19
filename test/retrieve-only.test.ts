@@ -84,8 +84,11 @@ test("SQL Server and SQLite classify the same writes MySQL does", () => {
   assert.equal(dropped.kind, "structural");
   if (dropped.kind === "structural") assert.equal(dropped.operation, "drop");
   const replaced = analyzeSqlite("insert or replace into orders (id) values (1)");
-  assert.equal(replaced.kind, "structural");
-  if (replaced.kind === "structural") assert.equal(replaced.operation, "merge_replace");
+  assert.equal(replaced.kind, "dml");
+  if (replaced.kind === "dml") {
+    assert.equal(replaced.operation, "insert");
+    assert.equal(replaced.replace, true);
+  }
   const called = analyzeSqlServer("exec dbo.touch");
   assert.equal(called.kind, "structural");
   const dynamic = analyzeSqlServer("exec sp_executesql N'select 1'");
@@ -179,6 +182,7 @@ test("SQLite env reads a local file and opens it read-only", () => {
   const route = { label: "orders", tables: [{ name: "main.orders", columns: ["id", "status"] }] };
   assert.equal(validateSqliteRetrieveSql("select id from main.orders", route).ok, true);
   assert.equal(validateSqliteRetrieveSql("select id from main.orders; attach database 'x' as extra", route).ok, false);
+  assert.equal(validateSqliteRetrieveSql("select id from main.orders where status = 'x\\' ; attach database 'z' as extra --'", route).ok, false);
   assert.equal(validateSqlServerRetrieveSql("select id from dbo.orders", { label: "orders", tables: [{ name: "dbo.orders", columns: ["id"] }] }).ok, true);
   assert.equal(validateSqlServerRetrieveSql("delete from dbo.orders", { label: "orders", tables: [{ name: "dbo.orders", columns: ["id"] }] }).ok, false);
 });

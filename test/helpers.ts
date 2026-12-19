@@ -18,8 +18,8 @@ export function testApp(vars: Record<string, string | undefined> = {}, configDir
   const log = createLogger("warn", () => {});
   const ctx = createContext(env, config, new Tracer(dataDir, env.traces, () => {}), log);
   const app = createApp(ctx);
-  const call = async (method: string, route: string, body?: unknown, key: string | null = API_KEY) => {
-    const headers: Record<string, string> = { "content-type": "application/json" };
+  const call = async (method: string, route: string, body?: unknown, key: string | null = API_KEY, extra: Record<string, string> = {}) => {
+    const headers: Record<string, string> = { "content-type": "application/json", ...extra };
     if (key) headers["x-api-key"] = key;
     const res = await app.request(route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: res.status, body: await res.json() as Record<string, any> };

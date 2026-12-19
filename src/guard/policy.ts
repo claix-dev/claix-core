@@ -50,7 +50,14 @@ export type Expr =
   | { op: "agg"; fn: "sum" | "min" | "max" | "avg"; from: Source; arg: Expr }
   | { op: "row_count" }
   | { op: "batch"; fn: "count" | "sum" | "min" | "max" | "avg"; arg: Expr | null }
-  | { op: "recent_actions"; window_seconds: number; same_table: boolean }
+  | {
+    op: "recent_actions";
+    window_seconds: number;
+    same_table: boolean;
+    scope?: "global" | "tenant" | "actor";
+    max_rows?: number;
+    max_sum?: { column: string; mode: "new" | "abs_delta"; limit: number };
+  }
   | { op: "where_pins"; columns: string[]; mode: "all" | "any" };
 
 export type PolicyRule = {
@@ -71,6 +78,10 @@ export type PolicyRule = {
    * and none of the explicit ones (RLS off, CASCADE, GRANT ALL, SECURITY DEFINER, DO).
    */
   actions?: string[] | null;
+  /** DML only. Lets a DELETE/UPDATE proceed when inbound FKs would CASCADE / SET NULL / SET DEFAULT. */
+  allow_cascade?: boolean;
+  /** DML only. Lets a write proceed when the table has user triggers. */
+  allow_triggers?: boolean;
 };
 
 export type RuleIssue = { path: string; code: string };
@@ -371,12 +382,28 @@ function infer(raw: unknown, ctx: Ctx, scope: Scope, path: string, depth: number
       return { type: a.type, rowLevel: false };
     }
     case "recent_actions": {
-      if (!keysOk(node, ["op", "window_seconds", "same_table"], ctx, path)) return null;
+      if (!keysOk(node, ["op", "window_seconds", "same_table", "scope", "max_rows", "max_sum"], ctx, path)) return null;
       const w = node.window_seconds;
       if (typeof w !== "number" || !Number.isInteger(w) || w < 1 || w > 2_592_000) {
         return issue(ctx, `${path}.window_seconds`, "integer_1_to_2592000");
       }
       if (typeof node.same_table !== "boolean") return issue(ctx, `${path}.same_table`, "boolean_expected");
+      if (node.scope !== undefined && node.scope !== "global" && node.scope !== "tenant" && node.scope !== "actor") {
+        return issue(ctx, `${path}.scope`, "scope_global_tenant_or_actor");
+      }
+      if (node.max_rows !== undefined && (typeof node.max_rows !== "number" || !Number.isInteger(node.max_rows) || node.max_rows < 0)) {
+        return issue(ctx, `${path}.max_rows`, "integer_0_or_more");
+      }
+      if (node.max_sum !== undefined) {
+        if (!isObject(node.max_sum) || !keysOk(node.max_sum, ["column", "mode", "limit"], ctx, `${path}.max_sum`)) return null;
+        if (!targetColumn(ctx, `${path}.max_sum.column`, node.max_sum.column)) return null;
+        if (node.max_sum.mode !== "new" && node.max_sum.mode !== "abs_delta") {
+          return issue(ctx, `${path}.max_sum.mode`, "mode_new_or_abs_delta");
+        }
+        if (typeof node.max_sum.limit !== "number" || !Number.isFinite(node.max_sum.limit) || node.max_sum.limit < 0) {
+          return issue(ctx, `${path}.max_sum.limit`, "number_0_or_more");
+        }
+      }
       return { type: "number", rowLevel: false };
     }
     case "where_pins": {
@@ -499,6 +526,8 @@ const envelopeSchema = z.object({
     allowed: z.array(z.string().trim().min(1).max(4000)).max(3).optional().default([]),
   }).strict().optional().default({ denied: [], allowed: [] }),
   source_text: z.string().max(1000).nullable().optional().default(null),
+  allow_cascade: z.boolean().optional(),
+  allow_triggers: z.boolean().optional(),
 }).strict();
 
 /** A rule written from the dashboard is a permission: deny_when is true when the row is allowed. */
@@ -556,6 +585,8 @@ export function checkPolicyRule(raw: unknown, operation: GuardOperation, schema:
   if (!structural) {
     if (envelope.actions && envelope.actions.length > 0) issues.push({ path: "actions", code: "actions_only_for_structural" });
   } else {
+    if (envelope.allow_cascade !== undefined) issues.push({ path: "allow_cascade", code: "allow_cascade_only_for_dml" });
+    if (envelope.allow_triggers !== undefined) issues.push({ path: "allow_triggers", code: "allow_triggers_only_for_dml" });
     actions = envelope.actions?.map((action) => action.toLowerCase()) ?? null;
     if (actions && actions.length === 0) issues.push({ path: "actions", code: "empty_actions" });
     if (actions && new Set(actions).size !== actions.length) issues.push({ path: "actions", code: "duplicate_actions" });
@@ -670,7 +701,7 @@ export function formatExpr(expr: Expr, parent = ""): string {
         ? `batch_count(${expr.arg ? formatExpr(expr.arg) : "*"})`
         : `batch_${expr.fn}(${expr.arg ? formatExpr(expr.arg) : ""})`;
     case "recent_actions":
-      return `recent_actions(${expr.window_seconds}s${expr.same_table ? ", same table" : ""})`;
+      return `recent_actions(${expr.window_seconds}s${expr.same_table ? ", same table" : ""}${expr.scope && expr.scope !== "global" ? `, ${expr.scope}` : ""})`;
     case "where_pins":
       return `where_pins(${expr.mode}: ${expr.columns.join(", ")})`;
     default:

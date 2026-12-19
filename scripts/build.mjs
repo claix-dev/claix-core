@@ -11,7 +11,7 @@ await build({
   format: "esm",
   target: "node22",
   packages: "external",
-  sourcemap: true,
+  sourcemap: false,
   legalComments: "none",
 });
 chmodSync("dist/cli.js", 0o755);

@@ -3,7 +3,12 @@
 // string formatting, so NO_BACKSLASH_ESCAPES and other sql_mode settings cannot change
 // how a value is read. Array parameters expand to one placeholder per element.
 import { isIP } from "node:net";
-import mysql from "mysql2/promise";
+type MysqlDriver = typeof import("mysql2/promise");
+let mysqlDriver: MysqlDriver | null = null;
+async function mysql(): Promise<MysqlDriver> {
+  mysqlDriver ??= await import("mysql2/promise");
+  return mysqlDriver;
+}
 
 export type MysqlDial = {
   host: string;
@@ -113,7 +118,7 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
     : dial.ssl === "require"
     ? { rejectUnauthorized: false }
     : { rejectUnauthorized: true, ...(dial.ca ? { ca: dial.ca } : {}), ...(isIP(dial.host) ? {} : { servername: dial.host }) };
-  const conn = await mysql.createConnection({
+  const conn = await (await mysql()).createConnection({
     host: dial.address,
     port: dial.port,
     user: dial.username,

@@ -39,8 +39,17 @@ const SESSION_SET = new Set([
 export function analyzeSqlServer(sql: string, params: unknown[] = []): Analysis {
   const text = sql.trim().replace(/;+\s*$/u, "").trim();
   const first = head(text);
-  if ((first === "SELECT" || first === "WITH") && /\b(into|openrowset|openquery|opendatasource)\b/i.test(text)) {
+  if (/\b(openrowset|openquery|opendatasource|xp_cmdshell)\b/i.test(text)) {
+    deny("external_access_denied", "OPENROWSET, OPENQUERY, OPENDATASOURCE and xp_cmdshell leave the checked database. Guard denies them.");
+  }
+  if (/\b[A-Za-z_][\w]*\.[A-Za-z_][\w]*\.[A-Za-z_][\w]*\.[A-Za-z_][\w]*\b/.test(text)) {
+    deny("cross_database_denied", "SQL Server four-part linked-server names can leave this database. Guard denies them.");
+  }
+  if ((first === "SELECT" || first === "WITH") && /\binto\b/i.test(text)) {
     deny("select_into", "That read can create a table or leave the server. Guard denies it.");
+  }
+  if ((first === "SELECT" || first === "WITH") && /\btop\s+(\(\s*)?[^)]*\b(percent|ties)\b/i.test(text)) {
+    deny("unsupported_sql", "TOP PERCENT and TOP WITH TIES are not deterministic enough for Guard.");
   }
   if (first === "BULK") return { kind: "lock", action: "bulk_insert" };
   if (first === "DBCC") return { kind: "lock", action: "dbcc" };
@@ -49,5 +58,9 @@ export function analyzeSqlServer(sql: string, params: unknown[] = []): Analysis 
     if (SESSION_SET.has(second)) return { kind: "session" };
     if (["IDENTITY_INSERT", "ROWCOUNT", "CONTEXT_INFO"].includes(second)) return { kind: "lock", action: second.toLowerCase() };
   }
-  return analyzeMysql(sql, params, "sqlserver");
+  const analysis = analyzeMysql(sql, params, "mssql");
+  if ((first === "SELECT" || first === "WITH") && analysis.kind === "other" && /\btop\b/i.test(text) && !/\binto\b/i.test(text)) {
+    return { kind: "read" };
+  }
+  return analysis;
 }

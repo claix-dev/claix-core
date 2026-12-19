@@ -107,8 +107,8 @@ function tokenize(input: string): Tok[] {
     if ((ch === "-" && s[i + 1] === "-") || ch === "#" || (ch === "/" && s[i + 1] === "*")) {
       throw new GuardError("Comments are not allowed in the query. Remove them.");
     }
-    if (ch === "\\") {
-      throw new GuardError("Backslashes are not allowed in the query.");
+    if (ch === "\\" && s[i + 1] !== undefined && !/\s/.test(s[i + 1] ?? "")) {
+      // A backslash is a literal character in T-SQL text. Keep scanning.
     }
     if (ch === '"') {
       throw new GuardError("Use single quotes for text and brackets ([name]) for names. Double quotes are not allowed.");
@@ -120,7 +120,6 @@ function tokenize(input: string): Tok[] {
       i++;
       let closed = false;
       while (i < s.length) {
-        if (s[i] === "\\") throw new GuardError("Backslashes are not allowed inside text.");
         if (s[i] === "'" && s[i + 1] === "'") {
           i += 2;
           continue;

@@ -118,13 +118,36 @@ function tokenize(input: string): Tok[] {
       throw new GuardError("Backslashes are not allowed in the query.");
     }
     if (ch === '"') {
-      throw new GuardError("Use single quotes for text and backticks (`) for names. Double quotes are not allowed.");
+      i++;
+      let v = "";
+      let closed = false;
+      while (i < s.length) {
+        if (s[i] === '"' && s[i + 1] === '"') {
+          v += '"';
+          i += 2;
+          continue;
+        }
+        if (s[i] === '"') {
+          i++;
+          closed = true;
+          break;
+        }
+        v += s[i];
+        i++;
+      }
+      if (!closed) throw new GuardError("There is an unclosed quoted name.");
+      if (!v) throw new GuardError("There is an empty quoted name.");
+      tokens.push({ t: "id", v, quoted: true });
+      continue;
     }
     if (ch === "'") {
       i++;
       let closed = false;
       while (i < s.length) {
-        if (s[i] === "\\") throw new GuardError("Backslashes are not allowed inside text.");
+        if (s[i] === "\\") {
+          i += 2;
+          continue;
+        }
         if (s[i] === "'" && s[i + 1] === "'") {
           i += 2;
           continue;

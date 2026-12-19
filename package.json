@@ -1,6 +1,6 @@
 {
   "name": "@claix-dev/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-hosted SQL firewall for AI agents: Guard (write policy) first, Rollback (read-only restore scripts) second, Retrieve (scoped reads) third. YAML config, REST and MCP, Postgres, MySQL, MariaDB, SQL Server, and SQLite.",
   "license": "Apache-2.0",
   "mcpName": "io.github.claix-dev/claix-core",
@@ -33,7 +33,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "publishConfig": {
     "access": "public"

@@ -16,13 +16,20 @@ import {
   shouldPushRollback,
   shouldStoreRollback,
 } from "./rollback/webhook.ts";
+import { hashStatement, type ApprovalSnapshot } from "./approval.ts";
 import { dialectOf, explainDbError, withGuardSession } from "./session.ts";
+import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
 
 const MAX_SQL_CHARS = 200_000;
 const MAX_PARAMS = 5_000;
 export const CHECK_MAX_BODY_BYTES = 1_048_576;
 
-export type CheckRequest = { sql: string; params: unknown[] };
+export type CheckRequest = { sql: string; params: unknown[]; decisionId: string | null };
+
+export type GuardCallContext = {
+  tenant?: GuardTenantInput;
+  actorId?: string | null;
+};
 
 export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
   const sql = typeof raw.sql === "string" ? raw.sql : "";
@@ -33,7 +40,8 @@ export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
   }
   const params = (raw.params as unknown[] | undefined | null) ?? [];
   if (params.length > MAX_PARAMS) throw new HttpError(413, "too_many_params", `At most ${MAX_PARAMS} parameters.`);
-  return { sql, params };
+  const decisionId = typeof raw.decision_id === "string" && raw.decision_id.trim() ? raw.decision_id.trim() : null;
+  return { sql, params, decisionId };
 }
 
 export type CheckResponse = {
@@ -46,6 +54,7 @@ export type CheckResponse = {
   operation: string;
   table: string | null;
   affected_rows: number | null;
+  expected_row_count?: number | null;
   violations: Decision["violations"];
   rules_checked: number;
   latency_ms: number;
@@ -80,15 +89,54 @@ function denyRollback(result: Decision, code: string, reason: string): Decision 
   };
 }
 
-export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise<CheckResponse> {
+export async function checkSql(ctx: CoreContext, request: CheckRequest, call: GuardCallContext = {}): Promise<CheckResponse> {
   const started = Date.now();
   const decisionId = randomUUID();
   const rules = activeRules(ctx.config.guards);
   const target = ctx.target;
   const dialect = target ? dialectOf(target.settings.engine) : "postgres";
+  const tenant = resolveGuardTenant(ctx.config.tenantTemplate, call.tenant);
+  if (!tenant.ok) {
+    return {
+      allowed: false,
+      needs_approval: false,
+      verdict: "deny",
+      decision_id: decisionId,
+      code: tenant.code,
+      reason: tenant.reason,
+      operation: "unknown",
+      table: null,
+      affected_rows: null,
+      violations: [{ guard_id: null, guard_name: null, rule_id: null, rule_title: null, code: tenant.code, message: tenant.reason }],
+      rules_checked: 0,
+      latency_ms: Date.now() - started,
+    };
+  }
   const rollbackCfg = ctx.config.rollback;
   const rollbackRoot = resolveRollbackRoot(ctx.env.dataDir, rollbackCfg.dir);
   maybeAutoPrune(rollbackRoot, rollbackCfg);
+
+  let claimed: ApprovalSnapshot | null = null;
+  if (request.decisionId) {
+    claimed = ctx.approvals.take(request.decisionId);
+    if (!claimed) {
+      const reason = "That decision_id is unknown, expired, or already redeemed. Ask for a new approval.";
+      return {
+        allowed: false,
+        needs_approval: false,
+        verdict: "deny",
+        decision_id: decisionId,
+        code: "approval_unknown",
+        reason,
+        operation: "unknown",
+        table: null,
+        affected_rows: null,
+        violations: [{ guard_id: null, guard_name: null, rule_id: null, rule_title: null, code: "approval_unknown", message: reason }],
+        rules_checked: 0,
+        latency_ms: Date.now() - started,
+      };
+    }
+  }
 
   let result: Decision;
   try {
@@ -107,6 +155,10 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
       },
       recent: async (windowSeconds, sameTable, operation, table) => ctx.tracer.recentAllowed(windowSeconds, sameTable, operation, table),
       rollback: { decisionId, defaults: rollbackCfg },
+      tenant: tenant.scope,
+      actions: ctx.tracer.actions,
+      actorId: call.actorId ?? null,
+      tenantKey: tenant.tenantKey,
     });
   } catch (error) {
     const detail = error instanceof HttpError ? error.message : explainDbError(error);
@@ -204,6 +256,35 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
     }
   }
 
+  if (claimed) {
+    const snapshot = claimed;
+    if (snapshot.statementHash !== hashStatement(request.sql, request.params)) {
+      result = denyRollback(result, "approval_state_drift", "The statement or parameters changed since the approval was requested.");
+    } else if (result.allowed || result.needsApproval) {
+      const rowCount = result.rowCount ?? 0;
+      const pksHash = result.pksHash ?? null;
+      if (rowCount !== snapshot.rowCount || pksHash !== snapshot.pksHash) {
+        result = denyRollback(result, "approval_state_drift", "The rows this write would touch changed since the approval was requested.");
+      } else {
+        result = {
+          ...result,
+          allowed: true,
+          needsApproval: false,
+          code: "allowed",
+          reason: "The approved write still matches the rows that were reviewed.",
+          violations: [],
+        };
+      }
+    }
+  } else if (result.needsApproval) {
+    ctx.approvals.save(decisionId, {
+      statementHash: hashStatement(request.sql, request.params),
+      rowCount: result.rowCount ?? 0,
+      pksHash: result.pksHash ?? null,
+      createdAt: Date.now(),
+    });
+  }
+
   const latency = Date.now() - started;
   ctx.tracer.write({
     kind: "guard.check",
@@ -215,6 +296,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
     affected_rows: result.rowCount,
     rules_checked: result.rulesChecked,
     latency_ms: latency,
+    tenant: tenant.tenantKey,
+    actor: call.actorId ?? null,
+    sums: result.actionSums,
   }, decisionId);
   ctx.log.info("guard.decided", {
     allowed: result.allowed,
@@ -234,9 +318,11 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest): Promise
     operation: result.operation,
     table: result.table,
     affected_rows: result.rowCount,
+    ...(result.allowed ? { expected_row_count: result.rowCount ?? 0 } : {}),
     violations: result.violations,
     rules_checked: result.rulesChecked,
     latency_ms: latency,
     ...(rollbackMeta ? { rollback: rollbackMeta } : {}),
+    ...(result.cascadeTables?.length ? { cascade_tables: result.cascadeTables } : {}),
   };
 }

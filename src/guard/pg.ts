@@ -2,13 +2,18 @@
 // PostgreSQL server itself, so Guard sees exactly the statement the database will
 // run. Every node, operator and function must be on an allowlist. The rows the
 // statement touches are rebuilt as a SELECT AST and printed with the same library.
-import { PgParser } from "@supabase/pg-parser";
+import type { PgParser } from "@supabase/pg-parser";
 import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, MAX_INSERT_ROWS, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
 
 type Node = Record<string, unknown>;
 type Value = Node | "default" | "unknown";
 
+type ConflictUpdate = {
+  columns: string[];
+  sets: Map<string, Value>;
+  where: Node | null;
+};
 type InsertPlan = {
   kind: "insert";
   relation: Node;
@@ -16,6 +21,7 @@ type InsertPlan = {
   rows: Value[][] | null;
   select: Node | null;
   withClause: Node | null;
+  conflict: ConflictUpdate | null;
 };
 type UpdatePlan = {
   kind: "update";
@@ -92,9 +98,14 @@ const FUNCTIONS = new Set([
 ]);
 
 let parser: PgParser | null = null;
-function pg() {
-  parser ??= new PgParser();
-  return parser;
+let pending: Promise<PgParser> | null = null;
+async function pg(): Promise<PgParser> {
+  if (parser) return parser;
+  pending ??= import("@supabase/pg-parser").then(({ PgParser: Ctor }) => {
+    parser = new Ctor();
+    return parser;
+  });
+  return pending;
 }
 
 const isObj = (value: unknown): value is Node => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -121,7 +132,7 @@ function strings(list: unknown): string[] {
 const clone = <T>(value: T): T => structuredClone(value);
 
 export async function parsePg(sql: string): Promise<Node[]> {
-  const result = await pg().parse(sql) as { tree?: { stmts?: { stmt: Node }[] }; error?: { message?: string; position?: number } };
+  const result = await (await pg()).parse(sql) as { tree?: { stmts?: { stmt: Node }[] }; error?: { message?: string; position?: number } };
   if (result.error || !result.tree) {
     const at = typeof result.error?.position === "number" ? ` near position ${result.error.position}` : "";
     throw new Denied("parse_error", `PostgreSQL cannot parse this SQL${at}.`);
@@ -130,7 +141,7 @@ export async function parsePg(sql: string): Promise<Node[]> {
 }
 
 export async function deparse(statement: Node): Promise<string> {
-  const result = await pg().deparse({ version: TREE_VERSION, stmts: [{ stmt: statement }] } as never) as { sql?: string; error?: unknown };
+  const result = await (await pg()).deparse({ version: TREE_VERSION, stmts: [{ stmt: statement }] } as never) as { sql?: string; error?: unknown };
   if (typeof result.sql !== "string") throw new Denied("internal_error", "Guard could not build the check.");
   return result.sql;
 }
@@ -523,6 +534,50 @@ function classifyPg(tag: string, body: Node): Analysis | null {
   return null;
 }
 
+function parseConflictUpdate(conflict: Node): ConflictUpdate {
+  const infer = isObj(conflict.infer) ? conflict.infer as Node : null;
+  const columns = infer && Array.isArray(infer.indexElems)
+    ? infer.indexElems.flatMap((item) => {
+      const elem = inner(item, "IndexElem");
+      return elem && typeof elem.name === "string" && elem.name ? [elem.name] : [];
+    })
+    : [];
+  const sets = new Map<string, Value>();
+  for (const item of (conflict.targetList as unknown[]) ?? []) {
+    const res = inner(item, "ResTarget");
+    if (!res || typeof res.name !== "string") refuse("on_conflict_update_unverified", "Guard cannot read the ON CONFLICT DO UPDATE assignments.");
+    noIndirection(res, res.name);
+    sets.set(res.name, valueOf(res.val, new Set()));
+  }
+  return {
+    columns,
+    sets,
+    where: isObj(conflict.whereClause) ? conflict.whereClause as Node : null,
+  };
+}
+
+function rewriteConflictRefs(node: unknown, live: LiveTable, oldAlias: string, excludedAlias: string): unknown {
+  if (Array.isArray(node)) return node.map((item) => rewriteConflictRefs(item, live, oldAlias, excludedAlias));
+  if (!isObj(node)) return node;
+  const ref = inner(node, "ColumnRef");
+  if (ref) {
+    const fields = strings(ref.fields);
+    if (fields.length === 2 && fields[0].toLowerCase() === "excluded") {
+      return { ColumnRef: { fields: [str(excludedAlias), str(fields[1])] } };
+    }
+    if (fields.length === 1) return { ColumnRef: { fields: [str(oldAlias), str(fields[0])] } };
+    if (fields.length === 2 && (fields[0] === live.name || fields[0] === oldAlias)) {
+      return { ColumnRef: { fields: [str(oldAlias), str(fields[1])] } };
+    }
+    if (fields.length === 3 && fields[0] === live.schema && fields[1] === live.name) {
+      return { ColumnRef: { fields: [str(oldAlias), str(fields[2])] } };
+    }
+  }
+  const out: Node = {};
+  for (const [key, value] of Object.entries(node)) out[key] = rewriteConflictRefs(value, live, oldAlias, excludedAlias);
+  return out;
+}
+
 /** Reads the one statement and classifies it. DML comes back with a plan the row builder understands. */
 export async function analyzePg(sql: string, params: unknown[]): Promise<Analysis> {
   const statements = await parsePg(sql);
@@ -584,7 +639,15 @@ export async function analyzePg(sql: string, params: unknown[]): Promise<Analysi
       rows = [[]];
     }
     rest(["selectStmt", "onConflictClause", "returningList", "withClause"]);
-    const plan: InsertPlan = { kind: "insert", relation, cols, rows, select: source, withClause };
+    const plan: InsertPlan = {
+      kind: "insert",
+      relation,
+      cols,
+      rows,
+      select: source,
+      withClause,
+      conflict: conflict?.action === "ONCONFLICT_UPDATE" ? parseConflictUpdate(conflict) : null,
+    };
     return {
       kind: "dml",
       operation: "insert",
@@ -737,6 +800,111 @@ function emptyRows(params: unknown[], overrides: Partial<RowSet>): RowSet {
 /** Builds the SELECT over the rows this statement would write, with only the columns the rules read. */
 export async function buildPgRows(plan: PgPlan, live: LiveTable, needed: string[], params: unknown[]): Promise<RowSet> {
   return await referenceAllParams(await buildRows(plan, live, needed, params));
+}
+
+/**
+ * Rows an ON CONFLICT DO UPDATE would change: existing rows whose conflict key
+ * matches a VALUES row. INSERT ... SELECT and unnamed constraints fail closed.
+ */
+export async function buildPgConflictRows(plan: PgPlan, live: LiveTable, needed: string[], params: unknown[]): Promise<RowSet> {
+  if (plan.kind !== "insert" || !plan.conflict) {
+    throw new Denied("on_conflict_update_unverified", "This statement is not an ON CONFLICT DO UPDATE Guard can check.");
+  }
+  if (!plan.rows) {
+    throw new Denied("on_conflict_update_unverified", "INSERT ... SELECT ... ON CONFLICT DO UPDATE cannot be verified in preflight.");
+  }
+  if (plan.conflict.columns.length === 0) {
+    throw new Denied("on_conflict_update_unverified", "ON CONFLICT DO UPDATE needs a named column list so Guard can find the existing row.");
+  }
+  const order = plan.cols ?? live.columns.map((col) => col.name);
+  for (const name of plan.conflict.columns) {
+    if (!order.includes(name) && !live.columns.some((col) => col.name === name && col.isPrimaryKey)) {
+      throw new Denied("on_conflict_update_unverified", `ON CONFLICT column ${name} is not in the INSERT list, so Guard cannot match the existing row.`);
+    }
+    if (!order.includes(name)) {
+      throw new Denied("on_conflict_update_unverified", `ON CONFLICT column ${name} is not in the INSERT list, so Guard cannot match the existing row.`);
+    }
+  }
+  const oldAlias = "__claix_old";
+  const exAlias = "__claix_ex";
+  const proposedCols = order;
+  const valuesLists = [];
+  for (const row of plan.rows) {
+    if (plan.cols && row.length > 0 && row.length !== plan.cols.length) {
+      throw new Denied("insert_arity", "Each VALUES row must carry one value per listed column.");
+    }
+    const items: unknown[] = [];
+    for (let i = 0; i < proposedCols.length; i += 1) {
+      const raw = i < row.length ? row[i] : null;
+      const col = liveColumn(live, proposedCols[i]);
+      if (raw === null || raw === "default" || raw === "unknown") items.push(await nullOf(col));
+      else items.push(await cast(raw, col));
+    }
+    valuesLists.push({ List: { items } });
+  }
+  const values: Node = { valuesLists, op: "SETOP_NONE", limitOption: "LIMIT_OPTION_DEFAULT" };
+  const cols = needed.map((name) => liveColumn(live, name));
+  const index = new Map(needed.map((name, i) => [name, i]));
+  const unknown = new Set<string>();
+  const list: unknown[] = [];
+  for (let i = 0; i < cols.length; i += 1) {
+    const col = cols[i];
+    list.push(target(`o_${i}`, columnRef(oldAlias, col.name)));
+    const assigned = plan.conflict.sets.get(col.name);
+    if (assigned === "default" || assigned === "unknown" || (col.generated && plan.conflict.sets.size > 0)) {
+      list.push(target(`n_${i}`, await nullOf(col)), target(`u_${i}`, boolConst(true)));
+      unknown.add(col.name);
+    } else if (assigned) {
+      list.push(target(`n_${i}`, await cast(rewriteConflictRefs(assigned, live, oldAlias, exAlias), col)));
+    } else {
+      list.push(target(`n_${i}`, columnRef(oldAlias, col.name)));
+    }
+  }
+  if (list.length === 0) list.push(target("__claix_x", boolConst(true)));
+  const joinOn = plan.conflict.columns.map((name) => ({
+    A_Expr: {
+      kind: "AEXPR_OP",
+      name: [str("=")],
+      lexpr: columnRef(oldAlias, name),
+      rexpr: columnRef(exAlias, name),
+    },
+  }));
+  const where = joinOn.length === 1 ? joinOn[0] : { BoolExpr: { boolop: "AND_EXPR", args: joinOn } };
+  const conflictWhere = plan.conflict.where
+    ? rewriteConflictRefs(plan.conflict.where, live, oldAlias, exAlias)
+    : null;
+  const relation = clone(plan.relation);
+  relation.schemaname = live.schema;
+  relation.relname = live.name;
+  relation.alias = { aliasname: oldAlias };
+  const select: Node = {
+    targetList: list,
+    fromClause: [{
+      JoinExpr: {
+        jointype: "JOIN_INNER",
+        larg: { RangeVar: relation },
+        rarg: {
+          RangeSubselect: {
+            subquery: { SelectStmt: values },
+            alias: { aliasname: exAlias, colnames: proposedCols.map(str) },
+          },
+        },
+        quals: where,
+      },
+    }],
+    op: "SETOP_NONE",
+    limitOption: "LIMIT_OPTION_DEFAULT",
+  };
+  if (conflictWhere) select.whereClause = conflictWhere;
+  if (plan.withClause) select.withClause = clone(plan.withClause);
+  return await referenceAllParams(emptyRows(params, {
+    sql: await deparse({ SelectStmt: select }),
+    index,
+    hasNew: true,
+    hasOld: true,
+    unknown,
+    setColumns: new Set(plan.conflict.sets.keys()),
+  }));
 }
 
 /**

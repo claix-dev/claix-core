@@ -4,27 +4,16 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs, parseEnv } from "node:util";
-import { serve } from "@hono/node-server";
 import { ConfigError, defaultSchemaFor, loadConfig } from "./config/index.ts";
 import { createContext, createLogger } from "./context.ts";
 import { EnvError, readEnv } from "./env.ts";
-import {
-  clearRollbacks,
-  formatRollbackTable,
-  findRollback,
-  listRollbacks,
-  maybeAutoPrune,
-  pruneRollbacks,
-  readRollbackSql,
-  removeRollback,
-  resolveRollbackRoot,
-} from "./guard/rollback/store.ts";
-import { validateGuards } from "./guard/validate.ts";
-import { validateRoutes } from "./retrieve/validate.ts";
-import { serveMcpStdio } from "./mcp.ts";
-import { createApp } from "./server.ts";
+import { maybeVersionCheck } from "./telemetry/version-check.ts";
 import { Tracer } from "./trace.ts";
 import { VERSION } from "./version.ts";
+
+async function rollbackStore() {
+  return import("./guard/rollback/store.ts");
+}
 
 const HELP = `claix ${VERSION}: controlled database access for AI agents
 
@@ -160,6 +149,10 @@ async function validate() {
     return;
   }
   const target = { settings: env.db, policy: env.ssrf };
+  const [{ validateRoutes }, { validateGuards }] = await Promise.all([
+    import("./retrieve/validate.ts"),
+    import("./guard/validate.ts"),
+  ]);
   const lines = [
     ...(await validateRoutes(target, config.routes)).map((report) => ({ label: `route ${report.route}`, ...report })),
     ...(await validateGuards(target, config.guards)).map((report) => ({ label: `rule ${report.rule}`, ...report })),
@@ -177,14 +170,15 @@ async function validate() {
   process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${where}\n`);
 }
 
-function rollbackRootFromConfig() {
+async function rollbackRootFromConfig() {
+  const store = await rollbackStore();
   const { env, config } = boot();
-  const root = resolveRollbackRoot(env.dataDir, config.rollback.dir);
-  maybeAutoPrune(root, config.rollback);
-  return { root, config };
+  const root = store.resolveRollbackRoot(env.dataDir, config.rollback.dir);
+  store.maybeAutoPrune(root, config.rollback);
+  return { root, config, store };
 }
 
-function rollbackCommand(cwd: string, argv: string[]) {
+async function rollbackCommand(cwd: string, argv: string[]) {
   const action = argv[0];
   if (!action || action === "help" || action === "--help" || action === "-h") {
     process.stdout.write(`Usage:
@@ -196,7 +190,7 @@ function rollbackCommand(cwd: string, argv: string[]) {
 `);
     return;
   }
-  const { root, config } = rollbackRootFromConfig();
+  const { root, config, store } = await rollbackRootFromConfig();
   if (action === "list") {
     const args = parseArgs({
       args: argv.slice(1),
@@ -208,22 +202,22 @@ function rollbackCommand(cwd: string, argv: string[]) {
     });
     const last = args.values.last ? Number(args.values.last) : 50;
     if (!Number.isFinite(last) || last < 1) fatal("invalid --last", ["expected a positive integer"]);
-    process.stdout.write(formatRollbackTable(listRollbacks(root, { table: args.values.table, last })) + "\n");
+    process.stdout.write(store.formatRollbackTable(store.listRollbacks(root, { table: args.values.table, last })) + "\n");
     return;
   }
   if (action === "show") {
     const id = argv[1];
     if (!id) fatal("missing id", ["usage: claix rollback show <id>"]);
-    const record = findRollback(root, id);
+    const record = store.findRollback(root, id);
     if (!record) fatal("not found", [`no rollback matches "${id}"`]);
-    const sql = readRollbackSql(root, record);
+    const sql = store.readRollbackSql(root, record);
     process.stdout.write(sql.endsWith("\n") ? sql : `${sql}\n`);
     return;
   }
   if (action === "rm") {
     const id = argv[1];
     if (!id) fatal("missing id", ["usage: claix rollback rm <id>"]);
-    if (!removeRollback(root, id)) fatal("not found", [`no rollback matches "${id}"`]);
+    if (!store.removeRollback(root, id)) fatal("not found", [`no rollback matches "${id}"`]);
     process.stdout.write(`removed ${id}\n`);
     return;
   }
@@ -237,24 +231,28 @@ function rollbackCommand(cwd: string, argv: string[]) {
     });
     const olderThan = args.values["older-than"];
     if (!olderThan) fatal("missing --older-than", ["example: claix rollback prune --older-than 1d"]);
-    const removed = pruneRollbacks(root, { olderThan, maxStorageMb: config.rollback.maxStorageMb });
+    const removed = store.pruneRollbacks(root, { olderThan, maxStorageMb: config.rollback.maxStorageMb });
     process.stdout.write(`pruned ${removed} rollback(s)\n`);
     return;
   }
   if (action === "clear") {
-    const removed = clearRollbacks(root);
+    const removed = store.clearRollbacks(root);
     process.stdout.write(`cleared ${removed} rollback(s)\n`);
     return;
   }
   fatal(`unknown rollback action "${action}"`, ["see: claix rollback help"]);
 }
 
-function start() {
+async function start() {
+  maybeVersionCheck("serve");
   const { env, config } = boot();
   const log = createLogger(env.logLevel);
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const ctx = createContext(env, config, tracer, log);
-  maybeAutoPrune(resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
+  const store = await rollbackStore();
+  store.maybeAutoPrune(store.resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
+  const { createApp } = await import("./server.ts");
+  const { serve } = await import("@hono/node-server");
   const app = createApp(ctx);
   const server = serve({ fetch: app.fetch, hostname: env.bind, port: env.port }, (info) => {
     log.info("server.listening", {
@@ -278,7 +276,8 @@ function start() {
 
 /** stdio MCP: the client owns the process, so there is no HTTP key to check and stdout is the protocol.
  * A cold start (no database, no YAML) still answers initialize and tools/list. */
-function startMcp() {
+async function startMcp() {
+  maybeVersionCheck("mcp");
   if (!process.env.CLAIX_API_KEY || process.env.CLAIX_API_KEY.trim().length < 16) {
     process.env.CLAIX_API_KEY = `stdio-${randomBytes(16).toString("hex")}`;
   }
@@ -297,7 +296,9 @@ function startMcp() {
   const { env, config } = booted;
   const log = createLogger(env.logLevel, (line) => process.stderr.write(line + "\n"));
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
-  maybeAutoPrune(resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
+  const store = await rollbackStore();
+  store.maybeAutoPrune(store.resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
+  const { serveMcpStdio } = await import("./mcp.ts");
   serveMcpStdio(createContext(env, config, tracer, log));
 }
 
@@ -309,9 +310,12 @@ async function main(argv: string[]) {
   if (command === "init") return init(cwd);
   loadDotEnv(cwd);
   if (command === "serve") return start();
-  if (command === "mcp") return startMcp();
+  if (command === "mcp") {
+    if (argv[1] === "help" || argv[1] === "--help" || argv[1] === "-h") return void process.stdout.write(HELP + "\n");
+    return startMcp();
+  }
   if (command === "validate") return await validate();
-  if (command === "rollback") return rollbackCommand(cwd, argv.slice(1));
+  if (command === "rollback") return await rollbackCommand(cwd, argv.slice(1));
   process.stderr.write(`Unknown command "${command}".\n\n${HELP}\n`);
   process.exit(2);
 }

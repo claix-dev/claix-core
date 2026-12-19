@@ -1,4 +1,7 @@
 # syntax=docker/dockerfile:1
+# Multi-stage image for linux/amd64 and linux/arm64. Runtime stays on Node 22 Alpine
+# as the unprivileged `node` user. WASM and node:sqlite ship with the official image.
+
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -6,12 +9,16 @@ RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY scripts ./scripts
 COPY src ./src
-RUN npm run build && npm prune --omit=dev
+RUN npm run build \
+  && npm prune --omit=dev \
+  && npm cache clean --force \
+  && rm -rf /root/.npm /tmp/*
 
 FROM node:22-alpine
 LABEL org.opencontainers.image.source="https://github.com/claix-dev/claix-core" \
       org.opencontainers.image.description="Claix Core: controlled database access for AI agents" \
       org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.title="claix-core" \
       io.modelcontextprotocol.server.name="io.github.claix-dev/claix-core"
 ENV NODE_ENV=production \
     CLAIX_BIND=0.0.0.0 \
@@ -22,7 +29,7 @@ WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json LICENSE ./
-RUN mkdir -p /claix /data && chown node:node /data
+RUN mkdir -p /claix /data && chown node:node /data /claix
 USER node
 VOLUME ["/data"]
 EXPOSE 8787

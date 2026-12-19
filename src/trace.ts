@@ -2,6 +2,7 @@
 // text, row payloads, prompts or keys. Writes are best effort and never fail a request.
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
+import { MemoryActionWindowStore, type ActionWindowStore } from "./guard/action-window.ts";
 
 export type TraceEvent =
   | {
@@ -14,6 +15,9 @@ export type TraceEvent =
     affected_rows: number | null;
     rules_checked: number;
     latency_ms: number;
+    tenant?: string | null;
+    actor?: string | null;
+    sums?: Record<string, number>;
   }
   | {
     kind: "retrieve";
@@ -37,10 +41,11 @@ const MAX_KEPT = 50_000;
 
 export class Tracer {
   private file: string | null;
-  private readonly allowedWrites: { at: number; operation: string; table: string | null }[] = [];
+  readonly actions: ActionWindowStore;
   private readonly answered: { at: number; agent: string; count: number }[] = [];
 
-  constructor(dataDir: string, enabled: boolean, private readonly log: (message: string) => void) {
+  constructor(dataDir: string, enabled: boolean, private readonly log: (message: string) => void, actions?: ActionWindowStore) {
+    this.actions = actions ?? new MemoryActionWindowStore();
     this.file = enabled ? path.join(dataDir, "traces.jsonl") : null;
     if (!this.file) return;
     try {
@@ -81,7 +86,17 @@ export class Tracer {
   }
 
   private remember(event: TraceEvent, at: number) {
-    if (event.kind === "guard.check" && event.allowed) this.allowedWrites.push({ at, operation: event.operation, table: event.table });
+    if (event.kind === "guard.check" && event.allowed) {
+      this.actions.record({
+        at,
+        operation: event.operation,
+        table: event.table,
+        rows: event.affected_rows ?? 0,
+        sums: event.sums ?? {},
+        tenant: event.tenant ?? null,
+        actor: event.actor ?? null,
+      });
+    }
     if (event.kind === "retrieve" && event.answered > 0) this.answered.push({ at, agent: event.agent, count: event.answered });
   }
 
@@ -101,8 +116,7 @@ export class Tracer {
 
   /** Allowed writes of this operation in the window, for the recent_actions rule node. */
   recentAllowed(windowSeconds: number, sameTable: boolean, operation: string, table: string): number {
-    const since = Date.now() - windowSeconds * 1000;
-    return this.allowedWrites.filter((item) => item.at >= since && item.operation === operation && (!sameTable || item.table === table)).length;
+    return this.actions.count({ windowSeconds, sameTable, operation, table, scope: "global" });
   }
 
   /** Answered questions of an agent since a moment, for call_limit. */
@@ -111,7 +125,7 @@ export class Tracer {
   }
 
   private prune() {
-    for (const list of [this.allowedWrites, this.answered] as { at: number }[][]) {
+    for (const list of [this.answered] as { at: number }[][]) {
       if (list.length < MAX_KEPT) continue;
       const cutoff = Date.now() - KEEP_MS;
       const keep = list.filter((item) => item.at >= cutoff).slice(-MAX_KEPT / 2);

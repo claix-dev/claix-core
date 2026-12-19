@@ -1,11 +1,10 @@
 // The customer database. One configured connection, dialed under the SSRF policy,
 // always inside a read-only transaction. Claix never stores anything here.
 import { lookup } from "node:dns/promises";
-import postgres from "postgres";
 import type { DbSettings, ServerSettings } from "../env.ts";
-import { closeMysql, limitStatementTime, type MysqlConnection, openMysql } from "./mysql.ts";
-import { closeSqlite, openSqliteFile, type SqliteConnection } from "./sqlite.ts";
-import { closeSqlServer, limitStatementTime as limitSqlServer, openSqlServer, type SqlServerConnection } from "./sqlserver.ts";
+import type { MysqlConnection } from "./mysql.ts";
+import type { SqliteConnection } from "./sqlite.ts";
+import type { SqlServerConnection } from "./sqlserver.ts";
 import { chooseAddressFor, isHostnameAllowed, isIpLiteral, isLocalHost, type SsrfPolicy } from "./net.ts";
 
 const DNS_TIMEOUT_MS = 3_000;
@@ -64,7 +63,7 @@ export function withBudget<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function pgSsl(settings: ServerSettings): postgres.Options<Record<string, never>>["ssl"] {
+function pgSsl(settings: ServerSettings): false | { rejectUnauthorized: boolean; servername?: string; ca?: string } {
   if (settings.ssl === "disable") return false;
   const servername = isIpLiteral(settings.host) ? undefined : settings.host;
   if (settings.ssl === "require") return { rejectUnauthorized: false, ...(servername ? { servername } : {}) };
@@ -86,6 +85,7 @@ export async function withPostgres<T>(target: Target, options: PgSessionOptions,
   if (target.settings.engine !== "postgres") fail("host_not_allowed");
   const address = await resolveAddress(target);
   const settings = target.settings;
+  const postgres = (await import("postgres")).default;
   const client = postgres({
     host: address,
     port: settings.port,
@@ -129,7 +129,8 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
   let conn: MysqlConnection | null = null;
   try {
     return await withBudget((async () => {
-      conn = await openMysql({
+      const mysql = await import("./mysql.ts");
+      conn = await mysql.openMysql({
         host: settings.host,
         address,
         port: settings.port,
@@ -140,7 +141,7 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
         ca: settings.ca,
       });
       const db = conn;
-      await limitStatementTime(db, options.statementTimeoutMs);
+      await mysql.limitStatementTime(db, options.statementTimeoutMs);
       for (const statement of options.setup) await db.query(statement);
       await db.query("start transaction read only");
       const result = await work(db);
@@ -148,7 +149,7 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
       return result;
     })(), options.budgetMs);
   } finally {
-    closeMysql(conn);
+    if (conn) (await import("./mysql.ts")).closeMysql(conn);
   }
 }
 
@@ -171,7 +172,8 @@ export async function withSqlServer<T>(target: Target, budgetMs: number, work: (
   let conn: SqlServerConnection | null = null;
   try {
     return await withBudget((async () => {
-      conn = await openSqlServer({
+      const sqlserver = await import("./sqlserver.ts");
+      conn = await sqlserver.openSqlServer({
         host: settings.host,
         address,
         port: settings.port,
@@ -182,7 +184,7 @@ export async function withSqlServer<T>(target: Target, budgetMs: number, work: (
         ca: settings.ca,
         resolveHost: (host) => resolveAddress({ ...target, settings: { ...settings, host } }),
       });
-      await limitSqlServer(conn);
+      await sqlserver.limitStatementTime(conn);
       return await work(conn);
     })(), budgetMs);
   } catch (error) {
@@ -190,17 +192,18 @@ export async function withSqlServer<T>(target: Target, budgetMs: number, work: (
     if (mapped) fail(mapped);
     throw error;
   } finally {
-    closeSqlServer(conn);
+    if (conn) (await import("./sqlserver.ts")).closeSqlServer(conn);
   }
 }
 
 /** The configured SQLite file, opened read-only for one call. */
 export async function withSqlite<T>(target: Target, work: (conn: SqliteConnection) => Promise<T>): Promise<T> {
   if (target.settings.engine !== "sqlite") fail("host_not_allowed");
-  const conn = openSqliteFile(target.settings.path);
+  const sqlite = await import("./sqlite.ts");
+  const conn = sqlite.openSqliteFile(target.settings.path);
   try {
     return await work(conn);
   } finally {
-    closeSqlite(conn);
+    sqlite.closeSqlite(conn);
   }
 }

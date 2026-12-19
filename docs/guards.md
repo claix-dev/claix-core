@@ -30,7 +30,8 @@ rules:
 | Logic | `and`, `or`, `not` |
 | `changed`, `written` | Update: column modified or set |
 | `exists`, `count`, `agg` | Related rows |
-| `row_count`, `batch`, `recent_actions` | Batch size and rate |
+| `row_count`, `batch`, `recent_actions` | Batch size and rate. `recent_actions` accepts optional `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. |
+| `allow_cascade`, `allow_triggers` | Opt in to inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers. Default is deny. |
 
 Unqualified tables resolve to `public` (Postgres), `dbo` (SQL Server), `main` (SQLite), or `CLAIX_DB_NAME` (MySQL/MariaDB). Set `CLAIX_DB_SCHEMA` to use another schema, such as `sales` or `app`. `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.
 
@@ -86,6 +87,7 @@ Every action on every target must be covered. `TRUNCATE` on a table that has a `
 | --- | --- |
 | `allow` | A permission covers the statement. Your code may run it. |
 | `deny` | It does not. `code` is `not_permitted`, `no_guards`, `rule_denied`, or a parse/shape code. |
-| `needs_approval` | A permission covers it and asks for a person. `allowed` is false until that person acts. |
+| `needs_approval` | A permission covers it and asks for a person. `allowed` is false until that person acts. Re-check with the same `decision_id` before running it. If the affected rows changed, the verdict is `approval_state_drift`. |
+| `expected_row_count` | On `allow`, the row count the write must affect. Your executor can `ROLLBACK` when the live count differs. |
 
-Claix does not execute the statement and does not approve it for you. The caller does.
+Claix does not execute the statement and does not approve it for you. The caller does. Tenant headers `x-claix-tenant-conf` / `x-claix-tenant-vars` (and optional `claix/tenant.yaml`) bind Guard DML to the same out-of-band tenant as Retrieve. `x-claix-actor-id` scopes `recent_actions` when a rule asks for `scope: actor`.

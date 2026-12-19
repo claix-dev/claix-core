@@ -111,7 +111,14 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
         : tenantFromStdioEnv();
       result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenant);
     } else if (name === GUARD_TOOL) {
-      result = await checkSql(ctx, parseCheckRequest(input)) as Record<string, unknown>;
+      if ("tenant_conf" in input || "tenant_vars" in input) {
+        throw new HttpError(
+          400,
+          "tenant_conf_not_in_tool_args",
+          "Do not pass tenant_conf or tenant_vars in MCP tool arguments. Use headers x-claix-tenant-conf / x-claix-tenant-vars (or CLAIX_TENANT_CONF / CLAIX_TENANT_VARS for stdio).",
+        );
+      }
+      result = await checkSql(ctx, parseCheckRequest(input), { tenant: tenantHeaders }) as Record<string, unknown>;
     } else {
       return null;
     }

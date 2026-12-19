@@ -12,8 +12,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { loadNodeSqlite } from "../../sqlite-load.ts";
+
+type DatabaseSync = import("node:sqlite").DatabaseSync;
+function openSqliteIndex(file: string): DatabaseSync {
+  const { DatabaseSync } = loadNodeSqlite();
+  return new DatabaseSync(file);
+}
 import type { RollbackArtifact } from "./types.ts";
 import { DEFAULT_WEBHOOK, type RollbackWebhookConfig } from "./webhook.ts";
 
@@ -65,7 +71,7 @@ let lastPruneAt = 0;
 
 function openIndex(root: string): DatabaseSync {
   mkdirSync(root, { recursive: true });
-  const db = new DatabaseSync(path.join(root, "index.sqlite"));
+  const db = openSqliteIndex(path.join(root, "index.sqlite"));
   db.exec(SCHEMA);
   return db;
 }

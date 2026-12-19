@@ -3,7 +3,13 @@
 // read-only and query() only prepares a SELECT or WITH.
 
 import { closeSync, openSync, readSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { loadNodeSqlite } from "../sqlite-load.ts";
+
+type DatabaseSync = import("node:sqlite").DatabaseSync;
+function DatabaseSync(path: string, options?: ConstructorParameters<typeof import("node:sqlite").DatabaseSync>[1]) {
+  const { DatabaseSync: Ctor } = loadNodeSqlite();
+  return new Ctor(path, options);
+}
 
 const SQLITE_HEADER = "SQLite format 3";
 
@@ -60,7 +66,7 @@ export function openSqliteFile(filePath: string): SqliteConnection {
   if (!isSqliteFile(filePath)) throw withCode(new Error("header"), "NOT_SQLITE");
   let db: DatabaseSync | null = null;
   try {
-    db = new DatabaseSync(filePath, { readOnly: true, timeout: 2_000 });
+    db = DatabaseSync(filePath, { readOnly: true, timeout: 2_000 });
     db.exec("PRAGMA query_only = ON");
     try {
       db.exec("CREATE TABLE claix_write_probe(id integer)");

@@ -42,6 +42,8 @@ const ruleSchema = z.object({
   }).strict().optional(),
   source_text: z.string().max(1000).nullable().optional(),
   enabled: z.boolean().optional(),
+  allow_cascade: z.boolean().optional(),
+  allow_triggers: z.boolean().optional(),
 }).strict();
 
 const guardSchema = z.object({
@@ -100,6 +102,8 @@ export function completeRule(
     needs_approval_message: raw.needs_approval_message ?? null,
     examples: { denied: raw.examples?.denied ?? [], allowed: raw.examples?.allowed ?? [] },
     source_text: raw.source_text ?? null,
+    allow_cascade: raw.allow_cascade === true,
+    allow_triggers: raw.allow_triggers === true,
   };
 }
 

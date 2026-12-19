@@ -5,15 +5,20 @@
 import { checkPolicyRule, type Expr, type GuardOperation, type PolicyRule, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
 import { actionCovered, type StatementOperation, type StructuralOperation } from "./statements.ts";
 import { checkQuery, type CompileCtx, type CompiledRule, compileRule, Unsupported } from "./compile.ts";
-import { analyzeMysql, buildMysqlRows, type MysqlPlan } from "./mysql.ts";
-import { analyzePg, buildPgRows, type PgPlan } from "./pg.ts";
+import { analyzeMysql, buildMysqlConflictRows, buildMysqlRows, type MysqlPlan } from "./mysql.ts";
+import { analyzePg, buildPgConflictRows, buildPgRows, type PgPlan } from "./pg.ts";
 import { prepareRollback } from "./rollback/prepare.ts";
 import type { RollbackDefaults } from "./rollback/store.ts";
 import type { RollbackPreparation } from "./rollback/types.ts";
 import { analyzeSqlServer } from "./sqlserver.ts";
 import { analyzeSqlite } from "./sqlite.ts";
 import type { Session } from "./session.ts";
+import { readPksHash } from "./approval.ts";
+import { readSideEffects, riskyFkAction } from "./side-effects.ts";
+import { denyTenantMismatch, tenantColumns } from "./tenant.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
+import type { CompiledScope } from "../retrieve/scope-rewrite.ts";
+import type { ActionScope, ActionWindowStore } from "./action-window.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -49,6 +54,9 @@ export type Decision = {
   violations: Violation[];
   rulesChecked: number;
   rollback?: RollbackPreparation;
+  cascadeTables?: string[];
+  pksHash?: string | null;
+  actionSums?: Record<string, number>;
 };
 
 export type CheckInput = {
@@ -62,9 +70,14 @@ export type CheckInput = {
   unmatched: "allow" | "deny";
   now: string;
   open: <T>(work: (session: Session) => Promise<T>) => Promise<T>;
-  recent: (windowSeconds: number, sameTable: boolean, operation: GuardOperation, table: string) => Promise<number>;
+  recent: (windowSeconds: number, sameTable: boolean, operation: GuardOperation, table: string, scope?: ActionScope) => Promise<number>;
+  actions?: ActionWindowStore;
+  actorId?: string | null;
+  tenantKey?: string | null;
   /** When set, allowed writes capture reverse SQL under the given decision id. */
   rollback?: { decisionId: string; defaults: RollbackDefaults };
+  /** Compiled tenant scope from x-claix-tenant-conf / x-claix-tenant-vars. Null means no tenant filter. */
+  tenant?: CompiledScope | null;
 };
 
 const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
@@ -165,12 +178,140 @@ function orAll(exprs: Expr[]): Expr {
   return { op: "or", args: [orAll(exprs.slice(0, mid)), orAll(exprs.slice(mid))] };
 }
 
-function recentKeys(expr: Expr): { window: number; same: boolean }[] {
-  const keys: { window: number; same: boolean }[] = [];
+type RecentKey = {
+  window: number;
+  same: boolean;
+  scope: ActionScope;
+  maxRows?: number;
+  maxSum?: { column: string; mode: "new" | "abs_delta"; limit: number };
+};
+
+function recentKeys(expr: Expr): RecentKey[] {
+  const keys: RecentKey[] = [];
   visit(expr, (node) => {
-    if (node.op === "recent_actions") keys.push({ window: Number(node.window_seconds), same: node.same_table === true });
+    if (node.op !== "recent_actions") return;
+    const scope = node.scope === "tenant" || node.scope === "actor" ? node.scope : "global";
+    const maxSum = node.max_sum && typeof node.max_sum === "object"
+      ? node.max_sum as RecentKey["maxSum"]
+      : undefined;
+    keys.push({
+      window: Number(node.window_seconds),
+      same: node.same_table === true,
+      scope,
+      maxRows: typeof node.max_rows === "number" ? node.max_rows : undefined,
+      maxSum,
+    });
   });
   return keys;
+}
+
+function recentId(key: RecentKey) {
+  return `${key.window}:${key.same}:${key.scope}`;
+}
+
+function collectRecent(rules: StoredRule[]): RecentKey[] {
+  const keys: RecentKey[] = [];
+  for (const rule of rules) {
+    keys.push(...recentKeys(rule.rule.deny_when));
+    if (rule.rule.needs_approval_when) keys.push(...recentKeys(rule.rule.needs_approval_when));
+  }
+  return keys;
+}
+
+async function loadRecent(input: CheckInput, keys: RecentKey[], operation: GuardOperation, table: string): Promise<Map<string, number> | Decision> {
+  for (const key of keys) {
+    if (key.scope === "actor" && !input.actorId) {
+      const reason = "A rule scopes recent_actions to the actor, but x-claix-actor-id is missing. Guard denies the write.";
+      return decision(false, "missing_actor", reason, { operation, table, violations: [statementViolation("missing_actor", reason)] });
+    }
+    if (key.scope === "tenant" && !input.tenantKey) {
+      const reason = "A rule scopes recent_actions to the tenant, but tenant headers are missing. Guard denies the write.";
+      return decision(false, "missing_tenant", reason, { operation, table, violations: [statementViolation("missing_tenant", reason)] });
+    }
+  }
+  const recent = new Map<string, number>();
+  for (const key of keys) {
+    const id = recentId(key);
+    if (recent.has(id)) continue;
+    if (input.actions) {
+      recent.set(id, input.actions.count({
+        windowSeconds: key.window,
+        sameTable: key.same,
+        operation,
+        table,
+        scope: key.scope,
+        tenant: input.tenantKey,
+        actor: input.actorId,
+      }));
+    } else {
+      recent.set(id, await input.recent(key.window, key.same, operation, table, key.scope));
+    }
+  }
+  return recent;
+}
+
+async function batchSum(
+  session: Session,
+  dialect: Dialect,
+  rows: RowSet,
+  column: string,
+  mode: "new" | "abs_delta",
+  operation: GuardOperation,
+): Promise<number | null> {
+  const i = rows.index.get(column);
+  if (i === undefined) return null;
+  if (rows.unknown.has(column)) return null;
+  const expr = mode === "abs_delta" && operation !== "insert" && rows.hasOld
+    ? `ABS(n_${i} - o_${i})`
+    : `ABS(n_${i})`;
+  const cte = dialect === "postgres" ? `__claix_rows AS MATERIALIZED` : `__claix_rows AS`;
+  const result = await session.run(`WITH ${cte} (${rows.sql}) SELECT COALESCE(SUM(${expr}), 0) AS total FROM __claix_rows`, rows.params);
+  return Number(result.total ?? 0);
+}
+
+async function enforceCaps(
+  input: CheckInput,
+  session: Session,
+  dialect: Dialect,
+  rows: RowSet,
+  keys: RecentKey[],
+  operation: GuardOperation,
+  table: string,
+  rowCount: number,
+): Promise<{ denial: Decision | null; sums: Record<string, number> }> {
+  const sums: Record<string, number> = {};
+  for (const key of keys) {
+    const query = {
+      windowSeconds: key.window,
+      sameTable: key.same,
+      operation,
+      table,
+      scope: key.scope,
+      tenant: input.tenantKey,
+      actor: input.actorId,
+    };
+    if (key.maxRows !== undefined) {
+      const used = input.actions ? input.actions.sumRows(query) : 0;
+      if (used + rowCount > key.maxRows) {
+        const reason = `This write would exceed max_rows ${key.maxRows} in the last ${key.window} seconds.`;
+        return { denial: decision(false, "recent_rows_exceeded", reason, { operation, table, rowCount, violations: [statementViolation("recent_rows_exceeded", reason)] }), sums };
+      }
+    }
+    if (key.maxSum) {
+      const current = await batchSum(session, dialect, rows, key.maxSum.column, key.maxSum.mode, operation);
+      if (current === null) {
+        const reason = `Guard cannot compute max_sum on ${key.maxSum.column} before the write runs.`;
+        return { denial: decision(false, "recent_sum_unverified", reason, { operation, table, rowCount, violations: [statementViolation("recent_sum_unverified", reason)] }), sums };
+      }
+      sums[key.maxSum.column] = current;
+      const used = input.actions ? input.actions.sumColumn(query, key.maxSum.column) : 0;
+      if (used + current > key.maxSum.limit) {
+        const reason = `This write would exceed max_sum ${key.maxSum.limit} on ${key.maxSum.column} in the last ${key.window} seconds.`;
+        return { denial: decision(false, "recent_sum_exceeded", reason, { operation, table, rowCount, violations: [statementViolation("recent_sum_exceeded", reason)] }), sums };
+      }
+    }
+  }
+  return { denial: null, sums };
 }
 
 function decideStructural(
@@ -334,15 +475,35 @@ export async function check(input: CheckInput): Promise<Decision> {
       return notPermitted({ operation: "insert", table: target.schema ? `${target.schema}.${target.name}` : target.name });
     }
   }
-  const candidates = rules.filter((rule) => watches(rule, operation, target));
-  const crossOps = (analysis.conflictUpdate ? rules.filter((rule) => watches(rule, "update", target)) : [])
-    .concat(analysis.replace ? rules.filter((rule) => watches(rule, "delete", target)) : []);
+  const replacePermit = analysis.replace && rules.some((rule) =>
+    rule.operation === "merge_replace" && rule.rule.effect === "allow" &&
+    actionCovered(rule.rule.actions, "merge_replace", "replace") && watches(rule, "merge_replace", target)
+  );
+  const candidates = rules.filter((rule) => watches(rule, operation, target) || (replacePermit && rule.operation === "insert" && watches(rule, "insert", target)));
+  const updateOnConflict = analysis.conflictUpdate ? rules.filter((rule) => watches(rule, "update", target)) : [];
+  const crossOps = analysis.replace ? rules.filter((rule) => watches(rule, "delete", target)) : [];
+  if (analysis.replace && !replacePermit && (candidates.length === 0 || crossOps.length === 0)) {
+    const reason = "REPLACE / INSERT OR REPLACE deletes a colliding row. Guard denies it unless the table has INSERT and DELETE permissions, or an explicit replace permission.";
+    return decision(false, "replace_write_denied", reason, {
+      operation: "insert",
+      table: target.schema ? `${target.schema}.${target.name}` : target.name,
+      violations: [statementViolation("replace_write_denied", reason)],
+    });
+  }
   const upsertRollback = analysis.conflictUpdate
     ? rules.filter((rule) =>
       watches(rule, "merge_replace", target) && actionCovered(rule.rule.actions, "merge_replace", "upsert_update")
     )
     : [];
   const written = target.schema ? `${target.schema}.${target.name}` : target.name;
+  if (analysis.conflictUpdate && updateOnConflict.length === 0) {
+    const reason = "ON CONFLICT DO UPDATE / ON DUPLICATE KEY UPDATE needs an UPDATE permission on this table. Guard denies the upsert.";
+    return decision(false, "on_conflict_update_denied", reason, {
+      operation: "insert",
+      table: written,
+      violations: [statementViolation("on_conflict_update_denied", reason)],
+    });
+  }
   if (candidates.length === 0 && crossOps.length === 0) {
     if (rules.length === 0) return noGuards(input, { operation, table: written });
     return notPermitted({ operation, table: written });
@@ -350,7 +511,7 @@ export async function check(input: CheckInput): Promise<Decision> {
 
   return await input.open(async (session) => {
     const referenced = new Set<string>();
-    for (const rule of [...candidates, ...crossOps]) {
+    for (const rule of [...candidates, ...crossOps, ...updateOnConflict]) {
       referencedTables(rule.rule.deny_when).forEach((name) => referenced.add(name));
       if (rule.rule.needs_approval_when) referencedTables(rule.rule.needs_approval_when).forEach((name) => referenced.add(name));
     }
@@ -390,19 +551,33 @@ export async function check(input: CheckInput): Promise<Decision> {
     const cross = crossOps.filter(applies);
     const extra = { operation, table };
 
-    if (cross.length > 0) {
-      const code = analysis.conflictUpdate ? "upsert_update" : "replace_deletes";
-      const reason = analysis.conflictUpdate
-        ? "The INSERT updates rows when it hits a key (ON CONFLICT / ON DUPLICATE KEY UPDATE) and this table has UPDATE rules. Split the INSERT from the UPDATE."
-        : "REPLACE deletes the row that hits the key and this table has DELETE rules. Use INSERT or UPDATE.";
-      return decision(false, code, reason, { ...extra, violations: cross.map((rule) => ruleViolation(rule, code, reason)) });
-    }
-    if (active.length === 0) {
+    if (active.length === 0 && !replacePermit) {
       return notPermitted(extra);
     }
     if (liveTarget.kind !== "table") {
       const reason = `${table} is a view or a foreign table. Guard only checks writes to tables.`;
       return decision(false, "not_a_table", reason, { ...extra, violations: [statementViolation("not_a_table", reason)] });
+    }
+
+    const effects = await readSideEffects(session, dialect, liveTarget.schema, liveTarget.name);
+    const covering = [...candidates, ...updateOnConflict].filter((rule) =>
+      rule.rule.applies_to.includes("*") || rule.rule.applies_to.some((name) => norm(name) === norm(`${liveTarget.schema}.${liveTarget.name}`))
+    );
+    if (effects.triggers.length > 0 && !covering.some((rule) => rule.rule.allow_triggers === true)) {
+      const reason = `${table} has user triggers (${effects.triggers.slice(0, 3).join(", ")}). Guard denies the write unless a rule sets allow_triggers: true.`;
+      return decision(false, "untracked_write_trigger", reason, { ...extra, violations: [statementViolation("untracked_write_trigger", reason)] });
+    }
+    if (operation === "delete" || operation === "update") {
+      const risky = effects.cascade.filter((fk) => riskyFkAction(operation === "delete" ? fk.on_delete : fk.on_update));
+      if (risky.length > 0 && !covering.some((rule) => rule.rule.allow_cascade === true)) {
+        const cascadeTables = risky.map((fk) => `${fk.schema}.${fk.table}`);
+        const reason = `${table} has inbound foreign keys that ${operation === "delete" ? "delete" : "update"} related rows (${cascadeTables.slice(0, 4).join(", ")}). Guard denies the write unless a rule sets allow_cascade: true.`;
+        return decision(false, "untracked_fk_cascade", reason, {
+          ...extra,
+          cascadeTables,
+          violations: [statementViolation("untracked_fk_cascade", reason)],
+        });
+      }
     }
 
     const tables = new Map<string, LiveTable>([[table, liveTarget]]);
@@ -431,6 +606,14 @@ export async function check(input: CheckInput): Promise<Decision> {
       targetColumns(rule.rule.deny_when, needed);
       if (rule.rule.needs_approval_when) targetColumns(rule.rule.needs_approval_when, needed);
     });
+    collectRecent(usable).forEach((key) => {
+      if (key.maxSum) needed.add(key.maxSum.column);
+    });
+    liveTarget.columns.filter((col) => col.isPrimaryKey).forEach((col) => needed.add(col.name));
+    if (input.tenant) tenantColumns(input.tenant, liveTarget.schema, liveTarget.name).forEach((name) => {
+      const liveCol = liveTarget.columns.find((col) => col.name === name || col.name.toLowerCase() === name.toLowerCase());
+      if (liveCol) needed.add(liveCol.name);
+    });
     let rows: RowSet;
     try {
       rows = dialect === "postgres"
@@ -441,15 +624,17 @@ export async function check(input: CheckInput): Promise<Decision> {
       return decision(false, error.code, error.reason, { ...extra, violations: [statementViolation(error.code, error.reason), ...violations] });
     }
 
-    const recent = new Map<string, number>();
-    for (const rule of usable) {
-      const keys = recentKeys(rule.rule.deny_when);
-      if (rule.rule.needs_approval_when) keys.push(...recentKeys(rule.rule.needs_approval_when));
-      for (const key of keys) {
-        const id = `${key.window}:${key.same}`;
-        if (!recent.has(id)) recent.set(id, await input.recent(key.window, key.same, operation, table));
+    if (input.tenant) {
+      const mismatch = await denyTenantMismatch(session, dialect, liveTarget, rows, operation, input.tenant);
+      if (mismatch) {
+        return decision(false, mismatch.code, mismatch.reason, { ...extra, violations: [statementViolation(mismatch.code, mismatch.reason)] });
       }
     }
+
+    const recentKeysUsed = collectRecent(usable);
+    const recentLoaded = await loadRecent(input, recentKeysUsed, operation, table);
+    if (!(recentLoaded instanceof Map)) return recentLoaded;
+    const recent = recentLoaded;
     const ctx: CompileCtx = { dialect, operation, rows, tables, now: input.now, recent };
     const compiled: { rule: StoredRule; out: CompiledRule; kind: "deny" | "approval" | "allow" }[] = [];
     const approvalBlocked: Violation[] = [];
@@ -542,10 +727,17 @@ export async function check(input: CheckInput): Promise<Decision> {
         violations.push(statementViolation("not_permitted", NOT_PERMITTED));
       }
     }
+    if (rowCount === null) {
+      const counted = await session.run(checkQuery(dialect, rows, []), rows.params);
+      rowCount = rows.cap === null ? Number(counted.row_count ?? 0) : Math.min(Number(counted.row_count ?? 0), rows.cap);
+    }
+    const caps = await enforceCaps(input, session, dialect, rows, recentKeysUsed, operation, table, rowCount ?? 0);
+    if (caps.denial) return caps.denial;
 
-    const checked = { ...extra, rowCount, violations, rulesChecked: active.length };
+    const pksHash = await readPksHash(session, dialect, liveTarget, rows, operation);
+    const checked = { ...extra, rowCount, pksHash, actionSums: caps.sums, violations, rulesChecked: active.length };
     if (violations.length > 0) return decision(false, violations[0].code, violations[0].message, checked);
-    if (approvalBlocked.length > 0) {
+    if (approvalBlocked.length > 0 && !analysis.conflictUpdate) {
       return decision(false, "needs_approval", approvalBlocked[0].message, {
         ...checked,
         needsApproval: true,
@@ -558,6 +750,154 @@ export async function check(input: CheckInput): Promise<Decision> {
       allowlist ? "This write matches an active permission." : "No rule forbids this operation.",
       checked,
     );
+    if (analysis.conflictUpdate) {
+      const updateActive = updateOnConflict.filter(applies);
+      if (updateActive.length === 0) {
+        const reason = "ON CONFLICT DO UPDATE / ON DUPLICATE KEY UPDATE needs an UPDATE permission on this table. Guard denies the upsert.";
+        return decision(false, "on_conflict_update_denied", reason, {
+          ...extra,
+          violations: [statementViolation("on_conflict_update_denied", reason)],
+        });
+      }
+      let conflictRows: RowSet;
+      try {
+        const updateNeeded = new Set<string>();
+        updateActive.forEach((rule) => {
+          targetColumns(rule.rule.deny_when, updateNeeded);
+          if (rule.rule.needs_approval_when) targetColumns(rule.rule.needs_approval_when, updateNeeded);
+        });
+        liveTarget.columns.filter((col) => col.isPrimaryKey).forEach((col) => updateNeeded.add(col.name));
+        if (input.tenant) tenantColumns(input.tenant, liveTarget.schema, liveTarget.name).forEach((name) => {
+          const liveCol = liveTarget.columns.find((col) => col.name === name || col.name.toLowerCase() === name.toLowerCase());
+          if (liveCol) updateNeeded.add(liveCol.name);
+        });
+        conflictRows = dialect === "postgres"
+          ? await buildPgConflictRows(analysis.plan as PgPlan, liveTarget, [...updateNeeded], input.params)
+          : buildMysqlConflictRows(
+            analysis.plan as MysqlPlan,
+            liveTarget,
+            [...updateNeeded],
+            input.params,
+            dialect === "sqlserver" || dialect === "sqlite" ? dialect : "mysql",
+          );
+      } catch (error) {
+        if (!(error instanceof Denied)) throw error;
+        return decision(false, error.code, error.reason, { ...extra, violations: [statementViolation(error.code, error.reason)] });
+      }
+      if (input.tenant) {
+        const mismatch = await denyTenantMismatch(session, dialect, liveTarget, conflictRows, "update", input.tenant);
+        if (mismatch) {
+          return decision(false, mismatch.code, mismatch.reason, { ...extra, violations: [statementViolation(mismatch.code, mismatch.reason)] });
+        }
+      }
+      const updateRecentLoaded = await loadRecent(input, collectRecent(updateActive), "update", table);
+      if (!(updateRecentLoaded instanceof Map)) return updateRecentLoaded;
+      const updateRecent = updateRecentLoaded;
+      const updateCtx: CompileCtx = { dialect, operation: "update", rows: conflictRows, tables, now: input.now, recent: updateRecent };
+      const updateCompiled: { rule: StoredRule; out: CompiledRule; kind: "deny" | "approval" | "allow" }[] = [];
+      const updateApproval: Violation[] = [];
+      const updateAllows = updateActive.filter((rule) => rule.rule.effect === "allow");
+      const updateDenies = updateActive.filter((rule) => rule.rule.effect !== "allow");
+      for (const rule of updateDenies) {
+        try {
+          updateCompiled.push({ rule, kind: "deny", out: compileRule(rule.rule, updateCtx, liveTarget) });
+        } catch (error) {
+          if (!(error instanceof Unsupported)) throw error;
+          violations.push(ruleViolation(rule, "rule_unsupported", error.reason));
+        }
+      }
+      const updateCover = updateAllows.length > 0 ? orAll(updateAllows.map((rule) => rule.rule.deny_when)) : null;
+      if (updateCover && updateAllows[0]) {
+        try {
+          updateCompiled.push({
+            rule: updateAllows[0],
+            kind: "allow",
+            out: compileRule({ ...updateAllows[0].rule, deny_when: updateCover, on_unknown: "deny" }, updateCtx, liveTarget),
+          });
+        } catch (error) {
+          if (!(error instanceof Unsupported)) throw error;
+          violations.push(ruleViolation(updateAllows[0], "rule_unsupported", error.reason));
+        }
+      }
+      const updateApprovalRules = (allowlist ? updateAllows : updateActive).filter((rule) => rule.rule.needs_approval_when && rule.rule.needs_approval_message);
+      const updateApprovalExpr = updateApprovalRules.length === 0
+        ? null
+        : allowlist && updateCover
+        ? { op: "and" as const, args: [updateCover, orAll(updateApprovalRules.map((rule) => rule.rule.needs_approval_when as Expr))] }
+        : orAll(updateApprovalRules.map((rule) => rule.rule.needs_approval_when as Expr));
+      if (updateApprovalExpr && updateApprovalRules[0]) {
+        try {
+          updateCompiled.push({
+            rule: updateApprovalRules[0],
+            kind: "approval",
+            out: compileRule({ ...updateApprovalRules[0].rule, deny_when: updateApprovalExpr }, updateCtx, liveTarget),
+          });
+        } catch (error) {
+          if (!(error instanceof Unsupported)) throw error;
+          updateApproval.push(ruleViolation(updateApprovalRules[0], "needs_approval", error.reason));
+        }
+      }
+      if (updateCompiled.length > 0) {
+        const updateResult = await session.run(checkQuery(dialect, conflictRows, updateCompiled.map((item) => item.out)), conflictRows.params);
+        const n = (key: string) => Number(updateResult[key] ?? 0);
+        const conflictCount = conflictRows.cap === null ? n("row_count") : Math.min(n("row_count"), conflictRows.cap);
+        updateCompiled.forEach(({ rule, kind }, i) => {
+          const message = kind === "approval" ? (rule.rule.needs_approval_message ?? "") : rule.rule.deny_message;
+          if (kind === "allow") {
+            const covered = n(`hit_${i}`) === conflictCount && n(`unk_${i}`) === 0 && n(`omit_${i}`) === 0;
+            if (conflictCount > 0 && !covered) violations.push(statementViolation("not_permitted", NOT_PERMITTED));
+            return;
+          }
+          if (kind === "deny") {
+            if (n(`hit_${i}`) > 0) violations.push(ruleViolation(rule, "rule_denied", message));
+            else if (n(`omit_${i}`) > 0) {
+              violations.push(ruleViolation(rule, "omitted_column", `${message} The statement does not send a column this rule needs (or uses DEFAULT), so Guard cannot check it.`));
+            } else if (n(`unk_${i}`) > 0 && rule.rule.on_unknown === "deny") {
+              violations.push(ruleViolation(rule, "rule_unknown", `${message} With the current data the rule cannot be decided (there are NULL values) and it is set to deny in that case.`));
+            }
+            return;
+          }
+          if (n(`hit_${i}`) > 0) updateApproval.push(ruleViolation(rule, "needs_approval", message));
+        });
+        if (allowlist && updateAllows.length === 0 && violations.length === 0 && conflictCount > 0) {
+          violations.push(statementViolation("not_permitted", NOT_PERMITTED));
+        }
+      }
+      if (violations.length > 0) return decision(false, violations[0].code, violations[0].message, { ...checked, violations });
+      if (approvalBlocked.length > 0 || updateApproval.length > 0) {
+        const pending = [...approvalBlocked, ...updateApproval];
+        return decision(false, "needs_approval", pending[0].message, {
+          ...checked,
+          needsApproval: true,
+          violations: pending,
+        });
+      }
+    }
+    if (analysis.replace && cross.length > 0) {
+      let deleteRows: RowSet;
+      try {
+        const plan = analysis.plan as MysqlPlan;
+        deleteRows = buildMysqlConflictRows({ ...plan, conflictSets: plan.conflictSets ?? [] }, liveTarget, liveTarget.columns.filter((col) => col.isPrimaryKey).map((col) => col.name), input.params, dialect === "sqlite" ? "sqlite" : dialect === "sqlserver" ? "sqlserver" : "mysql");
+      } catch (error) {
+        if (!(error instanceof Denied)) throw error;
+        return decision(false, "replace_write_denied", error.reason, { ...extra, violations: [statementViolation("replace_write_denied", error.reason)] });
+      }
+      const deleteResult = await session.run(checkQuery(dialect, deleteRows, []), deleteRows.params);
+      const deleteCount = Number(deleteResult.row_count ?? 0);
+      if (deleteCount > 0) {
+        for (const rule of cross) {
+          const compiled = compileRule(rule.rule, { dialect, operation: "delete", rows: deleteRows, tables, now: input.now, recent: new Map() }, liveTarget);
+          const hit = await session.run(checkQuery(dialect, deleteRows, [compiled]), deleteRows.params);
+          if (rule.rule.effect === "allow") {
+            if (Number(hit.hit_0 ?? 0) !== deleteCount) {
+              return decision(false, "not_permitted", NOT_PERMITTED, { ...extra, violations: [statementViolation("not_permitted", NOT_PERMITTED)] });
+            }
+          } else if (Number(hit.hit_0 ?? 0) > 0) {
+            return decision(false, "rule_denied", rule.rule.deny_message, { ...extra, violations: [ruleViolation(rule, "rule_denied", rule.rule.deny_message)] });
+          }
+        }
+      }
+    }
     const rollbackRules = [...active, ...upsertRollback.filter(applies)].filter((rule) => rule.rollbackMaxRows !== undefined);
     return await attachRollback(input, allowed, rollbackRules, analysis, session, liveTarget);
   });

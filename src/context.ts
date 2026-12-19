@@ -2,6 +2,7 @@
 import type { CoreConfig } from "./config/index.ts";
 import type { Target } from "./db/target.ts";
 import type { CoreEnv, LogLevel } from "./env.ts";
+import { ApprovalStore } from "./guard/approval.ts";
 import type { Tracer } from "./trace.ts";
 
 export type Logger = {
@@ -17,6 +18,7 @@ export type CoreContext = {
   log: Logger;
   /** The configured customer database, or null with the reasons in env.dbIssues. */
   target: Target | null;
+  approvals: ApprovalStore;
 };
 
 const ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30 };
@@ -30,5 +32,5 @@ export function createLogger(level: LogLevel, write: (line: string) => void = (l
 }
 
 export function createContext(env: CoreEnv, config: CoreConfig, tracer: Tracer, log: Logger): CoreContext {
-  return { env, config, tracer, log, target: env.db ? { settings: env.db, policy: env.ssrf } : null };
+  return { env, config, tracer, log, target: env.db ? { settings: env.db, policy: env.ssrf } : null, approvals: new ApprovalStore() };
 }

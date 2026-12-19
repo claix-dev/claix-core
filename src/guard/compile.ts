@@ -357,7 +357,7 @@ class Compiler {
         return { sql: guarded(sql, [flag]), unk: [flag] };
       }
       case "recent_actions": {
-        const count = this.ctx.recent.get(`${e.window_seconds}:${e.same_table}`) ?? 0;
+        const count = this.ctx.recent.get(`${e.window_seconds}:${e.same_table}:${e.scope ?? "global"}`) ?? 0;
         return { sql: numberLit(d, String(count)), unk: [] };
       }
       case "where_pins": {
