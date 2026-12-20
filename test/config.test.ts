@@ -77,6 +77,37 @@ test("disabled guards may be empty, disabled rules are skipped", () => {
   assert.deepEqual(config.guards.find((guard) => guard.name === "partial")?.rules.map((rule) => rule.id), ["partial#1"]);
 });
 
+test("rollback plus cascade or triggers is rejected unless rollback_scope is rows_only", () => {
+  const denied = configWith({
+    "guards/orders-delete.yaml": `
+operation: delete
+rollback: true
+rules:
+  - title: Delete with cascade
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+    allow_cascade: true
+`,
+  });
+  assert.match(issuesOf(denied).join("\n"), /rollback_incompatible_with_side_effects/);
+
+  const allowed = configWith({
+    "guards/orders-delete.yaml": `
+operation: delete
+rollback: true
+rollback_scope: rows_only
+rules:
+  - title: Delete with cascade
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+    allow_cascade: true
+`,
+  });
+  assert.deepEqual(issuesOf(allowed), []);
+});
+
 test("allow_when and when are YAML aliases for permissions", () => {
   const permitDir = configWith({
     "guards/permit.yaml": `operation: insert\nrules:

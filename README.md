@@ -150,9 +150,11 @@ rollback:
     secret_env: CLAIX_ROLLBACK_WEBHOOK_SECRET
 ```
 
-Webhook JSON includes `event: "guard.rollback.created"`, **`decision_id` and `log_id`** (same UUID), `rollback_sql`, `operation`, `table`, `sha256`. Sign with HMAC-SHA256 over `{timestamp}.{body}`; header `X-Claix-Signature: sha256=…`.
+Webhook JSON includes `event: "guard.rollback.created"`, **`decision_id` and `log_id`** (same UUID), `rollback_sql`, `operation`, `table`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`. Sign with HMAC-SHA256 over `{timestamp}.{body}`; header `X-Claix-Signature: sha256=…`.
 
-CLI: `claix rollback list|show|rm|prune|clear`. `claix init` writes `claix/rollback.yaml` and gitignores `.claix/rollbacks/`.
+CLI: `claix rollback list|show|verify|rm|prune|clear`. `verify` re-reads the captured rows in a READ ONLY session and prints `ready_to_revert`, `write_not_applied` or `drifted`. `claix init` writes `claix/rollback.yaml` and gitignores `.claix/rollbacks/`.
+
+`rollback: true` restores only the parent table rows. Combining it with `allow_cascade` or `allow_triggers` is rejected unless the guard sets `rollback_scope: rows_only`.
 
 **Retrieve.** Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. `scope` is AND-ed onto every table the agent can see. Details: [docs/agents.md](docs/agents.md).
 

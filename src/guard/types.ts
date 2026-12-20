@@ -33,6 +33,8 @@ export type LiveTable = {
   columns: LiveColumn[];
   /** md5 fingerprint of a safe PostgreSQL table layout, used to refuse stale rollback scripts. */
   pgRollbackSignature?: string;
+  /** Same fingerprint for an ordinary table, including tables with triggers or inbound CASCADE. */
+  pgRollbackPlainSignature?: string;
 };
 
 export type Analysis =

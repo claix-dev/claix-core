@@ -52,6 +52,7 @@ export type MysqlRollbackCapture = {
   operation: Plan["operation"];
   upsert: boolean;
   rows: Change[];
+  rowsOnly?: boolean;
 };
 
 const namePattern = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -551,6 +552,7 @@ export async function captureMysql(
   params: unknown[],
   table: LiveTable,
   maxRows: number,
+  rowsOnly = false,
 ): Promise<MysqlRollbackCapture> {
   const read = session.rollbackRead?.bind(session);
   if (
@@ -608,9 +610,17 @@ export async function captureMysql(
   if (
     metadata.length === 0 || metadata.length > 256 ||
     typeof tableId !== "string" || !/^[1-9]\d{0,19}$/.test(tableId) ||
-    metadata.some((m) => flag(m.unsafe_table))
+    (!rowsOnly && metadata.some((m) => flag(m.unsafe_table)))
   ) {
     return unverifiedMetadata();
+  }
+  if (rowsOnly) {
+    const [engine] = await read(
+      `SELECT 1 AS ok FROM information_schema.TABLES t
+       WHERE ${relation("t", "?", "?")} AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB'`,
+      [table.schema, table.name],
+    );
+    if (!engine) return unverifiedMetadata();
   }
   const columns = metadata.map(column);
   const pk = columns.flatMap((c, i) => c.pk ? [i] : []);
@@ -706,6 +716,7 @@ export async function captureMysql(
     operation: plan.operation,
     upsert,
     rows,
+    rowsOnly,
   };
 }
 
@@ -785,7 +796,9 @@ export function emitMysqlRollbackSql(
     // Take the table's MySQL metadata lock as part of the first locking read,
     // then recheck the schema and lock every expected row/gap before any DML.
     ...verify(c.rows[0], c.rows[0].after, "post-image no longer matches"),
-    `  IF ${unsafeTable(c.server, s, t, dict)}
+    `  IF ${c.rowsOnly
+      ? `NOT EXISTS (SELECT 1 FROM information_schema.TABLES t WHERE ${relation("t", s, t)} AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB')`
+      : unsafeTable(c.server, s, t, dict)}
       OR NOT (${tableIdQuery(c.server, dict)} <=> '${c.tableId}')
       OR (SELECT COUNT(*) FROM information_schema.COLUMNS c WHERE ${
       relation("c", s, t)

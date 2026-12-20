@@ -2,7 +2,7 @@
 // type check against the live catalog runs on each POST /check-sql, on hosted deployments.
 import { z } from "zod";
 import type { StoredRule } from "../guard/check.ts";
-import { GUARD_OPERATIONS, type GuardOperation, type PolicyRule } from "../guard/policy.ts";
+import { GUARD_OPERATIONS, rollbackSideEffectIssue, type GuardOperation, type PolicyRule, type RollbackScopeMode } from "../guard/policy.ts";
 import { resolveRuleConditionFields, TRUE_LIT } from "../guard/rule-fields.ts";
 import { ACTIONS, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
 import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
@@ -19,6 +19,7 @@ export type GuardConfig = {
   rollbackEnabled: boolean;
   /** Optional per-guard row cap; defaults come from rollback.yaml / built-in defaults. */
   rollbackMaxRows: number | null;
+  rollbackScope: RollbackScopeMode;
   rules: StoredRule[];
 };
 
@@ -56,6 +57,7 @@ const guardSchema = z.object({
   rollback: z.boolean().optional(),
   rollback_enabled: z.boolean().optional(),
   rollback_max_rows: z.number().int().min(1).max(25_000).optional(),
+  rollback_scope: z.enum(["strict", "rows_only"]).optional(),
   prompt: z.string().max(2000).optional(),
   needs_approval_prompt: z.string().max(2000).nullable().optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),
@@ -148,6 +150,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
     }
     const rollbackEnabled = parsed.data.rollback ?? parsed.data.rollback_enabled ?? false;
     const rollbackMaxRows = parsed.data.rollback_max_rows ?? null;
+    const rollbackScope: RollbackScopeMode = parsed.data.rollback_scope ?? "strict";
     const rules: StoredRule[] = [];
     const ids = new Set<string>();
     let broken = false;
@@ -195,6 +198,13 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         broken = true;
         return;
       }
+      const storedRule = completeRule({ ...rule.data, deny_when: condition.deny_when, effect: condition.effect }, defaultSchema);
+      const sideEffects = rollbackSideEffectIssue(rollbackEnabled, rollbackScope, storedRule);
+      if (sideEffects) {
+        issues.push({ file: doc.file, message: `rules[${index}]: ${sideEffects}` });
+        broken = true;
+        return;
+      }
       rules.push({
         guardId: doc.name,
         guardName: doc.name,
@@ -203,7 +213,8 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         id: `${doc.name}#${id}`,
         // Placeholder 25_000 is the schema max; prepareRollback mins this with rollback.yaml max_rows.
         rollbackMaxRows: rollbackEnabled ? (rollbackMaxRows ?? 25_000) : undefined,
-        rule: completeRule({ ...rule.data, deny_when: condition.deny_when, effect: condition.effect }, defaultSchema),
+        rollbackScope: rollbackEnabled ? rollbackScope : undefined,
+        rule: storedRule,
       });
     });
     if (broken) continue;
@@ -219,6 +230,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       enabled,
       rollbackEnabled,
       rollbackMaxRows,
+      rollbackScope,
       rules,
     });
   }

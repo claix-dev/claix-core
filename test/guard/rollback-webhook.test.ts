@@ -47,6 +47,11 @@ test("postRollbackWebhook posts decision_id/log_id and SQL, signed", async () =>
       dialect: "postgres",
       operation: "delete",
       table: "public.orders",
+      statementHash: "stmt-hash",
+      expectedRowCount: 1,
+      pksHash: "pks-hash",
+      tenant: "acme",
+      actor: "agent-1",
     },
     { fetch: fakeFetch, now: 1_700_000_000_000 },
   );
@@ -59,6 +64,12 @@ test("postRollbackWebhook posts decision_id/log_id and SQL, signed", async () =>
   assert.equal(json.log_id, json.decision_id);
   assert.equal(json.rollback_sql, "INSERT INTO t(id) VALUES (1);");
   assert.equal(json.operation, "delete");
+  assert.equal(json.statement_hash, "stmt-hash");
+  assert.equal(json.expected_row_count, 1);
+  assert.equal(json.pks_hash, "pks-hash");
+  assert.equal(json.tenant, "acme");
+  assert.equal(json.actor, "agent-1");
+  assert.equal(json.rollback_scope, "rows");
   const headers = calls[0].init.headers as Record<string, string>;
   assert.match(headers["x-claix-signature"], /^sha256=[0-9a-f]+$/);
   assert.equal(

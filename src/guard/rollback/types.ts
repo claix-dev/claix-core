@@ -23,12 +23,32 @@ export type RollbackCapture = {
   pk: number[];
   written: number[];
   rows: { before: Cell[]; after: Cell[] }[];
+  rowsOnly?: boolean;
+};
+
+export type RollbackScope = "rows" | "rows_only" | "schema" | "schema_lossy";
+
+/** Canonical cell used by `claix rollback verify`. Null image means the row is absent. */
+export type RollbackProbeRow = {
+  key: (string | null)[];
+  before: (string | null)[] | null;
+  after: (string | null)[] | null;
+};
+
+export type RollbackVerifyPlan = {
+  dialect: string;
+  schema: string;
+  table: string;
+  columns: string[];
+  pk: string[];
+  rows: RollbackProbeRow[];
 };
 
 export type RollbackArtifact = {
   sql: string;
-  scope: "rows" | "schema" | "schema_lossy";
+  scope: RollbackScope;
   rowCount: number;
+  probes?: RollbackVerifyPlan;
 };
 
 export type RollbackPreparation =
@@ -37,3 +57,6 @@ export type RollbackPreparation =
 
 export const MAX_SQL_BYTES = 4 * 1024 * 1024;
 export const MAX_CAPTURE_BYTES = 1024 * 1024;
+
+export const ROWS_ONLY_NOTE =
+  "Scope rows_only: inverse SQL restores only the parent table rows. Child rows and trigger effects are not restored.";

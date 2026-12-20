@@ -64,7 +64,7 @@ function ordinaryDefinition(sql: string): boolean {
   });
 }
 
-async function catalog(read: Read, table: string, operation: Capture["operation"]) {
+async function catalog(read: Read, table: string, operation: Capture["operation"], rowsOnly = false) {
   if (lower(table).startsWith("sqlite_")) ambiguous();
   const [info] = await read(
     `SELECT p.wr, p.strict, s.sql, ${utf8} AS utf8
@@ -93,7 +93,7 @@ async function catalog(read: Read, table: string, operation: Capture["operation"
        WHERE s.name = ? COLLATE NOCASE OR f."table" = ? COLLATE NOCASE
      LIMIT 1`, [table, table, table],
   );
-  if (unsafe) ambiguous();
+  if (unsafe && !rowsOnly) ambiguous();
   const indexes = await read(`SELECT name, origin, partial FROM pragma_index_list(?, 'main')`, [table]);
   let pkIndex = false;
   for (const index of indexes) {
@@ -313,7 +313,7 @@ const keyPredicate = (pk: Capture["pk"], col: (i: number) => string, value: (i: 
 
 /** Reads the uploaded snapshot only; this deliberately never executes the original DML. */
 export async function captureSqlite(
-  session: { rollbackRead?: Read }, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number,
+  session: { rollbackRead?: Read }, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false,
 ): Promise<Capture> {
   const read = session.rollbackRead?.bind(session);
   if (!read || lower(table.schema) !== "main" || table.kind !== "table" ||
@@ -322,7 +322,7 @@ export async function captureSqlite(
   const plan = dml.plan as MysqlPlan;
   if (!Array.isArray(plan?.tokens) || plan.kind !== dml.operation || plan.order || plan.limit !== null ||
     !originalTokensMatch(sql, plan)) return ambiguous();
-  const meta = await catalog(read, table.name, plan.kind);
+  const meta = await catalog(read, table.name, plan.kind, rowsOnly);
   const { columns, pk, schema, strict, rowidPk } = meta;
   const query = projection(plan, dml, table.name, columns, params, maxRows);
   const changing = new Set(query.written.map((n) => `n_${n}`));

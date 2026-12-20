@@ -32,6 +32,7 @@ claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
 claix rollback list     saved rollback scripts
 claix rollback show <id>
+claix rollback verify <id>
 claix rollback rm|prune|clear
 claix version
 ```
@@ -53,7 +54,11 @@ When a guard has `rollback: true`, an allowed check captures reverse SQL before 
 
 `push_only` does not keep a local copy: if the webhook does not return 2xx, Guard denies the write. `local_and_push` stores locally and still POSTs; a webhook failure is logged and the check stays allowed.
 
-The POST body includes `decision_id` / `log_id` (same UUID as `traces.jsonl`), `rollback_sql`, `operation`, `table`, and `sha256`. Headers: `X-Claix-Event`, `X-Claix-Timestamp`, `X-Claix-Signature: sha256=…`.
+The POST body includes `decision_id` / `log_id` (same UUID as `traces.jsonl`), `rollback_sql`, `operation`, `table`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`. Headers: `X-Claix-Event`, `X-Claix-Timestamp`, `X-Claix-Signature: sha256=…`.
+
+A guard with `rollback: true` uses `rollback_scope: strict` by default: combining it with `allow_cascade` or `allow_triggers` is a config error (`rollback_incompatible_with_side_effects`). Set `rollback_scope: rows_only` to capture only the parent rows and mark that scope in the SQL header, `index.sqlite` and the webhook.
+
+Redeeming a `needs_approval` `decision_id` captures Rollback again on the re-preflight. If capture fails, the redeem is denied.
 
 | Method | Path | Notes |
 | --- | --- | --- |

@@ -32,6 +32,7 @@ export type StoredRule = {
   rule: PolicyRule;
   /** Set when the guard has rollback enabled; absolute row cap before min with global defaults. */
   rollbackMaxRows?: number;
+  rollbackScope?: "strict" | "rows_only";
 };
 
 export type Violation = {
@@ -125,6 +126,8 @@ async function attachRollback(
   if (!result.allowed || !input.rollback || limits.length === 0) return result;
   if (!input.rollback.defaults.enabled) return { ...result, rollback: { status: "plan_disabled" } };
   const maxRows = Math.min(input.rollback.defaults.maxRows, ...limits);
+  const rollbackRules = matching.filter((rule) => rule.rollbackMaxRows !== undefined);
+  const rowsOnly = rollbackRules.length > 0 && rollbackRules.every((rule) => rule.rollbackScope === "rows_only");
   try {
     const rollback = await prepareRollback({
       dialect: input.dialect,
@@ -137,6 +140,7 @@ async function attachRollback(
       session,
       table,
       open: input.open,
+      rowsOnly,
     });
     return { ...result, rollback };
   } catch (error) {
@@ -900,5 +904,88 @@ export async function check(input: CheckInput): Promise<Decision> {
     }
     const rollbackRules = [...active, ...upsertRollback.filter(applies)].filter((rule) => rule.rollbackMaxRows !== undefined);
     return await attachRollback(input, allowed, rollbackRules, analysis, session, liveTarget);
+  });
+}
+
+function requireRollbackArtifact(input: CheckInput, matching: StoredRule[], result: Decision): Decision {
+  if (!result.allowed || !input.rollback) return result;
+  if (!matching.some((rule) => rule.rollbackMaxRows !== undefined)) return result;
+  if (!input.rollback.defaults.enabled) return result.rollback ? result : { ...result, rollback: { status: "plan_disabled" } };
+  if (result.rollback?.status === "ready") return result;
+  return decision(false, "rollback_capture_failed", "Guard requires a rollback artifact for this write and none was captured, so it denies the write.", {
+    operation: result.operation,
+    table: result.table,
+    rowCount: result.rowCount,
+    rulesChecked: result.rulesChecked,
+    violations: [statementViolation("rollback_capture_failed", "Guard requires a rollback artifact for this write and none was captured, so it denies the write.")],
+  });
+}
+
+/** After an approval redeem promotes needs_approval to allow, capture rollback on that fresh preflight. */
+export async function captureRollbackIfNeeded(input: CheckInput, result: Decision): Promise<Decision> {
+  if (!result.allowed || result.rollback || !input.rollback) return result;
+  const { dialect, rules } = input;
+  const norm = (value: string) => dialect === "postgres" ? value : value.toLowerCase();
+  const watches = (rule: StoredRule, operation: GuardOperation, target: TableName) =>
+    rule.operation === operation && (rule.rule.applies_to.includes("*") || rule.rule.applies_to.some((name) => {
+      const table = split(name);
+      return norm(table.name) === norm(target.name) && (target.schema === null || norm(table.schema ?? "") === norm(target.schema));
+    }));
+
+  let analysis: Analysis;
+  try {
+    analysis = dialect === "postgres"
+      ? await analyzePg(input.sql, input.params)
+      : dialect === "mysql"
+        ? analyzeMysql(input.sql, input.params)
+        : dialect === "sqlite"
+          ? analyzeSqlite(input.sql, input.params)
+          : analyzeSqlServer(input.sql, input.params);
+  } catch (error) {
+    if (!(error instanceof Denied)) throw error;
+    return decision(false, error.code, error.reason, {
+      operation: result.operation,
+      table: result.table,
+      rowCount: result.rowCount,
+      rulesChecked: result.rulesChecked,
+      violations: [statementViolation(error.code, error.reason)],
+    });
+  }
+
+  if (analysis.kind === "structural") {
+    const matching = rules.filter((rule) =>
+      rule.operation === analysis.operation &&
+      analysis.actions.some((action) => actionCovered(rule.rule.actions, analysis.operation, action)) &&
+      (rule.rule.applies_to.includes("*") || (analysis.scope === "table" && analysis.targets.some((target) =>
+        watches(rule, analysis.operation, { ...target, schema: target.schema ?? input.sessionSchema }))))
+    );
+    return requireRollbackArtifact(input, matching, await attachRollback(input, result, matching, analysis));
+  }
+  if (analysis.kind !== "dml") return result;
+
+  return await input.open(async (session) => {
+    const target = analysis.target;
+    const live = await session.catalog(
+      target.schema ? [{ schema: target.schema, name: target.name }] : [],
+      target.schema ? [] : [target.name],
+    );
+    const liveTarget = live.find((item) =>
+      norm(item.name) === norm(target.name) && (target.schema === null || norm(item.schema) === norm(target.schema))
+    );
+    if (!liveTarget) {
+      return decision(false, "rollback_capture_failed", "Guard could not reopen the target table for rollback capture.", {
+        operation: result.operation,
+        table: result.table,
+        rowCount: result.rowCount,
+        rulesChecked: result.rulesChecked,
+        violations: [statementViolation("rollback_capture_failed", "Guard could not reopen the target table for rollback capture.")],
+      });
+    }
+    const liveName = { schema: liveTarget.schema, name: liveTarget.name };
+    const matching = rules.filter((rule) =>
+      watches(rule, analysis.operation, liveName) ||
+      (analysis.conflictUpdate === true && watches(rule, "merge_replace", liveName))
+    );
+    return requireRollbackArtifact(input, matching, await attachRollback(input, result, matching, analysis, session, liveTarget));
   });
 }

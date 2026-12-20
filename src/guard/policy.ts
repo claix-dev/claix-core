@@ -86,6 +86,23 @@ export type PolicyRule = {
 
 export type RuleIssue = { path: string; code: string };
 
+export const ROLLBACK_SIDE_EFFECTS = "rollback_incompatible_with_side_effects";
+
+export type RollbackScopeMode = "strict" | "rows_only";
+
+/** Rollback restores only the parent row image. Side-effect opt-in needs an explicit rows_only scope. */
+export function rollbackSideEffectIssue(
+  rollback: boolean,
+  scope: RollbackScopeMode,
+  rule: { allow_cascade?: boolean; allow_triggers?: boolean },
+): string | null {
+  if (!rollback || scope === "rows_only") return null;
+  if (rule.allow_cascade === true || rule.allow_triggers === true) {
+    return `${ROLLBACK_SIDE_EFFECTS}: rollback restores only the parent table rows. Disable rollback on this guard, or set rollback_scope: "rows_only" to capture the parent rows alone.`;
+  }
+  return null;
+}
+
 export const LIMITS = { nodes: 300, depth: 16, subqueries: 3, args: 20, values: 500, text: 500, pattern: 200 };
 
 const DECIMAL_RE = /^-?(0|[1-9]\d{0,29})(\.\d{1,12})?$/;

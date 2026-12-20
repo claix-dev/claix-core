@@ -3,7 +3,7 @@
 import type { GuardConfig } from "../config/guards.ts";
 import type { Target } from "../db/target.ts";
 import { describeTables } from "../retrieve/run.ts";
-import { checkPolicyRule, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
+import { checkPolicyRule, rollbackSideEffectIssue, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
 import { withGuardSession } from "./session.ts";
 import type { TableName } from "./types.ts";
 
@@ -43,6 +43,8 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
       const { issues: all } = checkPolicyRule(stored.rule, guard.operation, schema);
       // A create permission names tables that do not exist yet.
       const issues = guard.operation === "create" ? all.filter((issue) => !issue.code.startsWith("unknown_table:")) : all;
+      const sideEffects = rollbackSideEffectIssue(guard.rollbackEnabled, guard.rollbackScope, stored.rule);
+      if (sideEffects) issues.push({ path: "rollback_scope", code: sideEffects });
       reports.push({ guard: guard.name, rule: stored.id, ok: issues.length === 0, issues: issues.map((issue) => `${issue.path}: ${issue.code}`) });
     }
   }

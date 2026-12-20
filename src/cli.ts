@@ -24,6 +24,7 @@ Usage:
   claix validate          Check config files, then every route and guard rule against the live database
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
+  claix rollback verify <id>
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -184,6 +185,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     process.stdout.write(`Usage:
   claix rollback list [--table <name>] [--last <n>]
   claix rollback show <id>
+  claix rollback verify <id> [--json]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -191,6 +193,16 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     return;
   }
   const { root, config, store } = await rollbackRootFromConfig();
+  const lookup = (id: string) => {
+    try {
+      return store.findRollback(root, id);
+    } catch (error) {
+      if (error instanceof store.AmbiguousRollbackId) {
+        fatal("ambiguous id", [`"${id}" matches ${error.matches.join(", ")}`]);
+      }
+      throw error;
+    }
+  };
   if (action === "list") {
     const args = parseArgs({
       args: argv.slice(1),
@@ -208,16 +220,55 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   if (action === "show") {
     const id = argv[1];
     if (!id) fatal("missing id", ["usage: claix rollback show <id>"]);
-    const record = store.findRollback(root, id);
+    const record = lookup(id);
     if (!record) fatal("not found", [`no rollback matches "${id}"`]);
     const sql = store.readRollbackSql(root, record);
     process.stdout.write(sql.endsWith("\n") ? sql : `${sql}\n`);
     return;
   }
+  if (action === "verify") {
+    const args = parseArgs({
+      args: argv.slice(1),
+      options: { json: { type: "boolean" } },
+      allowPositionals: true,
+    });
+    const id = args.positionals[0];
+    if (!id) fatal("missing id", ["usage: claix rollback verify <id> [--json]"]);
+    const record = lookup(id);
+    if (!record) fatal("not found", [`no rollback matches "${id}"`]);
+    if (!record.probes) fatal("no probes", [`rollback "${record.decisionId}" has no stored row probes to verify`]);
+    const { env } = boot();
+    if (!env.db) fatal("database_not_configured", env.dbIssues);
+    const { withGuardSession } = await import("./guard/session.ts");
+    const { formatRollbackVerify, verifyRollbackPlan } = await import("./guard/rollback/verify.ts");
+    const target = { settings: env.db, policy: env.ssrf };
+    const result = await withGuardSession(target, (session) => verifyRollbackPlan(session, record.probes!));
+    if (args.values.json) {
+      process.stdout.write(JSON.stringify({
+        decision_id: record.decisionId,
+        id: record.id,
+        status: result.status,
+        drifted: result.drifted,
+        rows: result.rows,
+        table: record.tableName,
+        scope: record.scope,
+      }) + "\n");
+      return;
+    }
+    process.stdout.write(formatRollbackVerify(result));
+    return;
+  }
   if (action === "rm") {
     const id = argv[1];
     if (!id) fatal("missing id", ["usage: claix rollback rm <id>"]);
-    if (!store.removeRollback(root, id)) fatal("not found", [`no rollback matches "${id}"`]);
+    try {
+      if (!store.removeRollback(root, id)) fatal("not found", [`no rollback matches "${id}"`]);
+    } catch (error) {
+      if (error instanceof store.AmbiguousRollbackId) {
+        fatal("ambiguous id", [`"${id}" matches ${error.matches.join(", ")}`]);
+      }
+      throw error;
+    }
     process.stdout.write(`removed ${id}\n`);
     return;
   }

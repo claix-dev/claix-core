@@ -9,6 +9,7 @@ import { captureMysql, emitMysqlRollbackSql } from "./mysql.ts";
 import { captureSqlite, emitSqliteRollbackSql } from "./sqlite.ts";
 import { prepareSqlServerRollback } from "./sqlserver.ts";
 import { failRollback, type RollbackArtifact, type RollbackPreparation } from "./types.ts";
+import { probesFromMysql, probesFromPg, probesFromSqlite } from "./probes.ts";
 import { analyzePg } from "../pg.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -25,6 +26,7 @@ export type PrepareRollbackInput = {
   session?: Session;
   table?: LiveTable;
   open: <T>(work: (session: Session) => Promise<T>) => Promise<T>;
+  rowsOnly?: boolean;
 };
 
 function rollbackDenied(error: unknown): never {
@@ -83,15 +85,16 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
       if (!input.session || !input.table) {
         failRollback("rollback_capture_failed", "Missing the read session or target table for rollback capture.");
       }
+      const rowsOnly = input.rowsOnly === true;
       if (input.dialect === "postgres") {
-        const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows);
-        artifact = emitRollbackSql(capture, input.decisionId, context.capturedAt, input.sql);
+        const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        artifact = { ...emitRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromPg(capture) };
       } else if (input.dialect === "mysql") {
-        const capture = await captureMysql(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows);
-        artifact = emitMysqlRollbackSql(capture, input.decisionId, context.capturedAt, input.sql);
+        const capture = await captureMysql(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        artifact = { ...emitMysqlRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromMysql(capture) };
       } else if (input.dialect === "sqlite") {
-        const capture = await captureSqlite(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows);
-        artifact = emitSqliteRollbackSql(capture, input.decisionId, context.capturedAt, input.sql);
+        const capture = await captureSqlite(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        artifact = { ...emitSqliteRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromSqlite(capture) };
       } else {
         artifact = await prepareSqlServerRollback(
           input.session,
@@ -102,8 +105,10 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
           input.maxRows,
           input.decisionId,
           context.capturedAt,
+          rowsOnly,
         );
       }
+      if (rowsOnly && artifact.scope === "rows") artifact = { ...artifact, scope: "rows_only" };
     }
     return { status: "ready", artifact, capturedAt: context.capturedAt, expiresAt };
   } catch (error) {

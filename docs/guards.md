@@ -32,6 +32,7 @@ rules:
 | `exists`, `count`, `agg` | Related rows |
 | `row_count`, `batch`, `recent_actions` | Batch size and rate. `recent_actions` accepts optional `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. |
 | `allow_cascade`, `allow_triggers` | Opt in to inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers. Default is deny. |
+| `rollback`, `rollback_scope` | Guard-level. `rollback: true` captures reverse SQL on allow, including after a `needs_approval` redeem. `rollback_scope` is `strict` (default) or `rows_only`. `strict` rejects `allow_cascade` / `allow_triggers` on the same guard. |
 
 Unqualified tables resolve to `public` (Postgres), `dbo` (SQL Server), `main` (SQLite), or `CLAIX_DB_NAME` (MySQL/MariaDB). Set `CLAIX_DB_SCHEMA` to use another schema, such as `sales` or `app`. `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.
 

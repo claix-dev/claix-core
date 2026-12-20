@@ -5,7 +5,7 @@ import type { MysqlConnection } from "../db/mysql.ts";
 import type { SqlServerConnection } from "../db/sqlserver.ts";
 import type { SqliteConnection } from "../db/sqlite.ts";
 import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqlite } from "../db/target.ts";
-import { pgTableSignature, safePgTable } from "./rollback/pg-catalog.ts";
+import { pgTableSignature, plainPgTable, safePgTable } from "./rollback/pg-catalog.ts";
 import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 
 const STATEMENT_TIMEOUT_MS = 5_000;
@@ -28,6 +28,7 @@ export type Session = {
 const PG_CATALOG = `
 select n.nspname as schema, c.relname as name, c.relkind::text as kind,
   case when ${safePgTable} then ${pgTableSignature} end as rollback_signature,
+  case when ${plainPgTable} then ${pgTableSignature} end as rollback_plain_signature,
   coalesce((
     select json_agg(json_build_object(
       'name', a.attname,
@@ -72,6 +73,7 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
         name: String(row.name),
         kind: pgKind(String(row.kind)),
         pgRollbackSignature: typeof row.rollback_signature === "string" ? row.rollback_signature : undefined,
+        pgRollbackPlainSignature: typeof row.rollback_plain_signature === "string" ? row.rollback_plain_signature : undefined,
         columns: (JSON.parse(String(row.columns)) as Record<string, unknown>[]).map((col): LiveColumn => ({
           name: String(col.name),
           type: mapPgType(String(col.typname), col.array === true),

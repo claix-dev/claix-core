@@ -1,7 +1,9 @@
 // Only ordinary, persistent tables without cross-table side effects. These
 // fragments are used both at capture and again when the human runs the script.
-export const safePgTable = `c.relkind = 'r' and c.relpersistence = 'p' and not c.relrowsecurity and not c.relhasrules
-  and not exists (select 1 from pg_catalog.pg_inherits inh where c.oid in (inh.inhrelid, inh.inhparent))
+export const plainPgTable = `c.relkind = 'r' and c.relpersistence = 'p' and not c.relrowsecurity and not c.relhasrules
+  and not exists (select 1 from pg_catalog.pg_inherits inh where c.oid in (inh.inhrelid, inh.inhparent))`;
+
+export const safePgTable = `${plainPgTable}
   and not exists (select 1 from pg_catalog.pg_trigger tr where tr.tgrelid = c.oid and not tr.tgisinternal)
   and not exists (select 1 from pg_catalog.pg_constraint fk where fk.confrelid = c.oid and fk.contype = 'f'
     and (fk.confdeltype in ('c', 'n', 'd') or fk.confupdtype in ('c', 'n', 'd')))`;

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { activeRules } from "../config/guards.ts";
 import type { CoreContext } from "../context.ts";
 import { HttpError } from "../http.ts";
-import { check, type Decision } from "./check.ts";
+import { captureRollbackIfNeeded, check, type Decision } from "./check.ts";
 import {
   maybeAutoPrune,
   resolveRollbackRoot,
@@ -17,6 +17,7 @@ import {
   shouldStoreRollback,
 } from "./rollback/webhook.ts";
 import { hashStatement, type ApprovalSnapshot } from "./approval.ts";
+import { stampArtifact } from "./rollback/meta.ts";
 import { dialectOf, explainDbError, withGuardSession } from "./session.ts";
 import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
 
@@ -177,12 +178,81 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     };
   }
 
+  if (claimed) {
+    const snapshot = claimed;
+    if (snapshot.statementHash !== hashStatement(request.sql, request.params)) {
+      result = denyRollback(result, "approval_state_drift", "The statement or parameters changed since the approval was requested.");
+    } else if (result.allowed || result.needsApproval) {
+      const rowCount = result.rowCount ?? 0;
+      const pksHash = result.pksHash ?? null;
+      if (rowCount !== snapshot.rowCount || pksHash !== snapshot.pksHash) {
+        result = denyRollback(result, "approval_state_drift", "The rows this write would touch changed since the approval was requested.");
+      } else {
+        result = {
+          ...result,
+          allowed: true,
+          needsApproval: false,
+          code: "allowed",
+          reason: "The approved write still matches the rows that were reviewed.",
+          violations: [],
+        };
+      }
+    }
+  } else if (result.needsApproval) {
+    ctx.approvals.save(decisionId, {
+      statementHash: hashStatement(request.sql, request.params),
+      rowCount: result.rowCount ?? 0,
+      pksHash: result.pksHash ?? null,
+      createdAt: Date.now(),
+    });
+  }
+
+  if (claimed && result.allowed && !result.rollback) {
+    try {
+      result = await captureRollbackIfNeeded({
+        dialect,
+        sql: request.sql,
+        params: request.params,
+        rules,
+        unmatched: ctx.env.guardUnmatched,
+        sessionSchema: target?.settings.schema
+          ?? (dialect === "sqlserver" ? "dbo" : dialect === "sqlite" ? "main" : dialect === "mysql" ? "" : "public"),
+        now: new Date(started).toISOString(),
+        open: (work) => {
+          if (!target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));
+          return withGuardSession(target, work);
+        },
+        recent: async (windowSeconds, sameTable, operation, table) => ctx.tracer.recentAllowed(windowSeconds, sameTable, operation, table),
+        rollback: { decisionId, defaults: rollbackCfg },
+        tenant: tenant.scope,
+        actions: ctx.tracer.actions,
+        actorId: call.actorId ?? null,
+        tenantKey: tenant.tenantKey,
+      }, result);
+    } catch (error) {
+      const detail = error instanceof HttpError ? error.message : explainDbError(error);
+      result = denyRollback(
+        result,
+        "rollback_capture_failed",
+        `Guard could not prepare rollback SQL, so it denies the write. ${detail}`.slice(0, 500),
+      );
+    }
+  }
+
+  const statementHash = hashStatement(request.sql, request.params);
   let rollbackMeta: CheckResponse["rollback"];
   if (result.rollback?.status === "plan_disabled") {
     rollbackMeta = { status: "plan_disabled" };
   } else if (result.rollback?.status === "ready" && result.allowed) {
     const prepared = result.rollback;
-    const artifact = prepared.artifact;
+    const artifact = stampArtifact(prepared.artifact, {
+      statementHash,
+      expectedRowCount: result.rowCount ?? prepared.artifact.rowCount,
+      pksHash: result.pksHash ?? null,
+      tenant: tenant.tenantKey,
+      actor: call.actorId ?? null,
+      scope: prepared.artifact.scope,
+    });
     const mode = rollbackCfg.webhook.mode;
     let pushed = false;
 
@@ -195,6 +265,11 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         dialect,
         operation: result.operation,
         table: result.table,
+        statementHash,
+        expectedRowCount: result.rowCount ?? artifact.rowCount,
+        pksHash: result.pksHash ?? null,
+        tenant: tenant.tenantKey,
+        actor: call.actorId ?? null,
       });
       if (!delivery.ok) {
         ctx.log.warn("guard.rollback_webhook_failed", {
@@ -224,6 +299,11 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           table: result.table,
           dialect,
           artifact,
+          statementHash,
+          expectedRowCount: result.rowCount ?? artifact.rowCount,
+          pksHash: result.pksHash ?? null,
+          tenant: tenant.tenantKey,
+          actor: call.actorId ?? null,
         });
         rollbackMeta = {
           status: "ready",
@@ -254,35 +334,6 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         pushed: true,
       };
     }
-  }
-
-  if (claimed) {
-    const snapshot = claimed;
-    if (snapshot.statementHash !== hashStatement(request.sql, request.params)) {
-      result = denyRollback(result, "approval_state_drift", "The statement or parameters changed since the approval was requested.");
-    } else if (result.allowed || result.needsApproval) {
-      const rowCount = result.rowCount ?? 0;
-      const pksHash = result.pksHash ?? null;
-      if (rowCount !== snapshot.rowCount || pksHash !== snapshot.pksHash) {
-        result = denyRollback(result, "approval_state_drift", "The rows this write would touch changed since the approval was requested.");
-      } else {
-        result = {
-          ...result,
-          allowed: true,
-          needsApproval: false,
-          code: "allowed",
-          reason: "The approved write still matches the rows that were reviewed.",
-          violations: [],
-        };
-      }
-    }
-  } else if (result.needsApproval) {
-    ctx.approvals.save(decisionId, {
-      statementHash: hashStatement(request.sql, request.params),
-      rowCount: result.rowCount ?? 0,
-      pksHash: result.pksHash ?? null,
-      createdAt: Date.now(),
-    });
   }
 
   const latency = Date.now() - started;

@@ -21,6 +21,11 @@ export type RollbackWebhookEvent = {
   dialect: string;
   operation: string;
   table: string | null;
+  statementHash?: string | null;
+  expectedRowCount?: number | null;
+  pksHash?: string | null;
+  tenant?: string | null;
+  actor?: string | null;
 };
 
 export type RollbackWebhookResult =
@@ -139,6 +144,11 @@ export async function postRollbackWebhook(
     row_count: event.artifact.rowCount,
     sha256: sha256Hex(event.artifact.sql),
     rollback_sql: event.artifact.sql,
+    statement_hash: event.statementHash ?? null,
+    expected_row_count: event.expectedRowCount ?? event.artifact.rowCount,
+    pks_hash: event.pksHash ?? null,
+    tenant: event.tenant ?? null,
+    actor: event.actor ?? null,
   });
   const signature = signRollbackWebhook(secret, timestamp, rawJson);
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;

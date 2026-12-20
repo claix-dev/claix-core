@@ -1,15 +1,20 @@
 // Local rollback archive: gzip SQL under .claix/rollbacks/YYYY-MM-DD/ plus a
 // tiny SQLite index. No encryption — this lives on the developer's machine.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
-  writeFileSync,
+  writeSync,
 } from "node:fs";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -20,7 +25,7 @@ function openSqliteIndex(file: string): DatabaseSync {
   const { DatabaseSync } = loadNodeSqlite();
   return new DatabaseSync(file);
 }
-import type { RollbackArtifact } from "./types.ts";
+import type { RollbackArtifact, RollbackVerifyPlan } from "./types.ts";
 import { DEFAULT_WEBHOOK, type RollbackWebhookConfig } from "./webhook.ts";
 
 export type RollbackDefaults = {
@@ -46,12 +51,24 @@ export type RollbackRecord = {
   dialect: string;
   sha256: string;
   relativePath: string;
+  statementHash: string | null;
+  expectedRowCount: number | null;
+  pksHash: string | null;
+  tenant: string | null;
+  actor: string | null;
+  probes: RollbackVerifyPlan | null;
 };
+
+export class AmbiguousRollbackId extends Error {
+  constructor(readonly query: string, readonly matches: string[]) {
+    super(`rollback id "${query}" matches more than one record`);
+  }
+}
 
 const SCHEMA = `
 create table if not exists rollbacks (
-  id text primary key,
-  decision_id text not null,
+  decision_id text primary key,
+  id text not null,
   created_at text not null,
   operation text not null,
   table_name text not null,
@@ -60,19 +77,116 @@ create table if not exists rollbacks (
   bytes integer not null,
   dialect text not null,
   sha256 text not null,
-  relative_path text not null unique
+  relative_path text not null unique,
+  statement_hash text,
+  expected_row_count integer,
+  pks_hash text,
+  tenant text,
+  actor text,
+  probes_json text
 );
 create index if not exists rollbacks_created_at on rollbacks (created_at);
 create index if not exists rollbacks_table on rollbacks (table_name);
+create index if not exists rollbacks_short_id on rollbacks (id);
 `;
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 let lastPruneAt = 0;
 
-function openIndex(root: string): DatabaseSync {
-  mkdirSync(root, { recursive: true });
-  const db = openSqliteIndex(path.join(root, "index.sqlite"));
+function ensureDir(dir: string) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Windows ignores POSIX modes.
+  }
+}
+
+function atomicWrite(absolute: string, data: Buffer) {
+  ensureDir(path.dirname(absolute));
+  const tmp = `${absolute}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    // Windows ignores POSIX modes.
+  }
+  renameSync(tmp, absolute);
+  try {
+    chmodSync(absolute, 0o600);
+  } catch {
+    // Windows ignores POSIX modes.
+  }
+}
+
+function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
+  return db.prepare("pragma table_info(rollbacks)").all() as { name: string; pk: number }[];
+}
+
+function migrateIndex(db: DatabaseSync) {
+  const columns = tableColumns(db);
+  if (columns.length === 0) {
+    db.exec(SCHEMA);
+    return;
+  }
+  const names = new Set(columns.map((column) => column.name));
+  const decisionPk = columns.some((column) => column.name === "decision_id" && Number(column.pk) === 1);
+  if (decisionPk && names.has("probes_json") && names.has("statement_hash")) {
+    db.exec(SCHEMA);
+    return;
+  }
+  db.exec(`
+    create table rollbacks_v2 (
+      decision_id text primary key,
+      id text not null,
+      created_at text not null,
+      operation text not null,
+      table_name text not null,
+      scope text not null,
+      row_count integer not null,
+      bytes integer not null,
+      dialect text not null,
+      sha256 text not null,
+      relative_path text not null unique,
+      statement_hash text,
+      expected_row_count integer,
+      pks_hash text,
+      tenant text,
+      actor text,
+      probes_json text
+    );
+  `);
+  const short = names.has("id") ? "id" : "substr(replace(decision_id, '-', ''), 1, 8)";
+  db.exec(`
+    insert into rollbacks_v2 (
+      decision_id, id, created_at, operation, table_name, scope, row_count, bytes,
+      dialect, sha256, relative_path, statement_hash, expected_row_count, pks_hash, tenant, actor, probes_json
+    )
+    select decision_id, ${short}, created_at, operation, table_name, scope, row_count, bytes,
+      dialect, sha256, relative_path, null, row_count, null, null, null, null
+    from rollbacks;
+    drop table rollbacks;
+    alter table rollbacks_v2 rename to rollbacks;
+  `);
   db.exec(SCHEMA);
+}
+
+function openIndex(root: string): DatabaseSync {
+  ensureDir(root);
+  const file = path.join(root, "index.sqlite");
+  const db = openSqliteIndex(file);
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    // Windows ignores POSIX modes.
+  }
+  migrateIndex(db);
   return db;
 }
 
@@ -96,6 +210,15 @@ function timeStamp(iso: string): string {
   return `${hh}${mm}${ss}`;
 }
 
+function parseProbes(raw: unknown): RollbackVerifyPlan | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return JSON.parse(raw) as RollbackVerifyPlan;
+  } catch {
+    return null;
+  }
+}
+
 function rowOf(raw: Record<string, unknown>): RollbackRecord {
   return {
     id: String(raw.id),
@@ -109,6 +232,12 @@ function rowOf(raw: Record<string, unknown>): RollbackRecord {
     dialect: String(raw.dialect),
     sha256: String(raw.sha256),
     relativePath: String(raw.relative_path),
+    statementHash: raw.statement_hash == null ? null : String(raw.statement_hash),
+    expectedRowCount: raw.expected_row_count == null ? null : Number(raw.expected_row_count),
+    pksHash: raw.pks_hash == null ? null : String(raw.pks_hash),
+    tenant: raw.tenant == null ? null : String(raw.tenant),
+    actor: raw.actor == null ? null : String(raw.actor),
+    probes: parseProbes(raw.probes_json),
   };
 }
 
@@ -125,9 +254,14 @@ export function saveRollback(input: {
   table: string | null;
   dialect: string;
   artifact: RollbackArtifact;
+  statementHash?: string | null;
+  expectedRowCount?: number | null;
+  pksHash?: string | null;
+  tenant?: string | null;
+  actor?: string | null;
 }): RollbackRecord {
   const root = input.root;
-  mkdirSync(root, { recursive: true });
+  ensureDir(root);
   const day = dayFolder(input.capturedAt);
   const tablePart = sanitize((input.table ?? "unknown").replace(".", "_"));
   const op = sanitize(input.operation.toLowerCase());
@@ -135,11 +269,10 @@ export function saveRollback(input: {
   const fileName = `${timeStamp(input.capturedAt)}_${op}_${tablePart}_${id}.sql.gz`;
   const relativePath = path.join(day, fileName).split(path.sep).join("/");
   const absolute = path.join(root, day, fileName);
-  mkdirSync(path.dirname(absolute), { recursive: true });
 
   const plain = Buffer.from(input.artifact.sql, "utf8");
   const sha256 = createHash("sha256").update(plain).digest("hex");
-  writeFileSync(absolute, gzipSync(plain, { level: 6 }));
+  atomicWrite(absolute, gzipSync(plain, { level: 6 }));
 
   const record: RollbackRecord = {
     id,
@@ -153,17 +286,25 @@ export function saveRollback(input: {
     dialect: input.dialect,
     sha256,
     relativePath,
+    statementHash: input.statementHash ?? null,
+    expectedRowCount: input.expectedRowCount ?? input.artifact.rowCount,
+    pksHash: input.pksHash ?? null,
+    tenant: input.tenant ?? null,
+    actor: input.actor ?? null,
+    probes: input.artifact.probes ?? null,
   };
 
-  const db = openIndex(root);
+  let db: DatabaseSync | undefined;
   try {
+    db = openIndex(root);
     db.prepare(`
       insert into rollbacks (
-        id, decision_id, created_at, operation, table_name, scope,
-        row_count, bytes, dialect, sha256, relative_path
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      on conflict(id) do update set
-        decision_id=excluded.decision_id,
+        decision_id, id, created_at, operation, table_name, scope,
+        row_count, bytes, dialect, sha256, relative_path,
+        statement_hash, expected_row_count, pks_hash, tenant, actor, probes_json
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      on conflict(decision_id) do update set
+        id=excluded.id,
         created_at=excluded.created_at,
         operation=excluded.operation,
         table_name=excluded.table_name,
@@ -172,10 +313,16 @@ export function saveRollback(input: {
         bytes=excluded.bytes,
         dialect=excluded.dialect,
         sha256=excluded.sha256,
-        relative_path=excluded.relative_path
+        relative_path=excluded.relative_path,
+        statement_hash=excluded.statement_hash,
+        expected_row_count=excluded.expected_row_count,
+        pks_hash=excluded.pks_hash,
+        tenant=excluded.tenant,
+        actor=excluded.actor,
+        probes_json=excluded.probes_json
     `).run(
-      record.id,
       record.decisionId,
+      record.id,
       record.createdAt,
       record.operation,
       record.tableName,
@@ -185,9 +332,22 @@ export function saveRollback(input: {
       record.dialect,
       record.sha256,
       record.relativePath,
+      record.statementHash,
+      record.expectedRowCount,
+      record.pksHash,
+      record.tenant,
+      record.actor,
+      record.probes ? JSON.stringify(record.probes) : null,
     );
+  } catch (error) {
+    try {
+      unlinkSync(absolute);
+    } catch {
+      // The index is the source of truth; a leftover file is cleaned on the next prune.
+    }
+    throw error;
   } finally {
-    db.close();
+    db?.close();
   }
   return record;
 }
@@ -218,13 +378,17 @@ export function findRollback(root: string, idOrDecision: string): RollbackRecord
   if (!existsSync(path.join(root, "index.sqlite"))) return null;
   const db = openIndex(root);
   try {
-    const row = db.prepare(`
+    const exact = db.prepare(`select * from rollbacks where decision_id = ? or id = ?`).all(idOrDecision, idOrDecision) as Record<string, unknown>[];
+    if (exact.length === 1) return rowOf(exact[0]);
+    if (exact.length > 1) throw new AmbiguousRollbackId(idOrDecision, exact.map((row) => String(row.decision_id)));
+    const prefix = db.prepare(`
       select * from rollbacks
-      where id = ? or decision_id = ? or decision_id like ?
+      where decision_id like ? or id like ?
       order by created_at desc
-      limit 1
-    `).get(idOrDecision, idOrDecision, `${idOrDecision}%`) as Record<string, unknown> | undefined;
-    return row ? rowOf(row) : null;
+    `).all(`${idOrDecision}%`, `${idOrDecision}%`) as Record<string, unknown>[];
+    if (prefix.length === 0) return null;
+    if (prefix.length > 1) throw new AmbiguousRollbackId(idOrDecision, prefix.map((row) => String(row.decision_id)));
+    return rowOf(prefix[0]);
   } finally {
     db.close();
   }
@@ -259,7 +423,7 @@ export function removeRollback(root: string, idOrDecision: string): boolean {
   if (!record) return false;
   const db = openIndex(root);
   try {
-    db.prepare(`delete from rollbacks where id = ?`).run(record.id);
+    db.prepare(`delete from rollbacks where decision_id = ?`).run(record.decisionId);
   } finally {
     db.close();
   }
@@ -269,7 +433,7 @@ export function removeRollback(root: string, idOrDecision: string): boolean {
 
 export function clearRollbacks(root: string): number {
   const records = listRollbacks(root, { last: 100_000 });
-  for (const record of records) removeRollback(root, record.id);
+  for (const record of records) removeRollback(root, record.decisionId);
   return records.length;
 }
 
@@ -296,7 +460,7 @@ export function pruneRollbacks(
   if (olderThanMs !== undefined) {
     for (const record of records) {
       if (now - Date.parse(record.createdAt) >= olderThanMs) {
-        if (removeRollback(root, record.id)) removed += 1;
+        if (removeRollback(root, record.decisionId)) removed += 1;
       }
     }
   }
@@ -305,18 +469,16 @@ export function pruneRollbacks(
     const budget = options.maxStorageMb * 1024 * 1024;
     let remaining = listRollbacks(root, { last: 100_000 });
     let total = remaining.reduce((sum, row) => sum + row.bytes, 0);
-    // FIFO by created_at ascending.
     remaining = remaining.slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     for (const record of remaining) {
       if (total <= budget) break;
-      if (removeRollback(root, record.id)) {
+      if (removeRollback(root, record.decisionId)) {
         total -= record.bytes;
         removed += 1;
       }
     }
   }
 
-  // Drop orphan day folders not referenced by the index.
   if (existsSync(root)) {
     for (const entry of readdirSync(root)) {
       if (!DAY.test(entry)) continue;

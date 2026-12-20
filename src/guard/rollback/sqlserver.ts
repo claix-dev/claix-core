@@ -367,7 +367,12 @@ function parseWrite(
 // Keep metadata visibility and non-table effects in the same predicate used by
 // preflight and the inverse. The DB-level grant is needed for policy/view
 // metadata; explicit metadata denials can obscure otherwise invisible effects.
-function catalog(schema: string, name: string): string {
+function catalog(schema: string, name: string, rowsOnly = false): string {
+  const sideEffects = rowsOnly ? "" : `
+  AND OBJECTPROPERTY(t.object_id, 'TableHasForeignRef') = 0
+  AND OBJECTPROPERTY(t.object_id, 'TableHasForeignKey') = 0
+  AND NOT EXISTS (SELECT 1 FROM sys.triggers AS tr WHERE tr.parent_id = t.object_id)
+  AND NOT EXISTS (SELECT 1 FROM sys.foreign_keys AS fk WHERE fk.parent_object_id = t.object_id OR fk.referenced_object_id = t.object_id)`;
   return `SELECT m.doc, CONVERT(varchar(64), HASHBYTES('SHA2_256', m.doc), 2) AS signature
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
@@ -420,11 +425,8 @@ WHERE s.name = ${schema} AND t.name = ${name}
   AND COALESCE(JSON_VALUE(features.doc, '$.is_node'), 'false') = 'false'
   AND COALESCE(JSON_VALUE(features.doc, '$.is_edge'), 'false') = 'false'
   AND COALESCE(JSON_VALUE(features.doc, '$.data_retention_period'), '-1') = '-1'
-  AND OBJECTPROPERTY(t.object_id, 'TableHasForeignRef') = 0
-  AND OBJECTPROPERTY(t.object_id, 'TableHasForeignKey') = 0
-  AND NOT EXISTS (SELECT 1 FROM sys.triggers AS tr WHERE tr.parent_id = t.object_id)
+  ${sideEffects}
   AND NOT EXISTS (SELECT 1 FROM sys.check_constraints AS ck WHERE ck.parent_object_id = t.object_id)
-  AND NOT EXISTS (SELECT 1 FROM sys.foreign_keys AS fk WHERE fk.parent_object_id = t.object_id OR fk.referenced_object_id = t.object_id)
   AND NOT EXISTS (SELECT 1 FROM sys.fulltext_indexes AS fi WHERE fi.object_id = t.object_id)
   AND NOT EXISTS (SELECT 1 FROM sys.change_tracking_tables AS ct WHERE ct.object_id = t.object_id)
   AND NOT EXISTS (SELECT 1 FROM sys.security_predicates AS p WHERE p.target_object_id = t.object_id)
@@ -762,6 +764,7 @@ function emit(
   decisionId: string,
   capturedAt: string,
   original: string,
+  rowsOnly = false,
 ): RollbackArtifact {
   const table = qualified(target);
   const col = (i: number) => quote(cols[i].name);
@@ -833,7 +836,7 @@ IF @claix_identity_current IS NULL THROW 51000, 'Claix rollback: identity counte
 ${identityChecks.join("\n")}`;
   const disableIdentity = `EXEC sys.sp_executesql ${unicode(`SET IDENTITY_INSERT ${table} OFF;`)};`;
   const schemaGuard = `IF NOT EXISTS (SELECT 1 FROM (
-${catalog(unicode(target.schema), unicode(target.name))}
+${catalog(unicode(target.schema), unicode(target.name), rowsOnly)}
 ) AS m WHERE m.signature = '${target.signature}')
   THROW 51000, 'Claix rollback: target table or schema changed', 1;`;
   // Compile the actual writes only after the guard. Lower-level compilation
@@ -895,6 +898,7 @@ export async function prepareSqlServerRollback(
   maxRows: number,
   decisionId: string,
   capturedAt: string,
+  rowsOnly = false,
 ): Promise<RollbackArtifact> {
   if (
     !session.rollbackRead || !Number.isSafeInteger(maxRows) || maxRows < 1 ||
@@ -903,7 +907,7 @@ export async function prepareSqlServerRollback(
   ) return ambiguous();
   const p = new Parser(lex(sql), params);
   const operation = start(p, dml, table);
-  const meta = catalog("?", "?");
+  const meta = catalog("?", "?", rowsOnly);
   const args = [table.schema, table.name];
   const first = await session.rollbackRead(meta, args);
   if (first.length !== 1) return ambiguous();
@@ -924,7 +928,7 @@ export async function prepareSqlServerRollback(
   if (operation === "insert" && images.length !== plan.values.length) {
     return invalidCapture();
   }
-  return emit(
+  const artifact = emit(
     target,
     operation,
     plan.cols,
@@ -933,5 +937,18 @@ export async function prepareSqlServerRollback(
     decisionId,
     capturedAt,
     sql,
+    rowsOnly,
   );
+  const { probesFromSqlServer } = await import("./probes.ts");
+  return {
+    ...artifact,
+    scope: rowsOnly ? "rows_only" : artifact.scope,
+    probes: probesFromSqlServer({
+      schema: target.schema,
+      table: target.name,
+      columns: plan.cols,
+      operation,
+      rows: images,
+    }),
+  };
 }
