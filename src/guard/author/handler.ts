@@ -129,6 +129,8 @@ function readGuardFile(ctx: CoreContext, guard: GuardConfig) {
   const raw = YAML.parse(readFileSync(path.join(ctx.config.dir, guard.file), "utf8")) as Record<string, unknown>;
   const rules = Array.isArray(raw.rules) ? raw.rules as Record<string, unknown>[] : [];
   return {
+    // Every other key of the guard (enabled, rollback, rollback_scope, execute_on_allow, tables, ...) survives an edit.
+    base: Object.fromEntries(Object.entries(raw).filter(([key]) => !["description", "operation", "prompt", "needs_approval_prompt", "rules"].includes(key))),
     prompt: typeof raw.prompt === "string" ? raw.prompt : "",
     needsApprovalPrompt: typeof raw.needs_approval_prompt === "string" ? raw.needs_approval_prompt : null,
     description: typeof raw.description === "string" ? raw.description : null,
@@ -170,6 +172,8 @@ function guardDocument(input: {
   rules: PolicyRule[];
   previousIds: Map<string, string>;
   disabled: Record<string, unknown>[];
+  /** Settings of the file being edited that the model does not write. */
+  base?: Record<string, unknown>;
 }): Record<string, unknown> {
   const used = new Set(input.disabled.map((rule) => String(rule.id ?? "")));
   const rules = input.rules.map((rule, index) => {
@@ -180,6 +184,7 @@ function guardDocument(input: {
     return ruleDocument(rule, id, input.operation);
   });
   return {
+    ...(input.base ?? {}),
     ...(input.summary ? { description: input.summary.slice(0, 600) } : {}),
     operation: input.operation,
     prompt: input.prompt.slice(0, 2000),
@@ -215,7 +220,8 @@ export async function authorGuard(ctx: CoreContext, request: AuthorRequest, cata
   try {
     catalog = await catalogOf(target);
   } catch (error) {
-    throw new HttpError(502, "catalog_failed", `Could not read the database catalog. ${error instanceof Error ? error.message.slice(0, 200) : ""}`.trim());
+    ctx.log.warn("guard_author.catalog_failed", { detail: error instanceof Error ? error.message.slice(0, 300) : "unknown" });
+    throw new HttpError(502, "catalog_failed", "Could not read the database catalog. Check CLAIX_DB_* and the server log.");
   }
   if (catalog.tables.length === 0) throw new HttpError(404, "no_tables", "The database role cannot see any table.");
   const context = buildContext(catalog, loadDataMap(ctx.config.dir).map);
@@ -264,10 +270,13 @@ export async function authorGuard(ctx: CoreContext, request: AuthorRequest, cata
     rules,
     previousIds: file?.ids ?? new Map(),
     disabled: (file?.disabled ?? []).filter((rule) => !drop.has(String(rule.title ?? "").toLowerCase())),
+    base: file?.base,
   });
   const yaml = `# ${existing ? "Edited" : "Written"} by Claix Core (POST /guards/author). Review it before agents rely on it.\n${YAML.stringify(document, { lineWidth: 0 })}`;
 
-  const relative = path.join("guards", `${name}.yaml`);
+  // An edit goes back to the file it came from (.yml and .json too), never to a new .yaml next to it.
+  const relative = existing ? existing.file : path.join("guards", `${name}.yaml`);
+  const asJson = existing ? path.extname(existing.file).toLowerCase() === ".json" : false;
   let saved: { saved: boolean; file: string; save_error?: string } = { saved: false, file: relative.replaceAll("\\", "/") };
   if (request.save) {
     if (rules.length === 0) {
@@ -280,7 +289,7 @@ export async function authorGuard(ctx: CoreContext, request: AuthorRequest, cata
       if (issues.length) {
         saved.save_error = `The generated YAML does not load: ${issues.map((issue) => issue.message).join("; ")}`;
       } else {
-        const written = writeConfigFile(ctx.config.dir, relative, yaml);
+        const written = writeConfigFile(ctx.config.dir, relative, asJson ? `${JSON.stringify(document, null, 2)}\n` : yaml);
         saved = { saved: written.saved, file: saved.file, ...(written.saved ? {} : { save_error: written.reason }) };
         if (written.saved) {
           try {

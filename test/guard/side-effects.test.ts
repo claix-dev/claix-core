@@ -99,3 +99,31 @@ test("INSERT proceeds when the rule sets allow_triggers", async () => {
   const d = await run("insert into triggered (id, n) values (3, 3)", [permit("insert", "ins", { applies_to: ["public.triggered"], allow_triggers: true })]);
   assert.equal(d.allowed, true, `${d.code}: ${d.reason}`);
 });
+
+test("L17: a PostgreSQL rewrite rule counts as a side effect like a trigger", async () => {
+  await db.exec(`
+    create table ruled (id int primary key, n int);
+    create table ruled_log (id int, n int);
+    create rule ruled_copy as on insert to ruled do also insert into ruled_log values (new.id, new.n);
+  `);
+  const rule = permit("insert", "ins", { applies_to: ["public.ruled"] });
+  const d = await run("insert into ruled values (1, 1)", [rule]);
+  assert.equal(d.code, "untracked_write_trigger");
+  assert.match(d.reason, /rule ruled_copy/);
+  const ok = await run("insert into ruled values (1, 1)", [permit("insert", "ins", { applies_to: ["public.ruled"], allow_triggers: true })]);
+  assert.equal(ok.allowed, true, `${ok.code}: ${ok.reason}`);
+});
+
+test("L17: the side-effect cache is keyed by database target", async () => {
+  const { readSideEffects } = await import("../../src/guard/side-effects.ts");
+  clearSideEffectCache();
+  const fake = (trigger: string) => ({
+    sideEffects: async () => ({ cascade: [], triggers: trigger ? [trigger] : [] }),
+  }) as never;
+  const first = await readSideEffects(fake(""), "mysql", "shop", "orders", "db-a");
+  const second = await readSideEffects(fake("audit_ai"), "mysql", "shop", "orders", "db-b");
+  assert.deepEqual(first.triggers, []);
+  assert.deepEqual(second.triggers, ["audit_ai"]);
+  const uncached = await readSideEffects(fake("other_ai"), "mysql", "shop", "orders");
+  assert.deepEqual(uncached.triggers, ["other_ai"]);
+});

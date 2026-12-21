@@ -71,7 +71,7 @@ test("provider errors become LlmError with the status", async () => {
   try {
     await assert.rejects(
       completeJson({ provider: "openai", baseUrl: fake.url, model: "m", key: "k", custom: true }, { system: "s", user: "u", maxTokens: 5 }),
-      (error: unknown) => error instanceof LlmError && error.status === 429 && /slow down/.test(error.message),
+      (error: unknown) => error instanceof LlmError && error.status === 429 && !/slow down/.test(error.message) && /slow down/.test(error.detail ?? ""),
     );
   } finally {
     await fake.close();

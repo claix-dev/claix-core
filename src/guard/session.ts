@@ -2,9 +2,13 @@
 // reads: the catalog, the rows a statement would touch, and the tables the rules look at.
 import { mapMysqlType, mapPgType, mapSqlServerType, mapSqliteType } from "../db/column-types.ts";
 import type { MysqlConnection } from "../db/mysql.ts";
+import { pgParam, sqliteBound, sqlServerBound } from "../db/params.ts";
+import { sessionSettingsFor } from "../db/session-settings.ts";
 import type { SqlServerConnection } from "../db/sqlserver.ts";
 import type { SqliteConnection } from "../db/sqlite.ts";
-import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqlite } from "../db/target.ts";
+import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqliteReader } from "../db/target.ts";
+
+export { sessionSettingsFor } from "../db/session-settings.ts";
 import { pgTableSignature, plainPgTable, safePgTable } from "./rollback/pg-catalog.ts";
 import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 
@@ -86,10 +90,10 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
       }));
     },
     async run(sql, params) {
-      const rows = await query(sql, params.map(pgParam));
+      const rows = await query(sql, params.map((value, i) => pgParam(value, i)));
       return rows[0] ?? {};
     },
-    rollbackRead: (sql, params) => query(sql, params.map(pgParam)),
+    rollbackRead: (sql, params) => query(sql, params.map((value, i) => pgParam(value, i))),
     async sideEffects(schema, table) {
       const fks = await query(
         `select n.nspname as schema, c.relname as table, fk.confdeltype as on_delete, fk.confupdtype as on_update
@@ -124,26 +128,6 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
       };
     },
   };
-}
-
-/** Agent parameters go as text with an unknown type, so PostgreSQL infers each one from where it is used. */
-function pgParam(value: unknown): unknown {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "string" || typeof value === "boolean") return value;
-  if (typeof value === "number" || typeof value === "bigint") return String(value);
-  if (Array.isArray(value)) return pgArrayLiteral(value);
-  return JSON.stringify(value);
-}
-
-/** JS array -> PostgreSQL array literal text, so the server parses it with the element type it infers. */
-function pgArrayLiteral(items: unknown[]): string {
-  const element = (item: unknown): string => {
-    if (item === null || item === undefined) return "NULL";
-    if (Array.isArray(item)) return pgArrayLiteral(item);
-    const text = typeof item === "object" ? JSON.stringify(item) : String(item);
-    return `"${text.replace(/[\\"]/g, (ch) => `\\${ch}`)}"`;
-  };
-  return `{${items.map(element).join(",")}}`;
 }
 
 function mysqlCast(dataType: string, columnType: string): string | null {
@@ -268,48 +252,10 @@ export function dialectOf(engine: Target["settings"]["engine"]): Dialect {
   return "mysql";
 }
 
-function sqlLiteral(value: unknown, national: boolean): string {
-  if (value === null || value === undefined) return "NULL";
-  if (typeof value === "boolean") return value ? "1" : "0";
-  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "NULL";
-  if (typeof value === "bigint") return value.toString();
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  const quoted = `'${text.replace(/'/g, "''")}'`;
+/** Internal catalog names only (schema and table names Guard already resolved). Never agent values. */
+function sqlLiteral(value: string, national: boolean): string {
+  const quoted = `'${value.replace(/'/g, "''")}'`;
   return national ? `N${quoted}` : quoted;
-}
-
-/** Replaces ? outside quotes. The SQL Server and SQLite clients do not bind parameters. */
-export function inlineParams(sql: string, params: unknown[], national: boolean): string {
-  let index = 0;
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < sql.length; i += 1) {
-    const ch = sql[i];
-    if (quote) {
-      out += ch;
-      if (ch === quote && sql[i + 1] === quote) {
-        out += sql[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-      continue;
-    }
-    if (ch === "?") {
-      if (index >= params.length) throw new DbError("bad_params", "The check is missing a parameter.");
-      out += sqlLiteral(params[index], national);
-      index += 1;
-      continue;
-    }
-    out += ch;
-  }
-  if (index !== params.length) throw new DbError("bad_params", "The check has too many parameters.");
-  return out;
 }
 
 function assertSelect(sql: string) {
@@ -403,7 +349,7 @@ function quoteSqlite(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
-function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
+export function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
   return {
     async catalog(qualified, bare) {
       const pairs = qualified
@@ -454,15 +400,13 @@ function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
       return [...tables.values()];
     },
     async run(sql, params) {
-      const text = inlineParams(sql, params, true);
-      assertSelect(text);
-      const [rows] = await db.query(text);
+      assertSelect(sql);
+      const [rows] = await db.query(sqlServerBound(sql, params, "qmark"));
       return rows[0] ?? {};
     },
     async rollbackRead(sql, params) {
       assertSqlServerRollbackRead(sql);
-      const text = inlineParams(sql, params, true);
-      return (await db.query(text))[0];
+      return (await db.query(sqlServerBound(sql, params, "qmark")))[0];
     },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
@@ -498,7 +442,16 @@ function sqlServerSession(db: Pick<SqlServerConnection, "query">): Session {
   };
 }
 
-function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Session {
+type SqliteReader = {
+  query: (
+    sql: string,
+    paramsOrMode?: unknown[] | "select" | "internal",
+    mode?: "select" | "internal",
+  ) => ReturnType<SqliteConnection["query"]> | Promise<ReturnType<SqliteConnection["query"]>>;
+};
+
+/** Read session over a SQLite handle: the preflight worker, or the write handle inside BEGIN IMMEDIATE. */
+export function sqliteSession(db: SqliteReader, schema: string): Session {
   return {
     async catalog(qualified, bare) {
       const wanted = new Set<string>();
@@ -510,13 +463,13 @@ function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Ses
       }
       for (const name of bare) wanted.add(name.toLowerCase());
       if (wanted.size === 0) return [];
-      const [master] = db.query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`);
+      const [master] = await db.query(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`);
       const tables: LiveTable[] = [];
       for (const row of master) {
         const name = String(cell(row, "name") ?? "");
         if (!wanted.has(name.toLowerCase())) continue;
         const kind = String(cell(row, "type") ?? "").toLowerCase() === "view" ? "view" : "table";
-        const [info] = db.query(`PRAGMA table_info(${quoteSqlite(name)})`, "internal");
+        const [info] = await db.query(`PRAGMA table_info(${quoteSqlite(name)})`, "internal");
         tables.push({
           schema,
           name,
@@ -536,21 +489,22 @@ function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Ses
       return tables;
     },
     async run(sql, params) {
-      const text = inlineParams(sql, params, false);
-      assertSelect(text);
-      const [rows] = db.query(text, "select");
+      assertSelect(sql);
+      const bound = sqliteBound(sql, params, "qmark");
+      const [rows] = await db.query(bound.sql, bound.params, "select");
       return rows[0] ?? {};
     },
     async rollbackRead(sql, params) {
       assertSelect(sql);
-      return db.query(sql, params, "select")[0];
+      const bound = sqliteBound(sql, params, "qmark");
+      return (await db.query(bound.sql, bound.params, "select"))[0];
     },
     async sideEffects(_schema, table) {
-      const [master] = db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`);
+      const [master] = await db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`);
       const cascade: SideEffects["cascade"] = [];
       for (const row of master) {
         const child = String(cell(row, "name") ?? "");
-        const [fks] = db.query(`PRAGMA foreign_key_list(${quoteSqlite(child)})`, "internal");
+        const [fks] = await db.query(`PRAGMA foreign_key_list(${quoteSqlite(child)})`, "internal");
         for (const fk of fks) {
           if (String(cell(fk, "table") ?? "").toLowerCase() !== table.toLowerCase()) continue;
           cascade.push({
@@ -561,7 +515,7 @@ function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Ses
           });
         }
       }
-      const [triggers] = db.query(
+      const [triggers] = await db.query(
         `SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`,
         [table],
         "internal",
@@ -574,10 +528,17 @@ function sqliteSession(db: Pick<SqliteConnection, "query">, schema: string): Ses
 /** Opens a read-only session on the configured database, runs the work inside it and always closes it. */
 export async function withGuardSession<T>(target: Target, work: (session: Session) => Promise<T>): Promise<T> {
   if (target.settings.engine === "sqlserver") {
-    return await withSqlServer(target, SESSION_BUDGET_MS, (conn) => work(sqlServerSession(conn)));
+    return await withSqlServer(target, SESSION_BUDGET_MS, async (conn) => {
+      await conn.query(sessionSettingsFor("sqlserver").join("; "));
+      return await work(sqlServerSession(conn));
+    });
   }
   if (target.settings.engine === "sqlite") {
-    return await withSqlite(target, (conn) => work(sqliteSession(conn, target.settings.schema)));
+    return await withSqliteReader(
+      target,
+      { statementMs: STATEMENT_TIMEOUT_MS, budgetMs: SESSION_BUDGET_MS },
+      (conn) => work(sqliteSession(conn, target.settings.schema)),
+    );
   }
   if (target.settings.engine === "postgres") {
     return await withPostgres(target, {
@@ -587,47 +548,92 @@ export async function withGuardSession<T>(target: Target, work: (session: Sessio
       setup: [
         "set local lock_timeout = 1000",
         "set local idle_in_transaction_session_timeout = 20000",
-        `set local search_path = ${target.settings.schema === "public" ? "public" : `"${target.settings.schema.replace(/"/g, '""')}"`}`,
-        "set local timezone = 'UTC'",
-        "set local standard_conforming_strings = on",
+        ...sessionSettingsFor("postgres", { schema: target.settings.schema }),
       ],
     }, (query) => work(pgSession(query)));
   }
   return await withMysql(target, {
     statementTimeoutMs: STATEMENT_TIMEOUT_MS,
     budgetMs: SESSION_BUDGET_MS,
-    setup: [
-      "set session time_zone = '+00:00'",
-      "set session div_precision_increment = 30",
-      "set session sql_mode = 'NO_BACKSLASH_ESCAPES'",
-    ],
+    setup: sessionSettingsFor(target.settings.engine),
   }, (conn) => work(mysqlSession(conn, target.settings.database)));
 }
 
-/** Database error as a short sentence for the caller. Never includes the connection secret. */
+export type DbErrorInfo = {
+  /** Stable machine code for the caller. */
+  code: string;
+  /** Generic sentence safe to return in an HTTP or MCP response: no SQL, no values, no raw server text. */
+  message: string;
+  /** Raw driver message for server-side logs only. Never put it in a response. */
+  detail: string;
+};
+
+const KNOWN_DB_ERRORS: Record<string, [string, string]> = {
+  BUDGET: ["db_timeout", "The check exceeded the time budget."],
+  timeout: ["db_timeout", "The database did not answer in time."],
+  write_timeout: ["db_timeout", "The write did not finish in time and was rolled back."],
+  outcome_unknown: ["outcome_unknown", "The write did not answer after COMMIT was sent; it may or may not have been applied."],
+  "57014": ["db_timeout", "The check exceeded the 5 second statement timeout."],
+  "55P03": ["db_lock_timeout", "A row or table the check needs is locked by another session."],
+  "40001": ["db_serialization_failure", "A concurrent change conflicted with this statement."],
+  "40P01": ["db_deadlock", "A concurrent change conflicted with this statement."],
+  "42501": ["db_permission_denied", "The database role has no SELECT on a table the rule needs."],
+  "42P01": ["db_unknown_table", "The database cannot find one of the tables."],
+  "42703": ["db_unknown_column", "The database cannot find one of the columns."],
+  "42601": ["db_syntax_error", "The database does not accept the statement syntax."],
+  "22P02": ["db_invalid_value", "A value does not match its column type."],
+  "28P01": ["db_auth_failed", "The database rejected the user or password."],
+  ECONNREFUSED: ["db_unreachable", "The database refused the connection."],
+  ETIMEDOUT: ["db_timeout", "The database connection timed out."],
+  ER_QUERY_TIMEOUT: ["db_timeout", "The check exceeded the 5 second statement timeout."],
+  ER_STATEMENT_TIMEOUT: ["db_timeout", "The check exceeded the 5 second statement timeout."],
+  ER_LOCK_WAIT_TIMEOUT: ["db_lock_timeout", "A row or table the check needs is locked by another session."],
+  ER_LOCK_DEADLOCK: ["db_deadlock", "A concurrent change conflicted with this statement."],
+  ER_TABLEACCESS_DENIED_ERROR: ["db_permission_denied", "The database user has no SELECT on a table the rule needs."],
+  ER_COLUMNACCESS_DENIED_ERROR: ["db_permission_denied", "The database user has no SELECT on a column the rule needs."],
+  ER_NO_SUCH_TABLE: ["db_unknown_table", "The database cannot find one of the tables."],
+  ER_BAD_FIELD_ERROR: ["db_unknown_column", "The database cannot find one of the columns."],
+  ER_PARSE_ERROR: ["db_syntax_error", "The database does not accept the statement syntax."],
+  ER_ACCESS_DENIED_ERROR: ["db_auth_failed", "The database rejected the user or password."],
+  SQL_1222: ["db_lock_timeout", "A row or table the check needs is locked by another session."],
+  SQL_1205: ["db_deadlock", "A concurrent change conflicted with this statement."],
+  SQL_208: ["db_unknown_table", "The database cannot find one of the tables."],
+  SQL_207: ["db_unknown_column", "The database cannot find one of the columns."],
+  SQL_229: ["db_permission_denied", "The database user lacks a permission the check needs."],
+  SQL_102: ["db_syntax_error", "The database does not accept the statement syntax."],
+  SQL_245: ["db_invalid_value", "A value does not match its column type."],
+  SQL_8114: ["db_invalid_value", "A value does not match its column type."],
+};
+
+/** Hides passwords and connection strings in a raw driver message kept for logs. */
+export function maskSecrets(text: string): string {
+  return text
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+)(?::[^@/\s]*)?@/gi, "$1***@")
+    .replace(/(password|pwd|passwd)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s;,]+)/gi, "$1=***");
+}
+
+/**
+ * Database error split in two: `code` + `message` are safe for API callers;
+ * `detail` (the raw, secret-masked driver text) is for server logs only. Raw
+ * messages can carry row values from any table a subquery read.
+ */
+export function describeDbError(error: unknown): DbErrorInfo {
+  const rawCode = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "";
+  const detail = maskSecrets(error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 500) : String(error ?? "")).slice(0, 500);
+  if (rawCode === "bad_params") {
+    // Parameter problems describe the request, not database content.
+    return { code: "bad_params", message: error instanceof Error ? error.message.slice(0, 300) : "Bad parameters.", detail };
+  }
+  const known = KNOWN_DB_ERRORS[rawCode];
+  if (known) return { code: known[0], message: known[1], detail };
+  if (error instanceof DbError) {
+    // DbError messages are written by Claix and never carry database values.
+    return { code: error.code, message: error.message, detail };
+  }
+  return { code: "db_error", message: "The database rejected the check.", detail };
+}
+
+/** Database error as a short generic sentence for the caller. Never includes raw database text. */
 export function explainDbError(error: unknown): string {
-  if (error instanceof DbError) return error.message;
-  const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "";
-  const known: Record<string, string> = {
-    BUDGET: "The check exceeded the time budget.",
-    "57014": "The check exceeded the 5 second statement timeout.",
-    "42501": "The database role has no SELECT on a table the rule needs.",
-    "42P01": "The database cannot find one of the tables.",
-    "42703": "The database cannot find one of the columns.",
-    "22P02": "A value does not match its column type.",
-    "28P01": "The database rejected the user or password.",
-    ECONNREFUSED: "The database refused the connection.",
-    ETIMEDOUT: "The database connection timed out.",
-    ER_QUERY_TIMEOUT: "The check exceeded the 5 second statement timeout.",
-    ER_STATEMENT_TIMEOUT: "The check exceeded the 5 second statement timeout.",
-    ER_TABLEACCESS_DENIED_ERROR: "The database user has no SELECT on a table the rule needs.",
-    ER_COLUMNACCESS_DENIED_ERROR: "The database user has no SELECT on a column the rule needs.",
-    ER_NO_SUCH_TABLE: "The database cannot find one of the tables.",
-    ER_BAD_FIELD_ERROR: "The database cannot find one of the columns.",
-    ER_PARSE_ERROR: "The database does not accept the statement syntax.",
-    ER_ACCESS_DENIED_ERROR: "The database rejected the user or password.",
-  };
-  const raw = error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 240) : "";
-  const lead = known[code] ?? "The database rejected the check.";
-  return raw && raw !== "budget" && !/password/i.test(raw) ? `${lead} ${raw}` : lead;
+  return describeDbError(error).message;
 }

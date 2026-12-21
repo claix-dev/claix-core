@@ -85,16 +85,49 @@ export function signRollbackWebhook(secret: string, timestamp: string, rawJson: 
   return createHmac("sha256", secret).update(`${timestamp}.${rawJson}`, "utf8").digest("hex");
 }
 
+/** Receivers keep the idempotency keys they have accepted inside the tolerance window, so a captured request cannot be replayed. */
+export class WebhookReplayGuard {
+  private readonly seen = new Map<string, number>();
+  constructor(private readonly windowMs = DEFAULT_TOLERANCE_SECONDS * 2 * 1000) {}
+
+  /** True the first time a key is seen inside the window. */
+  firstSeen(key: string, now = Date.now()): boolean {
+    for (const [stored, at] of this.seen) if (at < now - this.windowMs) this.seen.delete(stored);
+    if (this.seen.has(key)) return false;
+    this.seen.set(key, now);
+    return true;
+  }
+}
+
+export const DEFAULT_TOLERANCE_SECONDS = 300;
+
+export type VerifyWebhookOptions = {
+  /** Clock in ms. Defaults to Date.now(). */
+  now?: number;
+  /** Accepted distance between the signed timestamp and now. Default 300 s. */
+  toleranceSeconds?: number;
+  /** The idempotency-key header of the request. With `replay`, a repeated key is rejected. */
+  idempotencyKey?: string;
+  replay?: WebhookReplayGuard;
+};
+
 export function verifyRollbackWebhook(
   secret: string,
   timestamp: string,
   rawJson: string,
   signatureHeader: string,
+  options: VerifyWebhookOptions = {},
 ): boolean {
+  const now = options.now ?? Date.now();
+  const tolerance = (options.toleranceSeconds ?? DEFAULT_TOLERANCE_SECONDS) * 1000;
+  const sent = Number(timestamp) * 1000;
+  if (!Number.isFinite(sent) || Math.abs(now - sent) > tolerance) return false;
   const expected = `sha256=${signRollbackWebhook(secret, timestamp, rawJson)}`;
   const a = Buffer.from(expected);
   const b = Buffer.from(signatureHeader.trim());
-  return a.byteLength === b.byteLength && timingSafeEqual(a, b);
+  if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) return false;
+  if (options.replay && options.idempotencyKey !== undefined) return options.replay.firstSeen(options.idempotencyKey, now);
+  return true;
 }
 
 export function newWebhookSecret(): string {
@@ -158,6 +191,8 @@ export async function postRollbackWebhook(
     const response = await doFetch(url, {
       method: "POST",
       signal,
+      // A redirect could send the signed rollback SQL somewhere parseRollbackWebhookUrl never approved.
+      redirect: "manual",
       headers: {
         "content-type": "application/json",
         "user-agent": "Claix-Core-Guard",
@@ -169,7 +204,7 @@ export async function postRollbackWebhook(
       body: rawJson,
     });
     const status = Number(response.status);
-    if (status >= 200 && status < 300) return { ok: true, status };
+    if (status >= 200 && status < 300 && response.type !== "opaqueredirect") return { ok: true, status };
     return { ok: false, reason: "delivery_failed", status };
   } catch (error) {
     const detail = error instanceof Error ? error.message.slice(0, 200) : "unknown";

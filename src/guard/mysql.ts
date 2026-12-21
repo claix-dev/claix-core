@@ -8,6 +8,7 @@ import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
 
 export const MAX_MYSQL_INSERT_ROWS = 1000;
+const MAX_NESTING = 200;
 
 type TokType = "word" | "qident" | "str" | "num" | "param" | "op" | "(" | ")" | "," | "." | ";";
 export type Tok = { t: TokType; v: string; up: string; tight: boolean; param: number };
@@ -34,6 +35,8 @@ export type MysqlPlan = {
   where: Frag | null;
   order: Frag | null;
   orderCols: string[];
+  /** False when an ORDER BY item is not a bare column, so the order may change between runs. */
+  orderPlain?: boolean;
   limit: number | null;
   pins: string[];
   conflictSets?: { column: string; value: Value }[];
@@ -186,22 +189,20 @@ export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
       continue;
     }
     const national = profile.nationalStrings && (ch === "N" || ch === "n") && next === "'";
-    if (ch === "'" || national) {
+    if (ch === "'" || national || (ch === '"' && profile.doubleQuoteString)) {
       if (national) i += 1;
+      const quote = sql[i];
       let value = "";
       i += 1;
       for (;;) {
         if (i >= sql.length) deny("parse_error", "There is an unterminated string.");
         const c = sql[i];
         if (profile.backslashEscapes && c === "\\") {
-          if (i + 1 >= sql.length) deny("parse_error", "There is an unterminated string.");
-          value += sql[i + 1];
-          i += 2;
-          continue;
+          deny("ambiguous_sql", "A backslash inside a string reads differently depending on the server sql_mode (NO_BACKSLASH_ESCAPES). Send that value as a ? parameter.");
         }
-        if (c === "'") {
-          if (sql[i + 1] === "'") {
-            value += "'";
+        if (c === quote) {
+          if (sql[i + 1] === quote) {
+            value += quote;
             i += 2;
             continue;
           }
@@ -211,7 +212,11 @@ export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
         value += c;
         i += 1;
       }
-      if (profile.backslashEscapes && sql[i] === "'") deny("ambiguous_sql", "Two adjacent strings are concatenated in MySQL. Join them into one.");
+      let after = i;
+      while (after < sql.length && /\s/.test(sql[after])) after += 1;
+      if (profile.doubleQuoteString && (sql[after] === "'" || sql[after] === '"')) {
+        deny("ambiguous_sql", "Two adjacent strings are concatenated in MySQL. Join them into one.");
+      }
       push("str", value);
       continue;
     }
@@ -303,6 +308,23 @@ export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
     }
   }
   return toks;
+}
+
+/**
+ * Placeholders as Guard's tokenizer sees them: never inside strings, quoted names
+ * or comments. Whatever binds or inlines parameters for execution must find the
+ * same number, or the statement it runs is not the one Guard checked.
+ */
+export function countPlaceholders(sql: string, mode: SqlMode = "mysql"): number {
+  return tokenize(sql, mode).filter((tok) => tok.t === "param").length;
+}
+
+/** Denies unless the statement uses exactly as many placeholders as parameters were sent. */
+export function requireParamCount(used: number, sent: number) {
+  if (used > sent) deny("missing_param", `The SQL uses ${used} parameters and ${sent} were sent.`);
+  if (used < sent) {
+    deny("parameter_count_mismatch", `The SQL uses ${used} parameters but ${sent} were sent. Send exactly one value per placeholder (placeholders inside comments or strings do not count).`);
+  }
 }
 
 class Parser {
@@ -429,8 +451,21 @@ class Parser {
     }
   }
 
+  depth = 0;
+
+  /** Bounds recursion so deep nesting ends in a parse_error, not a stack overflow. */
+  nest<T>(work: () => T): T {
+    this.depth += 1;
+    if (this.depth > MAX_NESTING) deny("parse_error", `The statement nests expressions more than ${MAX_NESTING} levels deep. Simplify it.`);
+    try {
+      return work();
+    } finally {
+      this.depth -= 1;
+    }
+  }
+
   expr(): MNode {
-    return this.or();
+    return this.nest(() => this.or());
   }
 
   or(): MNode {
@@ -553,7 +588,7 @@ class Parser {
   unary(): MNode {
     if (this.is("op") && (this.peek()!.v === "-" || this.peek()!.v === "+")) {
       this.i += 1;
-      this.unary();
+      this.nest(() => this.unary());
       return { k: "other" };
     }
     const node = this.primary();
@@ -887,6 +922,22 @@ function onTable(toks: Tok[], from: number): TableName | null {
   return null;
 }
 
+/**
+ * SET statements that cannot change how later SQL is read or which rows it
+ * touches. NAMES, CHARACTER SET, time_zone, sql_mode and the rest change how text,
+ * dates or quotes are interpreted, so they stay locked.
+ */
+function harmlessMysqlSet(toks: Tok[]): boolean {
+  const words = toks.slice(1).map((tok) => tok.t === "word" ? tok.up : tok.v);
+  const same = (list: string[]) => words.length === list.length && list.every((word, i) => words[i] === word);
+  if (words[0] === "AUTOCOMMIT") return same(["AUTOCOMMIT", "=", "0"]) || same(["AUTOCOMMIT", "=", "1"]);
+  if (words[0] !== "TRANSACTION" || words[1] !== "ISOLATION" || words[2] !== "LEVEL") return false;
+  return same(["TRANSACTION", "ISOLATION", "LEVEL", "READ", "COMMITTED"])
+    || same(["TRANSACTION", "ISOLATION", "LEVEL", "READ", "UNCOMMITTED"])
+    || same(["TRANSACTION", "ISOLATION", "LEVEL", "REPEATABLE", "READ"])
+    || same(["TRANSACTION", "ISOLATION", "LEVEL", "SERIALIZABLE"]);
+}
+
 /** Statements that are not single-table INSERT, UPDATE or DELETE. Null lets the DML parser continue. */
 function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   const first = wordAt(toks, 0);
@@ -898,8 +949,8 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   }
   if (first === "SET") {
     const second = wordAt(toks, 1);
-    if (["NAMES", "CHARSET", "AUTOCOMMIT", "TIME_ZONE", "CHARACTER", "TRANSACTION"].includes(second)) return { kind: "session" };
     if (second === "ROLE") return lockOf("set_role");
+    if (isMysqlish(mode) && harmlessMysqlSet(toks)) return { kind: "session" };
     return lockOf("session_variable");
   }
   if (["USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SHOW", "DESCRIBE", "DESC"].includes(first)) return { kind: "session" };
@@ -1032,8 +1083,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
   while (toks.at(-1)?.t === ";") toks.pop();
   if (toks.length === 0) deny("empty_sql", "The SQL is empty.");
   if (toks.some((tok) => tok.t === ";")) deny("multiple_statements", "Send one statement per check.");
-  const used = toks.filter((tok) => tok.t === "param").length;
-  if (used > params.length) deny("missing_param", `The SQL uses ${used} ? parameters and ${params.length} were sent.`);
+  requireParamCount(toks.filter((tok) => tok.t === "param").length, params.length);
 
   const first = toks[0].t === "word" ? toks[0].up : "";
   const classified = classifyMysql(toks, mode);
@@ -1075,11 +1125,12 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
     }
   };
   const tail = () => {
-    const out: { where: Frag | null; whereNode: MNode | null; order: Frag | null; orderCols: string[]; limit: number | null } = {
+    const out: { where: Frag | null; whereNode: MNode | null; order: Frag | null; orderCols: string[]; orderPlain: boolean; limit: number | null } = {
       where: null,
       whereNode: null,
       order: null,
       orderCols: [],
+      orderPlain: true,
       limit: null,
     };
     if (p.eatWord("WHERE")) {
@@ -1093,6 +1144,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
       for (;;) {
         const node = p.expr();
         if (node.k === "col") out.orderCols.push(node.parts[0]);
+        else out.orderPlain = false;
         if (p.word() === "ASC" || p.word() === "DESC") p.i += 1;
         if (!p.is(",")) break;
         p.i += 1;
@@ -1143,6 +1195,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
   };
 
   if (first === "INSERT" || first === "REPLACE") {
+    if (isMssql(mode) && first === "REPLACE") deny("unsupported_sql", "SQL Server has no REPLACE statement.");
     let replace = first === "REPLACE";
     while (["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"].includes(p.word())) p.i += 1;
     if (mode === "sqlite" && p.eatWord("OR")) {
@@ -1204,6 +1257,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
     let conflictUpdate = false;
     let conflictSets: { column: string; value: Value }[] = [];
     if ((first === "INSERT" || replace) && p.eatWord("ON")) {
+      if (isMssql(mode)) deny("unsupported_sql", "SQL Server has no INSERT ... ON DUPLICATE KEY UPDATE.");
       if (mode === "sqlite") {
         p.expectWord("CONFLICT");
         if (p.is("(")) {
@@ -1276,6 +1330,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
       where: rest.where,
       order: rest.order,
       orderCols: rest.orderCols,
+      orderPlain: rest.orderPlain,
       limit: rest.limit,
       pins: pinsOf(rest.whereNode, params),
     };
@@ -1302,6 +1357,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
     where: rest.where,
     order: rest.order,
     orderCols: rest.orderCols,
+    orderPlain: rest.orderPlain,
     limit: rest.limit,
     pins: pinsOf(rest.whereNode, params),
   };
@@ -1431,7 +1487,7 @@ export function buildMysqlRows(plan: MysqlPlan, live: LiveTable, needed: string[
   if (plan.limit !== null) {
     const primary = live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name.toLowerCase());
     const ordered = new Set(plan.orderCols.map((name) => name.toLowerCase()));
-    const exact = plan.order !== null && primary.length > 0 && primary.every((name) => ordered.has(name));
+    const exact = plan.order !== null && plan.orderPlain !== false && primary.length > 0 && primary.every((name) => ordered.has(name));
     if (exact) {
       const order = emit(plan.tokens, plan.order!, params, out, engine);
       sql += engine === "sqlserver"
@@ -1455,43 +1511,147 @@ export function buildMysqlRows(plan: MysqlPlan, live: LiveTable, needed: string[
   };
 }
 
-/** Existing rows an INSERT ... ON DUPLICATE KEY UPDATE would change. Fail closed when the key is not in VALUES. */
-export function buildMysqlConflictRows(plan: MysqlPlan, live: LiveTable, needed: string[], params: unknown[], engine: RowEngine = "mysql"): RowSet {
+/** A unique index or the primary key, with the text collation its comparisons use. */
+export type UniqueKey = {
+  name: string;
+  columns: { name: string; charset: string | null; collation: string | null }[];
+};
+
+const SAFE_COLLATION = /^[A-Za-z0-9_]+$/;
+
+function primaryKeyOf(live: LiveTable): UniqueKey[] {
+  const columns = live.columns.filter((col) => col.isPrimaryKey).map((col) => ({ name: col.name, charset: null, collation: null }));
+  return columns.length > 0 ? [{ name: "PRIMARY", columns }] : [];
+}
+
+/** Equality with the collation the unique index uses, so a case-insensitive key still finds its collision. */
+function keyEquals(engine: RowEngine, left: string, right: string, col: UniqueKey["columns"][number]): string {
+  for (const name of [col.charset, col.collation]) {
+    if (name !== null && !SAFE_COLLATION.test(name)) throw new Denied("on_conflict_update_unverified", "A unique key uses a collation Guard cannot name safely.");
+  }
+  if (engine === "mysql" && col.charset && col.collation) {
+    const side = (x: string) => `CONVERT(${x} USING ${col.charset}) COLLATE ${col.collation}`;
+    return `${side(left)} = ${side(right)}`;
+  }
+  if (engine === "sqlite" && col.collation) return `${left} = ${right} COLLATE ${col.collation}`;
+  return `${left} = ${right}`;
+}
+
+function keyMatch(engine: RowEngine, keys: UniqueKey[], left: string, right: string): string {
+  const quote = (name: string) => quoteIdentFor(engine, name);
+  return keys
+    .map((key) => `(${key.columns.map((col) => keyEquals(engine, `${left}.${quote(col.name)}`, `${right}.${quote(col.name)}`, col)).join(" AND ")})`)
+    .join(" OR ");
+}
+
+/**
+ * The VALUES rows as one derived table. Every column of every unique key must be
+ * written with an explicit value: a DEFAULT or an omitted key column could collide
+ * with a row Guard never looks at.
+ */
+function conflictSource(plan: MysqlPlan, live: LiveTable, params: unknown[], out: unknown[], engine: RowEngine, keys: UniqueKey[], numbered: boolean): string {
+  if (plan.kind !== "insert" || !plan.rows) {
+    throw new Denied("on_conflict_update_unverified", "INSERT ... SELECT with a conflict clause cannot be verified in preflight.");
+  }
+  if (keys.length === 0) {
+    throw new Denied("on_conflict_update_unverified", "The table has no primary key or unique key, so Guard cannot find the row the statement would collide with.");
+  }
+  const order = plan.cols ? plan.cols.map((name) => findColumn(live, name).name) : live.columns.map((col) => col.name);
+  for (const key of keys) {
+    for (const part of key.columns) {
+      const at = order.findIndex((name) => name.toLowerCase() === part.name.toLowerCase());
+      if (at < 0) {
+        throw new Denied("on_conflict_update_unverified", `Unique key ${key.name} uses ${part.name}, which the INSERT does not list, so Guard cannot find the row it would collide with.`);
+      }
+      if (findColumn(live, part.name).generated || plan.rows.some((row) => at >= row.length || row[at] === "default")) {
+        throw new Denied("on_conflict_update_unverified", `Unique key ${key.name} uses ${part.name} with a value the database picks, so Guard cannot find the row it would collide with.`);
+      }
+    }
+  }
+  const quote = (name: string) => quoteIdentFor(engine, name);
+  return plan.rows.map((row, n) => {
+    const cells = order.map((name, i) => {
+      const col = findColumn(live, name);
+      const raw = i < row.length ? row[i] : "default";
+      const text = raw === "default" ? "NULL" : col.cast ? `CAST((${emit(plan.tokens, raw, params, out, engine)}) AS ${col.cast})` : `(${emit(plan.tokens, raw, params, out, engine)})`;
+      return `${text} AS ${quote(col.name)}`;
+    });
+    if (numbered) cells.unshift(`${n} AS ${quote("__claix_i")}`);
+    return `SELECT ${cells.join(", ")}`;
+  }).join(" UNION ALL ");
+}
+
+const nameTok = (v: string): Tok => ({ t: "qident", v, up: v, tight: false, param: -1 });
+const dotTok: Tok = { t: ".", v: ".", up: ".", tight: true, param: -1 };
+
+/**
+ * A conflict assignment re-pointed at the existing row, token by token: bare and
+ * table-qualified target columns read the row that collides. Strings stay as written.
+ */
+function emitConflictValue(plan: MysqlPlan, frag: Frag, live: LiveTable, params: unknown[], out: unknown[], engine: RowEngine): string {
+  const toks = plan.tokens;
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const ident = (tok?: Tok) => tok?.t === "word" || tok?.t === "qident";
+  const old = (column: string): Tok[] => [nameTok("__claix_old"), dotTok, nameTok(findColumn(live, column).name)];
+  const mapped: Tok[] = [];
+  for (let j = frag.s; j < frag.e; j += 1) {
+    const tok = toks[j];
+    if (tok.t === "word" && (tok.up === "SELECT" || tok.up === "WITH")) {
+      throw new Denied("on_conflict_update_unverified", "A subquery in the conflict assignment cannot be checked.");
+    }
+    if (ident(tok) && toks[j + 1]?.t === "." && j + 2 < frag.e && ident(toks[j + 2])) {
+      const parts = [tok.v];
+      let k = j;
+      while (toks[k + 1]?.t === "." && k + 2 < frag.e && ident(toks[k + 2])) {
+        parts.push(toks[k + 2].v);
+        k += 2;
+      }
+      const owner = parts.slice(0, -1);
+      const ours = (owner.length === 1 && same(owner[0], live.name)) ||
+        (owner.length === 2 && same(owner[0], live.schema) && same(owner[1], live.name));
+      if (!ours || toks[k + 1]?.t === "(") {
+        throw new Denied("foreign_reference", `${parts.join(".")} is not a column of the statement's table.`);
+      }
+      mapped.push(...old(parts.at(-1)!));
+      j = k;
+      continue;
+    }
+    const bare = ident(tok) && toks[j - 1]?.t !== "." && toks[j + 1]?.t !== "(" && !(tok.t === "word" && RESERVED.has(tok.up));
+    if (bare && live.columns.some((col) => same(col.name, tok.v))) {
+      mapped.push(...old(tok.v));
+      continue;
+    }
+    mapped.push(tok);
+  }
+  return emit(mapped, { s: 0, e: mapped.length }, params, out, engine);
+}
+
+/**
+ * Existing rows an upsert or REPLACE would update or delete: every row that collides
+ * on any unique key, not only the primary key. A superset is fine because rules run
+ * on all of them. Defaults to the primary key when the caller has no index list.
+ */
+export function buildMysqlConflictRows(
+  plan: MysqlPlan,
+  live: LiveTable,
+  needed: string[],
+  params: unknown[],
+  engine: RowEngine = "mysql",
+  uniqueKeys?: UniqueKey[],
+): RowSet {
   if (plan.kind !== "insert" || !plan.conflictSets) {
     throw new Denied("on_conflict_update_unverified", "This statement is not an ON DUPLICATE KEY UPDATE Guard can check.");
   }
-  if (!plan.rows) {
-    throw new Denied("on_conflict_update_unverified", "INSERT ... SELECT ... ON DUPLICATE KEY UPDATE cannot be verified in preflight.");
-  }
-  const keys = live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name);
-  if (keys.length === 0) {
-    throw new Denied("on_conflict_update_unverified", "ON DUPLICATE KEY UPDATE needs a primary key so Guard can find the existing row.");
-  }
-  const order = plan.cols ? plan.cols.map((name) => findColumn(live, name).name) : live.columns.map((col) => col.name);
-  for (const name of keys) {
-    if (!order.some((col) => col.toLowerCase() === name.toLowerCase())) {
-      throw new Denied("on_conflict_update_unverified", `Primary key ${name} is not in the INSERT list, so Guard cannot match the existing row.`);
-    }
-  }
-  const out: unknown[] = [];
+  const keys = uniqueKeys ?? primaryKeyOf(live);
+  const itemParams: unknown[] = [];
+  const sourceParams: unknown[] = [];
+  const source = conflictSource(plan, live, params, sourceParams, engine, keys, false);
   const cols = needed.map((name) => findColumn(live, name));
   const index = new Map(needed.map((name, i) => [name, i]));
   const quote = (name: string) => quoteIdentFor(engine, name);
   const physical = engine === "sqlite" ? "main" : live.schema;
   const table = `${quote(physical)}.${quote(live.name)}`;
   const sets = new Map(plan.conflictSets.map((item) => [findColumn(live, item.column).name, item.value]));
-  const valueSql = (frag: Value, col: LiveColumn) => {
-    if (frag === "default" || frag === null) return "NULL";
-    return col.cast ? `CAST((${emit(plan.tokens, frag, params, out, engine)}) AS ${col.cast})` : `(${emit(plan.tokens, frag, params, out, engine)})`;
-  };
-  const unions = plan.rows.map((row) => {
-    const cells = order.map((name, i) => {
-      const col = findColumn(live, name);
-      const raw = i < row.length ? row[i] : "default";
-      return `${valueSql(raw, col)} AS ${quote(col.name)}`;
-    });
-    return `SELECT ${cells.join(", ")}`;
-  });
   const items: string[] = [];
   const unknown = new Set<string>();
   cols.forEach((col, i) => {
@@ -1501,20 +1661,17 @@ export function buildMysqlConflictRows(plan: MysqlPlan, live: LiveTable, needed:
       items.push(`NULL AS n_${i}`, `${boolSql(engine, true)} AS u_${i}`);
       unknown.add(col.name);
     } else if (assigned) {
-      const text = emit(plan.tokens, assigned, params, out, engine)
-        .replace(/\bVALUES\s*\(\s*([A-Za-z0-9_]+)\s*\)/gi, `${quote("__claix_ex")}.$1`)
-        .replace(new RegExp(`\\b${plan.alias ?? ""}\\.`, "gi"), plan.alias ? `${quote("__claix_ex")}.` : "$&")
-        .replace(new RegExp(`\\b${live.name}\\.`, "gi"), `${quote("__claix_old")}.`);
+      const text = emitConflictValue(plan, assigned, live, params, itemParams, engine);
       items.push(`${col.cast ? `CAST((${text}) AS ${col.cast})` : `(${text})`} AS n_${i}`);
     } else {
       items.push(`${quote("__claix_old")}.${quote(col.name)} AS n_${i}`);
     }
   });
-  const join = keys.map((name) => `${quote("__claix_old")}.${quote(name)} = ${quote("__claix_ex")}.${quote(name)}`).join(" AND ");
-  const sql = `SELECT ${items.join(", ")} FROM ${table} AS ${quote("__claix_old")} INNER JOIN (${unions.join(" UNION ALL ")}) AS ${quote("__claix_ex")} ON ${join}`;
+  const join = keyMatch(engine, keys, quote("__claix_old"), quote("__claix_ex"));
+  const sql = `SELECT ${items.join(", ")} FROM ${table} AS ${quote("__claix_old")} INNER JOIN (${source}) AS ${quote("__claix_ex")} ON ${join}`;
   return {
     sql,
-    params: out,
+    params: [...itemParams, ...sourceParams],
     index,
     hasNew: true,
     hasOld: true,
@@ -1524,5 +1681,28 @@ export function buildMysqlConflictRows(plan: MysqlPlan, live: LiveTable, needed:
     pins: new Set(),
     cap: null,
     repeats: false,
+  };
+}
+
+/**
+ * Counts pairs of VALUES rows that share a unique key. Such a row collides with one
+ * the same statement just wrote, so no preflight row shows what ends up stored.
+ * Null when there is only one row or no unique key.
+ */
+export function buildMysqlBatchConflictQuery(
+  plan: MysqlPlan,
+  live: LiveTable,
+  params: unknown[],
+  engine: RowEngine,
+  keys: UniqueKey[],
+): { sql: string; params: unknown[] } | null {
+  if (plan.kind !== "insert" || !plan.rows || plan.rows.length < 2 || keys.length === 0) return null;
+  const out: unknown[] = [];
+  const source = conflictSource(plan, live, params, out, engine, keys, true);
+  const quote = (name: string) => quoteIdentFor(engine, name);
+  const [ex, a, b, i] = [quote("__claix_ex"), quote("__claix_a"), quote("__claix_b"), quote("__claix_i")];
+  return {
+    sql: `WITH ${ex} AS (${source}) SELECT COUNT(*) AS n FROM ${ex} AS ${a} INNER JOIN ${ex} AS ${b} ON ${a}.${i} < ${b}.${i} AND (${keyMatch(engine, keys, a, b)})`,
+    params: out,
   };
 }

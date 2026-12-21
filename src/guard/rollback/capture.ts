@@ -1,7 +1,7 @@
 import { buildPgRows, parsePg, type PgPlan } from "../pg.ts";
 import type { Session } from "../session.ts";
 import type { Analysis, LiveTable } from "../types.ts";
-import { ident } from "./emit-sql.ts";
+import { ident, withPgRollbackFormat } from "./emit-sql.ts";
 import { type Cell, failRollback, MAX_CAPTURE_BYTES, type RollbackCapture } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -131,14 +131,15 @@ export async function capturePg(session: Session, dml: Dml, sql: string, params:
   ];
   const duplicates = inserting ? `count(*) OVER (PARTITION BY ${pk.map((i) => `r.n_${i}`).join(", ")}) > 1` : "false";
   const lengths = fields.map((f) => `COALESCE(pg_catalog.octet_length(pg_catalog.convert_to(${f}, 'UTF8')), 0)::bigint`).join(" + ");
-  const result = await session.rollbackRead(
+  const query = session.rollbackRead.bind(session);
+  const result = await withPgRollbackFormat(query, () => query(
     `WITH captured AS MATERIALIZED (SELECT ${aliases.join(", ")}, (${occupied}) AS occupied, (${duplicates}) AS duplicate
        FROM (${rows.sql}) AS r${join} LIMIT ${maxRows + 1})
      SELECT occupied, duplicate, too_large, row_total, ${
       fields.map((f) => `CASE WHEN NOT too_large AND row_total <= ${maxRows} THEN pg_catalog.encode(pg_catalog.convert_to(${f}, 'UTF8'), 'hex') END AS ${f}`).join(", ")
     } FROM (SELECT *, sum(${lengths}) OVER () > ${MAX_CAPTURE_BYTES} AS too_large, count(*) OVER () AS row_total FROM captured) AS bounded`,
     rows.params,
-  );
+  ), { parsesInput: true });
   if (result.length > maxRows) limitError();
   if (result.some((row) => row.too_large === true)) failRollback("rollback_capture_failed", "The capture exceeds 1 MiB.");
   const seen = new Set<string>();

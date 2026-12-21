@@ -69,7 +69,14 @@ export function parseRetrieveRequest(raw: Record<string, unknown>, agent: AgentC
   if (raw.questions !== undefined) {
     if (!Array.isArray(raw.questions) || raw.questions.length === 0) throw new HttpError(400, "invalid_questions", "\"questions\" must be a non-empty array.");
     if (raw.questions.length > MAX_QUESTIONS) throw new HttpError(400, "too_many_questions", `At most ${MAX_QUESTIONS} questions per call.`);
-    return { kind: "questions", questions: raw.questions.map((item, index) => readQuestion(item, index, reasoned)), explain };
+    // A top-level "format" is the default for every question that does not set its own.
+    const withDefault = (item: unknown): unknown => {
+      if (raw.format === undefined || raw.format === null) return item;
+      if (typeof item === "string") return { question: item, format: raw.format };
+      if (item && typeof item === "object" && !Array.isArray(item) && (item as Record<string, unknown>).format === undefined) return { ...item as object, format: raw.format };
+      return item;
+    };
+    return { kind: "questions", questions: raw.questions.map((item, index) => readQuestion(withDefault(item), index, reasoned)), explain };
   }
   if (raw.question !== undefined) return { kind: "questions", questions: [readQuestion({ question: raw.question, format: raw.format }, 0, reasoned)], explain };
   throw new HttpError(400, "missing_question", "Send { \"question\": \"...\" }, { \"questions\": [...] } or { \"route\": \"<fixed route>\", \"variables\": {...} }.");

@@ -219,3 +219,10 @@ test("with a default schema, bare tables are scoped and CTE names are not", () =
   assert.deepEqual(listBaseTables("select 1 from orders o join shop.items i on true", "mysql", "shop"), { ok: true, tables: ["shop.orders", "shop.items"] });
   assert.ok(applyRowScope("select id from secrets", "postgresql", scope, undefined, columns).ok === false, "without a default schema a bare table still never runs unscoped");
 });
+
+test("H13: mysql row scope refuses a backslash inside a string instead of guessing where it ends", () => {
+  const input: ScopeRewrite = { tables: new Map([["shop.orders", [[{ column: "tenant_id", values: ["acme"] }]]]]) };
+  assert.match(blocked("select id from `shop`.`orders` where status = '\\' union select id from `shop`.`orders` -- '", "mysql", input), /backslash/);
+  assert.ok(rewritten("select id from `shop`.`orders` where status = 'it''s'", "mysql", input).includes("tenant_id"));
+  assert.ok(rewritten("select id from public.orders where status = E'a\\'b'"));
+});

@@ -1,11 +1,12 @@
 // Guard authoring and data-map generation with a scripted model and a real catalog (PGlite).
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import YAML from "yaml";
+import { loadConfig } from "../src/config/index.ts";
 import { PG_CATALOG, parsePgCatalog, pgCatalogParams } from "../src/db/catalog.ts";
 import { generateDataMap, parseDataMapRequest } from "../src/datamap/generate.ts";
 import { authorGuard, parseAuthorRequest } from "../src/guard/author/handler.ts";
@@ -100,8 +101,44 @@ test("author: an edit keeps rule ids, disabled rules and the guard name", async 
   assert.equal(saved.prompt, "Delete open orders one at a time.");
 });
 
+for (const ext of [".yaml", ".yml", ".json"]) {
+  test(`author H2/L1: editing a ${ext} guard keeps enabled, rollback and execute settings and the same file`, async () => {
+    const { dir, ctx } = workspace();
+    const original = YAML.parse(readFileSync(path.join(dir, "guards", "orders-delete.yaml"), "utf8"));
+    const settings = { enabled: false, rollback: true, rollback_scope: "rows_only", rollback_max_rows: 7, execute_on_allow: true, tables: ["public.orders"] };
+    const body = { ...original, ...settings };
+    rmSync(path.join(dir, "guards", "orders-delete.yaml"));
+    const file = path.join(dir, "guards", `orders-delete${ext}`);
+    writeFileSync(file, ext === ".json" ? JSON.stringify(body) : YAML.stringify(body));
+    const reloaded = loadConfig(dir, ctx.config.defaultSchema);
+    ctx.config = reloaded;
+    const keepTitle = reloaded.guards.find((guard) => guard.name === "orders-delete")!.rules[0].rule.title;
+
+    reply = () => ({
+      name: "x", summary: "Targeted deletes.", prompt: "Only targeted deletes.", unsupported: [], questions: [], drop_disabled: [],
+      rules: [{
+        ...amountRule("1"),
+        title: keepTitle,
+        applies_to: ["public.orders"],
+        deny_when: { op: "lte", left: { op: "row_count" }, right: { op: "lit", type: "number", value: "1" } },
+        examples: { denied: ["delete from orders"], allowed: ["delete from orders where id = 2"] },
+      }],
+    });
+    const out = await authorGuard(ctx, parseAuthorRequest({ guard: "orders-delete", prompt: "Only targeted deletes.", save: true }), catalog);
+    assert.equal(out.saved, true, out.save_error);
+    assert.equal(out.file, `guards/orders-delete${ext}`);
+    assert.equal(existsSync(path.join(dir, "guards", "orders-delete.yaml")), ext === ".yaml");
+    const saved = ext === ".json" ? JSON.parse(readFileSync(file, "utf8")) : YAML.parse(readFileSync(file, "utf8"));
+    for (const [key, value] of Object.entries(settings)) assert.deepEqual(saved[key], value, key);
+    const after = ctx.config.guards.find((guard) => guard.name === "orders-delete")!;
+    assert.equal(after.enabled, false, "an edit never re-enables a switched-off guard");
+    assert.equal(after.executeOnAllow, true);
+    assert.equal(after.rollbackEnabled, true);
+  });
+}
+
 test("author: refusals are clear and nothing is overwritten by accident", async () => {
-  const { ctx, call } = workspace();
+  const { ctx, callAdmin: call } = workspace();
   reply = () => ({ name: "Orders insert", summary: "", rules: [amountRule("10")], unsupported: [{ text: "only on weekdays for VIPs", reason: "VIP is not in the schema" }], questions: ["Which currency?"] });
   const clash = await authorGuard(ctx, parseAuthorRequest({ operation: "insert", prompt: "orders up to 10", name: "orders-insert", save: true }), catalog);
   assert.equal(clash.status, "partial");
@@ -111,9 +148,9 @@ test("author: refusals are clear and nothing is overwritten by accident", async 
   assert.equal((await call("POST", "/guards/author", { prompt: "x" })).body.error, "missing_prompt");
   assert.equal((await call("POST", "/guards/author", { prompt: "orders up to 10" })).body.error, "missing_operation");
   assert.equal((await call("POST", "/guards/author", { prompt: "orders up to 10", guard: "nope" })).body.error, "guard_not_found");
-  const noKey = await testApp(DB).call("POST", "/guards/author", { operation: "insert", prompt: "orders up to 10" });
+  const noKey = await testApp(DB).callAdmin("POST", "/guards/author", { operation: "insert", prompt: "orders up to 10" });
   assert.equal(noKey.body.error, "user_llm_key_required");
-  assert.equal((await testApp(DB).call("POST", "/data-map", {})).body.error, "user_llm_key_required");
+  assert.equal((await testApp(DB).callAdmin("POST", "/data-map", {})).body.error, "user_llm_key_required");
   assert.equal((await call("POST", "/data-map", { tables: "orders" })).status, 400);
 });
 
@@ -155,3 +192,4 @@ test("data map: descriptions from the model, foreign keys as approved relations,
   writeFileSync(path.join(dir, "data-map.yaml"), "format_version: 99\n");
   assert.equal((await call("GET", "/status")).body.config.data_map.valid, false);
 });
+

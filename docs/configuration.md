@@ -4,10 +4,13 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAIX_API_KEY` / `_FILE` | API auth, at least 16 characters. `x-api-key` or `Authorization: Bearer`. |
+| `CLAIX_API_KEY` / `_FILE` | The **agent** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens `/check-sql`, `/retrieve` and `/mcp` only. |
+| `CLAIX_ADMIN_KEY` / `_FILE` | The **operator** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens `/approvals`, `POST /rollback/:id/apply`, `/guards/author` and `/data-map` only. Without it those routes answer `403 admin_disabled`. Never give it to an agent. |
+| `CLAIX_ALLOW_QUICKSTART_KEY` | Default `false`. Placeholder keys (`quickstart-key-change-me`, anything containing `change-me`, a single repeated character) are refused when `CLAIX_BIND` is not loopback. Set `true` only for a local demo. The quickstart compose file sets it. |
+| `CLAIX_REQUIRE_TENANT` | Default `false`. Deny every Guard check that arrives without a tenant. A `claix/tenant.yaml` already makes the tenant mandatory (`missing_tenant`) and refuses a caller-written `x-claix-tenant-conf` (`tenant_conf_not_allowed`). |
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address. `127.0.0.1` by default, `0.0.0.0` in the image. |
 | `CLAIX_CONFIG_DIR` | YAML root. Default `./claix`. |
-| `CLAIX_DATA_DIR` | `traces.jsonl` and relative `rollback.dir`. Default `./data`. |
+| `CLAIX_DATA_DIR` | `traces.jsonl`, `approvals.sqlite` and relative `rollback.dir`. Default `./data`. Keep it on a volume: pending approvals live there. |
 | `CLAIX_TRACES`, `CLAIX_LOG_LEVEL` | Tracing, and `debug` / `info` / `warn`. |
 | `CLAIX_DB_ENGINE` | `postgres`, `mysql`, `mariadb`, `sqlserver`, or `sqlite`. |
 | `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | The database agents read. Not used for SQLite. |
@@ -17,7 +20,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. |
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
-| `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks link-local metadata addresses. |
+| `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks cloud metadata addresses: `169.254.0.0/16` (also as `::169.254...` and NAT64), Alibaba `100.100.100.200`, Azure `168.63.129.16`, `192.0.0.192`. |
 | `USER_LLM_KEY` / `_FILE` | Optional. Required only for questions, reasoned answers, `/guards/author`, and `/data-map`. |
 | `USER_LLM_MODEL`, `USER_LLM_BASE_URL`, `USER_LLM_PROVIDER` | Override the detected provider. `sk-ant-` is Anthropic, `AIza` is Gemini, `sk-` is OpenAI. |
 
@@ -35,8 +38,11 @@ claix rollback show <id>
 claix rollback verify <id>
 claix rollback apply <id> --yes
 claix rollback rm|prune|clear
+claix approvals list|show|approve|reject   operator actions on needs_approval writes
 claix version
 ```
+
+Writes run at SERIALIZABLE isolation and re-run the check inside the transaction (`state_changed` if the rows, the verdict or the pre-image moved). Timeouts: PostgreSQL statement 5 s, lock 2 s, idle in transaction 5 s (rollback apply 12 s per statement). `write_timeout` means nothing was committed; `outcome_unknown` means COMMIT may have happened, so verify before retrying. The SQLite preflight runs in a child process limited to 5 s. SQL Server statements that Claix executes cannot contain comments or `;`. Database error text goes to the server log only.
 
 ## Rollback archive (`claix/rollback.yaml`)
 
@@ -52,11 +58,13 @@ When a guard has `rollback: true`, an allowed check captures reverse SQL before 
 | `webhook.mode` | `local` | `local`, `local_and_push`, or `push_only`. |
 | `webhook.url` | — | HTTPS endpoint (or `http://localhost…`). |
 | `webhook.secret_env` | `CLAIX_ROLLBACK_WEBHOOK_SECRET` | HMAC signing secret from the environment. |
-| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` and MCP `claix_rollback_apply`. CLI still requires `--yes`. |
+| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` (operator key). There is no MCP apply tool: an agent cannot restore. CLI still requires `--yes`. |
 
 `push_only` does not keep a local copy: if the webhook does not return 2xx, Guard denies the write and does not open the write transaction. `local_and_push` stores locally and still POSTs; a webhook failure is logged and the check stays allowed.
 
 Apply first verifies in a READ ONLY session. It runs only when verify reports `ready_to_revert`. `write_not_applied` and `drifted` refuse the restore. Two concurrent applies on the same `decision_id` cannot both run: the index claims `execution_status = applying`. A crash leaves that claim recoverable after 60 seconds. A failed apply does not set `applied_at`, so the restore can be retried after the missing privilege is granted. A successful apply sets `applied_at`; a second apply returns `rollback_already_applied`.
+
+Apply needs a verified pre-image: it answers 409 `rollback_preimage_unverified` unless Core itself ran the write (`execute_on_allow`) and stored the proof. Other answers: `rollback_expired` (past `retention_days`), `rollback_integrity_failed` (the index row or the file was tampered with), `rollback_target_changed` (triggers, foreign keys or columns changed since capture), `rollback_restore_mismatch`, `rollback_apply_busy` (503, the table is locked), `rollback_apply_outcome_unknown` (the result could not be confirmed; the claim is kept) and `invalid_rollback_id` (REST and MCP take exact ids; the CLI also takes a unique prefix). A rollback that captured zero rows applies as a no-op. Each index row is signed with a key in `index.key` under the rollback directory; records written without a signature are never auto-applied. MySQL and MariaDB capture needs the session time zone `+00:00` and `ON UPDATE CURRENT_TIMESTAMP` columns assigned in the statement.
 
 If `execute_on_allow` captured a rollback and the write then failed, the `.sql.gz` stays and `index.sqlite` marks `execution_status = not_applied`. Verify then reports `write_not_applied`.
 
@@ -66,15 +74,32 @@ A guard with `rollback: true` uses `rollback_scope: strict` by default: combinin
 
 Redeeming a `needs_approval` `decision_id` captures Rollback again on the re-preflight. If capture fails, the redeem is denied.
 
+## Approvals
+
+A `needs_approval` verdict opens a pending approval (at most 500 pending; then `approval_queue_full`). The operator decides, the agent cannot:
+
+| Action | HTTP (operator key) | CLI on the host |
+| --- | --- | --- |
+| List | `GET /approvals?status=pending` | `claix approvals list` |
+| Review the SQL, rows and rules | `GET /approvals/:id` | `claix approvals show <id>` |
+| Approve | `POST /approvals/:id/approve` `{ "note"? }`, optional header `x-claix-approver` | `claix approvals approve <id>` |
+| Reject | `POST /approvals/:id/reject` | `claix approvals reject <id>` |
+
+After approval the agent repeats the same SQL, params and `decision_id` on `/check-sql`. The decision is denied with `approval_pending`, `approval_rejected`, `approval_unknown` (expired after 1 h, or already redeemed), `approval_tenant_mismatch`, `approval_actor_mismatch`, `approval_revision_changed` (a guard was edited), `approval_state_drift` (the statement, rows or asking rules changed) or `approval_unverifiable` (an UPDATE/DELETE whose rows cannot be pinned by primary key). It redeems once. Records live in `CLAIX_DATA_DIR/approvals.sqlite` and are kept 7 days for audit.
+
 | Method | Path | Notes |
 | --- | --- | --- |
-| `GET` | `/health` | No API key |
-| `GET` | `/status` | What is configured. No secrets. |
-| `POST` | `/check-sql` | `{ sql, params?, decision_id? }`. Returns `executed`. |
-| `POST` | `/rollback/:id/apply` | Requires `allow_apply: true`. Verifies, then applies. |
-| `POST` | `/retrieve/<agent>` | A route, questions, or both |
-| `POST` | `/guards/author` | Needs a model key |
-| `POST` | `/data-map` | Needs a model key |
-| `POST` | `/mcp` | JSON-RPC |
+| `GET` | `/health` | No key |
+| `GET` | `/status` | Either key. What is configured. No secrets. |
+| `POST` | `/check-sql` | Agent key. `{ sql, params?, decision_id? }`. Returns `executed`. Headers `x-claix-tenant-vars`, `x-claix-actor-id`. |
+| `POST` | `/retrieve/<agent>` | Agent key. A route, questions, or both |
+| `POST` | `/mcp` | Agent key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. |
+| `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Operator key |
+| `POST` | `/rollback/:id/apply` | Operator key. Requires `allow_apply: true`. Verifies, then applies. |
+| `POST` | `/guards/author` | Operator key. Needs a model key. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
+| `POST` | `/data-map` | Operator key. Needs a model key |
+
+A key on the other scope gets `403 insufficient_scope`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`).
 
 Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`.
+

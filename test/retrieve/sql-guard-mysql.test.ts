@@ -40,3 +40,12 @@ test("mysql: stacked statements, file and lock clauses are refused", () => {
   blocked("select o.id from shop.orders o for update");
   blocked("select load_file('/etc/passwd') from shop.orders o");
 });
+
+test("H13: a backslash inside a string is refused (the session runs with NO_BACKSLASH_ESCAPES)", () => {
+  assert.match(
+    blocked("select o.id, o.amount from shop.orders o where o.status = '\\' union select c.id, c.credit_limit from shop.customers c -- '"),
+    /backslash/,
+  );
+  blocked("select o.id from shop.orders o where o.status = 'a\\' or 1=1 -- '");
+  ok("select o.id from shop.orders o where o.status = 'it''s'");
+});

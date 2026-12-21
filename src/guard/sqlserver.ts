@@ -2,7 +2,7 @@
 // INSERT, UPDATE, DELETE, and the structural permissions (truncate, alter, drop,
 // create, policy, grant, merge/replace, routines). Reads stay reads. Session
 // commands stay session. Anything that can leave the statement is denied.
-import { analyzeMysql } from "./mysql.ts";
+import { analyzeMysql, requireParamCount, tokenize } from "./mysql.ts";
 import { Denied, type Analysis } from "./types.ts";
 
 function deny(code: string, reason: string): never {
@@ -15,26 +15,24 @@ function head(sql: string): string {
   return match ? match[0].toUpperCase() : "";
 }
 
-const SESSION_SET = new Set([
-  "NOCOUNT",
-  "ANSI_NULLS",
-  "ANSI_PADDING",
-  "ANSI_WARNINGS",
-  "ARITHABORT",
-  "CONCAT_NULL_YIELDS_NULL",
-  "QUOTED_IDENTIFIER",
-  "DATEFORMAT",
-  "LANGUAGE",
-  "DATEFIRST",
-  "TEXTSIZE",
-  "LOCK_TIMEOUT",
-  "DEADLOCK_PRIORITY",
-  "XACT_ABORT",
-  "IMPLICIT_TRANSACTIONS",
-  "TRANSACTION",
-  "NAMES",
-  "CHARSET",
-]);
+const ISOLATION = ["READ COMMITTED", "READ UNCOMMITTED", "REPEATABLE READ", "SERIALIZABLE", "SNAPSHOT"];
+
+/**
+ * The SET forms that cannot change how a later statement parses or compares:
+ * NOCOUNT, XACT_ABORT, LOCK_TIMEOUT, DEADLOCK_PRIORITY and the isolation level.
+ * QUOTED_IDENTIFIER, ANSI_NULLS, DATEFORMAT, LANGUAGE and the rest are locked.
+ */
+function harmlessSet(sql: string, params: unknown[]): boolean {
+  const toks = tokenize(sql, "mssql");
+  while (toks.at(-1)?.t === ";") toks.pop();
+  requireParamCount(toks.filter((tok) => tok.t === "param").length, params.length);
+  const words = toks.slice(1).map((tok) => tok.t === "word" ? tok.up : tok.v);
+  const text = words.join(" ");
+  if (words[0] === "NOCOUNT" || words[0] === "XACT_ABORT") return words.length === 2 && (words[1] === "ON" || words[1] === "OFF");
+  if (words[0] === "LOCK_TIMEOUT") return /^LOCK_TIMEOUT (- )?\d+$/.test(text);
+  if (words[0] === "DEADLOCK_PRIORITY") return /^DEADLOCK_PRIORITY (LOW|NORMAL|HIGH|(- )?\d+)$/.test(text);
+  return ISOLATION.some((level) => text === `TRANSACTION ISOLATION LEVEL ${level}`);
+}
 
 export function analyzeSqlServer(sql: string, params: unknown[] = []): Analysis {
   const text = sql.trim().replace(/;+\s*$/u, "").trim();
@@ -55,8 +53,9 @@ export function analyzeSqlServer(sql: string, params: unknown[] = []): Analysis 
   if (first === "DBCC") return { kind: "lock", action: "dbcc" };
   if (first === "SET") {
     const second = head(text.replace(/^\s*set\s+/i, ""));
-    if (SESSION_SET.has(second)) return { kind: "session" };
+    if (harmlessSet(sql, params)) return { kind: "session" };
     if (["IDENTITY_INSERT", "ROWCOUNT", "CONTEXT_INFO"].includes(second)) return { kind: "lock", action: second.toLowerCase() };
+    return { kind: "lock", action: "session_variable" };
   }
   const analysis = analyzeMysql(sql, params, "mssql");
   if ((first === "SELECT" || first === "WITH") && analysis.kind === "other" && /\btop\b/i.test(text) && !/\binto\b/i.test(text)) {

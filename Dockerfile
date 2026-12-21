@@ -2,7 +2,8 @@
 # Multi-stage image for linux/amd64 and linux/arm64. Runtime stays on Node 22 Alpine
 # as the unprivileged `node` user. WASM and node:sqlite ship with the official image.
 
-FROM node:22-alpine AS build
+# The tag is kept for readability; the digest is what is built (Dependabot bumps both weekly).
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,7 +15,7 @@ RUN npm run build \
   && npm cache clean --force \
   && rm -rf /root/.npm /tmp/*
 
-FROM node:22-alpine
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 LABEL org.opencontainers.image.source="https://github.com/claix-dev/claix-core" \
       org.opencontainers.image.description="Claix Core: controlled database access for AI agents" \
       org.opencontainers.image.licenses="Apache-2.0" \

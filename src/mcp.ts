@@ -3,7 +3,7 @@
 // the same JSON-RPC over stdio for clients that launch a local process.
 import type { CoreContext } from "./context.ts";
 import { checkSql, parseCheckRequest } from "./guard/handler.ts";
-import { applyRollback } from "./guard/rollback/apply.ts";
+import { parseActorId } from "./guard/tenant.ts";
 import { errorBody, HttpError } from "./http.ts";
 import { findAgent, parseRetrieveRequest, retrieve, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
@@ -17,8 +17,6 @@ export type JsonRpcResponse = { jsonrpc: "2.0"; id: JsonRpcId; result?: unknown;
 
 const RETRIEVE_TOOL = "claix_retrieve_ask";
 const GUARD_TOOL = "claix_guard_check";
-const APPLY_TOOL = "claix_rollback_apply";
-
 function tools(ctx: CoreContext) {
   const agents = ctx.config.agents.filter((agent) => agent.active);
   const catalog = agents.map((agent) => {
@@ -44,8 +42,26 @@ function tools(ctx: CoreContext) {
           route: { type: "string", description: "A fixed route of that agent. Use with variables instead of a question." },
           variables: { type: "object", description: "Values for the fixed route placeholders.", additionalProperties: true },
           question: { type: "string", description: "One question in plain language." },
-          questions: { type: "array", maxItems: 5, items: { type: "string" }, description: "Several questions, answered in order." },
-          format: { type: "string", description: "Answer type for reasoned agents: string, int, boolean, date, timestamp, timestamptz, json, array:string, array:int." },
+          questions: {
+            type: "array",
+            maxItems: 5,
+            items: {
+              anyOf: [
+                { type: "string" },
+                {
+                  type: "object",
+                  properties: {
+                    question: { type: "string" },
+                    format: { type: "string", description: "Answer type for this question (reasoned agents)." },
+                  },
+                  required: ["question"],
+                },
+              ],
+            },
+            description: "Several questions, answered in order. Each is text or { question, format }.",
+          },
+          format: { type: "string", description: "Answer type for reasoned agents: string, int, boolean, date, timestamp, timestamptz, json, array:string, array:int. Applies to `question`, and to every entry of `questions` that does not set its own." },
+          explain: { type: "boolean", description: "Also return how the answer was produced." },
         },
         required: ["agent"],
         additionalProperties: false,
@@ -55,13 +71,13 @@ function tools(ctx: CoreContext) {
     {
       name: GUARD_TOOL,
       title: "Check a write before running it",
-      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. When a covering guard sets execute_on_allow, an allow verdict also runs the approved DML and returns executed: true. Otherwise run the statement only when allowed is true; when needs_approval is true, ask a person first.",
+      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. When a covering guard sets execute_on_allow, an allow verdict also runs the approved DML and returns executed: true. Otherwise run the statement only when allowed is true. When needs_approval is true a person must approve the decision_id (you cannot): tell them, then call this tool again with the same sql, params and decision_id.",
       inputSchema: {
         type: "object",
         properties: {
           sql: { type: "string", description: "The exact statement you intend to run." },
-          params: { type: "array", description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
-          decision_id: { type: "string", description: "Redeem a previous needs_approval decision_id." },
+          params: { type: "array", items: {}, description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
+          decision_id: { type: "string", description: "Redeem a needs_approval decision_id AFTER a person approved it (the agent cannot approve it). Pending or rejected ids are denied." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -71,22 +87,6 @@ function tools(ctx: CoreContext) {
         openWorldHint: false,
       },
     },
-    ...(ctx.config.rollback.allowApply
-      ? [{
-        name: APPLY_TOOL,
-        title: "Apply a stored rollback",
-        description: "Verify a stored DML rollback in a READ ONLY session, then apply the inverse SQL in a write transaction when the rows are ready_to_revert. Requires allow_apply: true in rollback.yaml. The Claix database role needs the inverse privileges (for example DELETE to undo an INSERT).",
-        inputSchema: {
-          type: "object",
-          properties: {
-            id: { type: "string", description: "Full decision_id, 8-character short id, or unique prefix." },
-          },
-          required: ["id"],
-          additionalProperties: false,
-        },
-        annotations: { readOnlyHint: false, openWorldHint: false },
-      }]
-      : []),
   ];
 }
 
@@ -113,7 +113,20 @@ function tenantFromStdioEnv(): RetrieveTenantInput {
   return out;
 }
 
-async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHeaders?: RetrieveTenantInput) {
+export type McpCallOptions = {
+  /** From x-claix-actor-id (HTTP) or CLAIX_ACTOR_ID (stdio). */
+  actorId?: string | null;
+  /** Only the stdio server may fall back to CLAIX_TENANT_* in the process environment. */
+  stdio?: boolean;
+};
+
+export const MCP_MAX_BATCH = 20;
+
+async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHeaders?: RetrieveTenantInput, options: McpCallOptions = {}) {
+  const tenantFor = (): RetrieveTenantInput | undefined => {
+    if (tenantHeaders?.confPresent || tenantHeaders?.varsPresent) return tenantHeaders;
+    return options.stdio ? tenantFromStdioEnv() : tenantHeaders;
+  };
   const input = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {};
   try {
     let result: Record<string, unknown>;
@@ -128,10 +141,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
       }
       const agent = findAgent(ctx, input.agent);
       const { agent: _agent, ...body } = input;
-      const tenant = tenantHeaders?.confPresent || tenantHeaders?.varsPresent
-        ? tenantHeaders
-        : tenantFromStdioEnv();
-      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenant);
+      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenantFor() ?? {});
     } else if (name === GUARD_TOOL) {
       if ("tenant_conf" in input || "tenant_vars" in input) {
         throw new HttpError(
@@ -140,15 +150,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
           "Do not pass tenant_conf or tenant_vars in MCP tool arguments. Use headers x-claix-tenant-conf / x-claix-tenant-vars (or CLAIX_TENANT_CONF / CLAIX_TENANT_VARS for stdio).",
         );
       }
-      result = await checkSql(ctx, parseCheckRequest(input), { tenant: tenantHeaders }) as Record<string, unknown>;
-    } else if (name === APPLY_TOOL) {
-      if (!ctx.config.rollback.allowApply) {
-        throw new HttpError(403, "rollback_apply_disabled", "Rollback apply is disabled. Set allow_apply: true in claix/rollback.yaml.");
-      }
-      if (typeof input.id !== "string" || !input.id.trim()) throw new HttpError(400, "missing_id", "Send \"id\": the rollback decision_id, short id, or unique prefix.");
-      const applied = await applyRollback(ctx, input.id.trim());
-      if (!applied.ok) throw new HttpError(applied.status, applied.code, applied.message, applied.drifted ? { drifted: applied.drifted } : undefined);
-      result = applied as unknown as Record<string, unknown>;
+      result = await checkSql(ctx, parseCheckRequest(input), { tenant: tenantFor(), actorId: options.actorId ?? null }) as Record<string, unknown>;
     } else {
       return null;
     }
@@ -161,7 +163,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
 }
 
 /** One JSON-RPC message in, its response out (null for notifications). */
-export async function handleMcpMessage(ctx: CoreContext, message: Message, tenantHeaders?: RetrieveTenantInput): Promise<JsonRpcResponse | null> {
+export async function handleMcpMessage(ctx: CoreContext, message: Message, tenantHeaders?: RetrieveTenantInput, options: McpCallOptions = {}): Promise<JsonRpcResponse | null> {
   const id = message.id ?? null;
   const fail = (code: number, text: string): JsonRpcResponse => ({ jsonrpc: "2.0", id, error: { code, message: text } });
   if (message.jsonrpc !== "2.0" || typeof message.method !== "string") return message.id === undefined ? null : fail(-32600, "Invalid JSON-RPC request.");
@@ -187,7 +189,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message, tenan
       case "tools/list":
         return { jsonrpc: "2.0", id, result: { tools: tools(ctx) } };
       case "tools/call": {
-        const result = await callTool(ctx, params.name, params.arguments, tenantHeaders);
+        const result = await callTool(ctx, params.name, params.arguments, tenantHeaders, options);
         const listed = tools(ctx).map((tool) => tool.name).join(", ");
         return result ? { jsonrpc: "2.0", id, result } : fail(-32602, `Unknown tool: ${String(params.name)}. Tools: ${listed}.`);
       }
@@ -205,12 +207,16 @@ export async function handleMcpBody(
   ctx: CoreContext,
   body: unknown,
   tenantHeaders?: RetrieveTenantInput,
+  options: McpCallOptions = {},
 ): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
   if (Array.isArray(body)) {
-    const out = (await Promise.all(body.map((item) => handleMcpMessage(ctx, item ?? {}, tenantHeaders)))).filter((item): item is JsonRpcResponse => item !== null);
+    if (body.length > MCP_MAX_BATCH) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: `A batch can hold at most ${MCP_MAX_BATCH} messages.` } };
+    }
+    const out = (await Promise.all(body.map((item) => handleMcpMessage(ctx, item ?? {}, tenantHeaders, options)))).filter((item): item is JsonRpcResponse => item !== null);
     return out.length ? out : null;
   }
-  return await handleMcpMessage(ctx, (body ?? {}) as Message, tenantHeaders);
+  return await handleMcpMessage(ctx, (body ?? {}) as Message, tenantHeaders, options);
 }
 
 /** `claix mcp`: newline-delimited JSON-RPC on stdin/stdout. Logs go to stderr. */
@@ -234,10 +240,22 @@ export function serveMcpStdio(ctx: CoreContext) {
           send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error." } });
           return;
         }
-        const response = await handleMcpBody(ctx, parsed);
+        const actor = parseActorId(process.env.CLAIX_ACTOR_ID);
+        const response = await handleMcpBody(ctx, parsed, undefined, { stdio: true, actorId: actor === "invalid" ? null : actor });
         if (response) send(response);
       });
     }
+    if (buffer.length > MCP_MAX_BODY_BYTES) {
+      buffer = "";
+      send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Message too large." } });
+    }
   });
   process.stdin.on("end", () => void queue.then(() => process.exit(0)));
+  // Let an in-flight check or write finish before the client's SIGTERM ends the process.
+  const stop = () => {
+    setTimeout(() => process.exit(1), 30_000).unref();
+    void queue.then(() => process.exit(0));
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
 }

@@ -1,4 +1,5 @@
 // Everything a handler needs, passed explicitly. No handler reads process.env or a global.
+import path from "node:path";
 import type { CoreConfig } from "./config/index.ts";
 import type { Target } from "./db/target.ts";
 import type { CoreEnv, LogLevel } from "./env.ts";
@@ -32,5 +33,7 @@ export function createLogger(level: LogLevel, write: (line: string) => void = (l
 }
 
 export function createContext(env: CoreEnv, config: CoreConfig, tracer: Tracer, log: Logger): CoreContext {
-  return { env, config, tracer, log, target: env.db ? { settings: env.db, policy: env.ssrf } : null, approvals: new ApprovalStore() };
+  const approvals = new ApprovalStore(path.join(env.dataDir, "approvals.sqlite"));
+  if (!approvals.persistent) log.warn("approvals.not_persistent", { detail: "CLAIX_DATA_DIR is not writable: pending approvals live in memory and are lost on restart." });
+  return { env, config, tracer, log, target: env.db ? { settings: env.db, policy: env.ssrf } : null, approvals };
 }

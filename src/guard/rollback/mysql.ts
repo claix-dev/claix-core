@@ -1,3 +1,4 @@
+import type { MysqlConnection } from "../../db/mysql.ts";
 import {
   MAX_MYSQL_INSERT_ROWS,
   quoteMysql,
@@ -11,7 +12,11 @@ import {
   failRollback,
   MAX_CAPTURE_BYTES,
   MAX_SQL_BYTES,
+  type MysqlApplyColumn,
+  type MysqlApplyMeta,
+  RollbackApplyRefused,
   type RollbackArtifact,
+  type RollbackVerifyPlan,
 } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -24,12 +29,14 @@ type Column =
     nullable: boolean;
     auto: boolean;
     fingerprint: string;
+    /** ON UPDATE CURRENT_TIMESTAMP: the server rewrites it on every changing UPDATE. */
+    onUpdate: boolean;
   }
   & (
     | { kind: "integer"; min: bigint; max: bigint }
     | { kind: "text"; chars: number; bytes: number }
     | { kind: "decimal"; precision: number; scale: number }
-    | { kind: "temporal"; sqlType: "timestamp" | "datetime" }
+    | { kind: "temporal"; fsp: number }
   );
 type Image = Cell[];
 type Change = { before: Image | null; after: Image | null; keys: string[] };
@@ -42,16 +49,22 @@ type Plan =
     assignments: Assignments;
   };
 
-export type MysqlRollbackCapture = {
+/** Everything the inverse needs: the manual procedure and the automatic apply share it. */
+export type MysqlRollbackPlan = {
   server: Server;
   schema: string;
   table: string;
   tableId: string;
-  columns: Column[];
+  columns: MysqlApplyColumn[];
   pk: number[];
-  operation: Plan["operation"];
   upsert: boolean;
+  rowsOnly: boolean;
   rows: Change[];
+};
+
+export type MysqlRollbackCapture = Omit<MysqlRollbackPlan, "columns" | "rowsOnly"> & {
+  columns: Column[];
+  operation: Plan["operation"];
   rowsOnly?: boolean;
 };
 
@@ -60,6 +73,14 @@ const hexPattern = /^(?:[0-9A-F]{2})*$/;
 const decimalPattern = /^-?[0-9]{1,20}$/;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Session of the manual script and of the automatic apply. Same time_zone as the capture session. */
+export const MYSQL_ROLLBACK_SESSION = [
+  "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_AUTO_VALUE_ON_ZERO'",
+  "SET SESSION time_zone = '+00:00'",
+  "SET SESSION div_precision_increment = 30",
+  "SET SESSION foreign_key_checks = 1, SESSION unique_checks = 1",
+] as const;
 
 function ambiguous(): never {
   return failRollback(
@@ -89,6 +110,12 @@ function unverifiedMetadata(): never {
   return failRollback(
     "rollback_ambiguous_dml",
     "Guard could not confirm the InnoDB table has no triggers or inbound foreign keys.",
+  );
+}
+function onUpdateColumn(): never {
+  return failRollback(
+    "rollback_ambiguous_dml",
+    "The table has an ON UPDATE CURRENT_TIMESTAMP column the statement does not assign, so the server would rewrite it.",
   );
 }
 
@@ -232,32 +259,37 @@ const textTypes = new Set([
   "longtext",
 ]);
 
-const allowedExtra = new Set([
-  "",
-  "auto_increment",
-  "DEFAULT_GENERATED",
-  "DEFAULT_GENERATED on update CURRENT_TIMESTAMP",
-  "on update CURRENT_TIMESTAMP",
-]);
+// MySQL: "DEFAULT_GENERATED", "[DEFAULT_GENERATED ]on update CURRENT_TIMESTAMP[(n)]".
+// MariaDB: "" for a DEFAULT-only column, "on update current_timestamp([n])".
+const extraPattern =
+  /^(?:auto_increment|(DEFAULT_GENERATED)?\s*(on update current_timestamp(?:\([0-6]?\))?)?)$/i;
 
 function column(row: RecordRow): Column {
   const { name, datatype, coltype, nullable, charset, extra, keytype, fp } =
     row;
+  const extraMatch = typeof extra === "string"
+    ? extraPattern.exec(extra.trim())
+    : null;
   if (
     typeof name !== "string" || !namePattern.test(name) ||
     typeof datatype !== "string" || typeof coltype !== "string" ||
-    typeof extra !== "string" || !allowedExtra.has(extra) ||
+    !extraMatch ||
     (nullable !== "YES" && nullable !== "NO") ||
     typeof keytype !== "string" || typeof fp !== "string" ||
     !/^[0-9a-f]{64}$/.test(fp)
   ) ambiguous();
+  const onUpdate = extraMatch[2] !== undefined;
   const common = {
     name,
     nullable: nullable === "YES",
     pk: flag(row.is_pk),
-    auto: extra === "auto_increment",
+    auto: /^auto_increment$/i.test(String(extra).trim()),
     fingerprint: fp,
+    onUpdate,
   };
+  if (
+    onUpdate && datatype !== "timestamp" && datatype !== "datetime"
+  ) ambiguous();
   if (
     Object.hasOwn(intSizes, datatype) &&
     new RegExp(`^${datatype}(?:\\([0-9]{1,3}\\))?(?: unsigned)?$`).test(
@@ -283,16 +315,24 @@ function column(row: RecordRow): Column {
     if (match) {
       const precision = Number(match[1]);
       const scale = Number(match[2]);
-      if (precision >= 1 && precision <= 65 && scale >= 0 && scale <= precision) {
+      if (precision >= 1 && precision <= 65 && scale >= 0 && scale <= 30 && scale <= precision) {
         return { ...common, kind: "decimal", precision, scale };
       }
     }
   }
   if (
     (datatype === "timestamp" || datatype === "datetime") && charset === null &&
-    !common.auto && /^(?:timestamp|datetime)(?:\([0-6]\))?$/.test(coltype)
+    !common.auto
   ) {
-    return { ...common, kind: "temporal", sqlType: datatype };
+    const match = /^(?:timestamp|datetime)(?:\(([0-6])\))?$/.exec(coltype);
+    const fsp = Number(match?.[1] ?? 0);
+    const declared = row.fsp_limit;
+    if (
+      match &&
+      (declared === null || declared === undefined || Number(declared) === fsp)
+    ) {
+      return { ...common, kind: "temporal", fsp };
+    }
   }
   if (textTypes.has(datatype) && charset === "utf8mb4" && !common.auto) {
     const chars = Number(integer(row.char_limit));
@@ -307,9 +347,49 @@ function column(row: RecordRow): Column {
   return ambiguous();
 }
 
-const decimalValue = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+const decimalValue = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
 const temporalValue =
-  /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.[0-9]{1,6})?$/;
+  /^(([0-9]{4})-([0-9]{2})-([0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,6}))?$/;
+
+/**
+ * The text MySQL returns for CAST(column AS BINARY): DECIMAL keeps exactly
+ * `scale` digits, DATETIME/TIMESTAMP exactly `fsp`. A predicted post-image must
+ * use the same text, or the compare-and-set reads it as drift. A value the
+ * server would round or overflow is not predictable, so it is rejected.
+ */
+export function decimalText(
+  col: { precision: number; scale: number },
+  value: unknown,
+): string | null {
+  const text = typeof value === "number" && Number.isFinite(value)
+    ? String(value)
+    : typeof value === "string"
+    ? value.trim()
+    : null;
+  if (text === null || text.length > 80) return null;
+  const match = decimalValue.exec(text);
+  if (!match) return null;
+  const [, sign, whole, frac = ""] = match;
+  // DECIMAL(p,p) has no integer digits, but MySQL still prints a leading "0".
+  if ((whole === "0" ? 0 : whole.length) > col.precision - col.scale) return null;
+  if (frac.replace(/0+$/, "").length > col.scale) return null;
+  const fraction = frac.padEnd(col.scale, "0").slice(0, col.scale);
+  const zero = /^0*$/.test(whole + fraction);
+  return `${sign && !zero ? "-" : ""}${whole}${col.scale > 0 ? `.${fraction}` : ""}`;
+}
+
+export function temporalText(col: { fsp: number }, value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = temporalValue.exec(value);
+  if (!match) return null;
+  // Zero dates convert to NULL or warn depending on sql_mode.
+  if (match[2] === "0000" || match[3] === "00" || match[4] === "00") return null;
+  const frac = match[5] ?? "";
+  if (frac.replace(/0+$/, "").length > col.fsp) return null;
+  return col.fsp > 0
+    ? `${match[1]}.${frac.padEnd(col.fsp, "0").slice(0, col.fsp)}`
+    : match[1];
+}
 
 function valueFor(col: Column, value: unknown): Cell {
   if (value === null && col.nullable) return null;
@@ -323,25 +403,12 @@ function valueFor(col: Column, value: unknown): Cell {
     return hex(String(num));
   }
   if (col.kind === "decimal") {
-    const text = typeof value === "number" && Number.isFinite(value)
-      ? String(value)
-      : typeof value === "string"
-      ? value.trim()
-      : null;
-    if (text === null || !decimalValue.test(text) || text.length > 80) {
-      return ambiguous();
-    }
-    const [whole, frac = ""] = text.replace(/^-/, "").split(".");
-    if (whole.length > col.precision - col.scale || frac.length > col.scale) {
-      return ambiguous();
-    }
-    return hex(text);
+    const text = decimalText(col, value);
+    return text === null ? ambiguous() : hex(text);
   }
   if (col.kind === "temporal") {
-    if (typeof value !== "string" || !temporalValue.test(value)) {
-      return ambiguous();
-    }
-    return hex(value);
+    const text = temporalText(col, value);
+    return text === null ? ambiguous() : hex(text);
   }
   if (
     typeof value !== "string" || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value) ||
@@ -532,7 +599,7 @@ function readPlan(
 }
 
 const matchingKeys = (
-  columns: Column[],
+  columns: { name: string }[],
   pk: number[],
   value: (i: number) => string,
 ) =>
@@ -565,13 +632,15 @@ export async function captureMysql(
   if (!Number.isSafeInteger(maxRows) || maxRows < 1) return rowLimit();
   maxRows = Math.min(maxRows, MAX_MYSQL_INSERT_ROWS);
   const [identity] = await read(
-    "SELECT VERSION() AS version, @@version_comment AS version_comment, DATABASE() AS db",
+    "SELECT VERSION() AS version, @@version_comment AS version_comment, DATABASE() AS db, @@session.time_zone AS tz",
     [],
   );
   const server = engine(identity?.version, identity?.version_comment);
   if (dml.target.schema === null && identity.db !== table.schema) {
     return ambiguous();
   }
+  // TIMESTAMP text depends on the session time zone; the inverse runs under '+00:00'.
+  if (identity.tz !== "+00:00") return unverified();
   const target = qualified(table.schema, table.name);
   const [authority] = await read(
     `SELECT ${canSeeTriggers(server, "n.s", "n.t")} AS visible_triggers, ${
@@ -590,7 +659,7 @@ export async function captureMysql(
   const metadata = await read(
     `SELECT c.COLUMN_NAME AS name, c.DATA_TYPE AS datatype, c.COLUMN_TYPE AS coltype, c.IS_NULLABLE AS nullable,
       c.CHARACTER_SET_NAME AS charset, c.EXTRA AS extra, c.COLUMN_KEY AS keytype, c.CHARACTER_MAXIMUM_LENGTH AS char_limit,
-      c.CHARACTER_OCTET_LENGTH AS byte_limit, ${fingerprint} AS fp,
+      c.CHARACTER_OCTET_LENGTH AS byte_limit, c.DATETIME_PRECISION AS fsp_limit, ${fingerprint} AS fp,
       EXISTS (SELECT 1 FROM information_schema.STATISTICS i WHERE ${
       relation("i", "n.s", "n.t")
     }
@@ -633,6 +702,16 @@ export async function captureMysql(
   if (upsert && metadata.some((m) => flag(m.competing_unique))) {
     return ambiguous();
   }
+  // The server rewrites ON UPDATE columns on any changing UPDATE unless the
+  // statement assigns them, so the post-image would not be predictable.
+  const rewrites = plan.operation === "update"
+    ? plan.assignments
+    : plan.operation === "insert"
+    ? plan.duplicate
+    : null;
+  if (
+    rewrites && columns.some((c, i) => c.onUpdate && !rewrites.has(i))
+  ) return onUpdateColumn();
   const keys = plan.operation === "insert"
     ? plan.rows.map((r) => imageKeys(r, pk))
     : plan.keys;
@@ -720,14 +799,218 @@ export async function captureMysql(
   };
 }
 
+function applyColumn(col: Column): MysqlApplyColumn {
+  const common = { name: col.name, fingerprint: col.fingerprint, onUpdate: col.onUpdate };
+  if (col.kind === "decimal") {
+    return { ...common, kind: "decimal", precision: col.precision, scale: col.scale };
+  }
+  if (col.kind === "temporal") return { ...common, kind: "temporal", fsp: col.fsp };
+  return { ...common, kind: col.kind };
+}
+
+/** Stored next to the row probes; the automatic apply rebuilds its checks from it. */
+export function mysqlApplyMeta(c: MysqlRollbackCapture): MysqlApplyMeta {
+  return {
+    server: c.server,
+    tableId: c.tableId,
+    upsert: c.upsert,
+    rowsOnly: c.rowsOnly === true,
+    columns: c.columns.map(applyColumn),
+  };
+}
+
+function toPlan(c: MysqlRollbackCapture): MysqlRollbackPlan {
+  return {
+    server: c.server,
+    schema: c.schema,
+    table: c.table,
+    tableId: c.tableId,
+    columns: c.columns.map(applyColumn),
+    pk: c.pk,
+    upsert: c.upsert,
+    rowsOnly: c.rowsOnly === true,
+    rows: c.rows,
+  };
+}
+
+function corrupt(): never {
+  throw new RollbackApplyRefused(
+    "rollback_integrity_failed",
+    "The stored MySQL rollback plan is not valid, so it was not applied.",
+  );
+}
+
+/** Rebuilds the inverse from stored probes. Every value is re-validated before it can reach SQL. */
+export function mysqlPlanFromProbes(probes: RollbackVerifyPlan): MysqlRollbackPlan {
+  const meta = probes.mysql;
+  if (
+    probes.dialect !== "mysql" || !meta ||
+    (meta.server !== "mysql" && meta.server !== "mariadb") ||
+    !namePattern.test(probes.schema) || !namePattern.test(probes.table) ||
+    typeof meta.tableId !== "string" || !/^[1-9]\d{0,19}$/.test(meta.tableId) ||
+    !Array.isArray(meta.columns) || meta.columns.length === 0 ||
+    meta.columns.length > 256 ||
+    meta.columns.length !== probes.columns.length
+  ) return corrupt();
+  const columns = meta.columns.map((col, i): MysqlApplyColumn => {
+    if (
+      !col || typeof col.name !== "string" || !namePattern.test(col.name) ||
+      col.name !== probes.columns[i] ||
+      typeof col.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(col.fingerprint)
+    ) return corrupt();
+    const common = { name: col.name, fingerprint: col.fingerprint, onUpdate: col.onUpdate === true };
+    if (col.kind === "integer" || col.kind === "text") return { ...common, kind: col.kind };
+    if (
+      col.kind === "decimal" && Number.isInteger(col.precision) && Number.isInteger(col.scale) &&
+      col.precision >= 1 && col.precision <= 65 && col.scale >= 0 && col.scale <= 30 &&
+      col.scale <= col.precision
+    ) return { ...common, kind: "decimal", precision: col.precision, scale: col.scale };
+    if (col.kind === "temporal" && Number.isInteger(col.fsp) && col.fsp >= 0 && col.fsp <= 6) {
+      return { ...common, kind: "temporal", fsp: col.fsp };
+    }
+    return corrupt();
+  });
+  const pk = probes.pk.map((name) => columns.findIndex((c) => c.name === name));
+  if (
+    pk.length === 0 || pk.some((i) => i < 0 || columns[i].kind !== "integer") ||
+    new Set(pk).size !== pk.length
+  ) return corrupt();
+  const image = (cells: unknown): Image | null => {
+    if (cells === null) return null;
+    if (!Array.isArray(cells) || cells.length !== columns.length) return corrupt();
+    return cells.map((cell, i) => {
+      if (cell === null) return null;
+      if (typeof cell !== "string" || !hexPattern.test(cell)) return corrupt();
+      if (columns[i].kind === "integer" && !decimalPattern.test(unhex(cell))) return corrupt();
+      return cell;
+    });
+  };
+  const rows = probes.rows.map((row): Change => {
+    const before = image(row.before);
+    const after = image(row.after);
+    if (
+      !Array.isArray(row.key) || row.key.length !== pk.length ||
+      row.key.some((k) => typeof k !== "string" || !decimalPattern.test(k)) ||
+      (before === null && after === null)
+    ) return corrupt();
+    const keys = row.key as string[];
+    for (const img of [before, after]) {
+      if (img && pk.some((i, j) => img[i] === null || unhex(img[i]!) !== keys[j])) return corrupt();
+    }
+    return { before, after, keys };
+  });
+  return {
+    server: meta.server,
+    schema: probes.schema,
+    table: probes.table,
+    tableId: meta.tableId,
+    columns,
+    pk,
+    upsert: meta.upsert === true,
+    rowsOnly: meta.rowsOnly === true,
+    rows,
+  };
+}
+
+type Step =
+  | { kind: "row"; row: Change; image: Image | null; phase: "pre" | "post" }
+  | { kind: "meta" }
+  | { kind: "dml"; sql: string };
+
+const reasons = {
+  pre: "post-image no longer matches",
+  post: "inverse write did not restore the before-image",
+  meta: "target metadata changed or is not visible",
+  dml: "expected exactly one affected row",
+} as const;
+
+function sqlValue(col: MysqlApplyColumn, cell: Cell): string {
+  if (cell === null) return "NULL";
+  if (col.kind === "integer") return `CAST(${unhex(cell)} AS DECIMAL(20,0))`;
+  if (col.kind === "decimal") {
+    return `CAST(CONVERT(X'${cell}' USING utf8mb4) AS DECIMAL(${col.precision},${col.scale}))`;
+  }
+  // CAST has no TIMESTAMP target. DATETIME(fsp) keeps the fractional seconds and,
+  // under time_zone '+00:00' (as captured), stores the same TIMESTAMP instant.
+  if (col.kind === "temporal") {
+    return `CAST(CONVERT(X'${cell}' USING utf8mb4) AS DATETIME${col.fsp > 0 ? `(${col.fsp})` : ""})`;
+  }
+  return `CONVERT(X'${cell}' USING utf8mb4)`;
+}
+
+function rollbackSteps(p: MysqlRollbackPlan): Step[] {
+  if (!p.rows.length) return [];
+  const target = qualified(p.schema, p.table);
+  const names = p.columns.map((col) => quoteMysql(col.name));
+  const where = (r: Change) => matchingKeys(p.columns, p.pk, (j) => r.keys[j]);
+  const exactImage = (image: Image) =>
+    image.map((cell, i) =>
+      `(${binary(names[i])} <=> ${cell === null ? "NULL" : `X'${cell}'`})`
+    ).join(" AND ");
+  const dml = (r: Change): string => {
+    if (!r.before) return `DELETE FROM ${target} WHERE ${where(r)} AND ${exactImage(r.after!)}`;
+    if (!r.after) {
+      return `INSERT INTO ${target} (${names.join(", ")}) VALUES (${
+        r.before.map((cell, i) => sqlValue(p.columns[i], cell)).join(", ")
+      })`;
+    }
+    const after = r.after;
+    // ON UPDATE columns are always assigned so the server cannot rewrite them.
+    return `UPDATE ${target} SET ${
+      r.before.flatMap((cell, i) =>
+        cell === after[i] && !p.columns[i].onUpdate ? [] : [`${names[i]} = ${sqlValue(p.columns[i], cell)}`]
+      ).join(", ")
+    } WHERE ${where(r)} AND ${exactImage(after)}`;
+  };
+  // Take the table's metadata lock with the first locking read, then recheck
+  // the schema and lock every expected row/gap before any DML.
+  return [
+    { kind: "row", row: p.rows[0], image: p.rows[0].after, phase: "pre" },
+    { kind: "meta" },
+    ...p.rows.slice(1).map((row): Step => ({ kind: "row", row, image: row.after, phase: "pre" })),
+    ...p.rows.flatMap((row): Step[] => [
+      { kind: "dml", sql: dml(row) },
+      { kind: "row", row, image: row.before, phase: "post" },
+    ]),
+  ];
+}
+
+function metaCondition(p: MysqlRollbackPlan): string {
+  const s = textSql(p.schema);
+  const t = textSql(p.table);
+  const dict = textSql(`${p.schema}/${p.table}`);
+  return `${p.rowsOnly
+      ? `NOT EXISTS (SELECT 1 FROM information_schema.TABLES t WHERE ${relation("t", s, t)} AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB')`
+      : unsafeTable(p.server, s, t, dict)}
+      OR NOT (${tableIdQuery(p.server, dict)} <=> '${p.tableId}')
+      OR (SELECT COUNT(*) FROM information_schema.COLUMNS c WHERE ${
+      relation("c", s, t)
+    }) <> ${p.columns.length}
+      OR (SELECT COUNT(*) FROM information_schema.COLUMNS c WHERE ${
+      relation("c", s, t)
+    }
+           AND ${fingerprint} IN (${
+      p.columns.map((col) => `'${col.fingerprint}'`).join(", ")
+    })) <> ${p.columns.length}
+      ${p.upsert ? `OR ${competingUnique(s, t)}` : ""}`;
+}
+
+function rowSelect(p: MysqlRollbackPlan, r: Change): string {
+  const cols = p.columns.map((col, i) => `HEX(${binary(quoteMysql(col.name))}) AS c_${i}`);
+  return `SELECT ${cols.join(", ")} FROM ${qualified(p.schema, p.table)} FORCE INDEX (PRIMARY) WHERE ${
+    matchingKeys(p.columns, p.pk, (j) => r.keys[j])
+  } FOR UPDATE`;
+}
+
 const safeComment = (text: string) => text.replace(/[^A-Za-z0-9\-_.:TZ]/g, "?");
 
 export function emitMysqlRollbackSql(
-  c: MysqlRollbackCapture,
+  capture: MysqlRollbackCapture,
   decisionId: string,
   capturedAt: string,
   _sql: string,
 ): RollbackArtifact {
+  const c = toPlan(capture);
   const target = qualified(c.schema, c.table);
   const header = [
     "-- CLAIX SURGICAL ROLLBACK SCRIPT",
@@ -750,22 +1033,7 @@ export function emitMysqlRollbackSql(
     c.schema,
     `_claix_rb_${crypto.randomUUID().replaceAll("-", "")}`,
   );
-  const s = textSql(c.schema);
-  const t = textSql(c.table);
-  const dict = textSql(`${c.schema}/${c.table}`);
   const names = c.columns.map((col) => quoteMysql(col.name));
-  const values = (cell: Cell, i: number) => {
-    if (cell === null) return "NULL";
-    const col = c.columns[i];
-    if (col.kind === "integer") return `CAST(${unhex(cell)} AS DECIMAL(20,0))`;
-    if (col.kind === "decimal") {
-      return `CAST(CONVERT(X'${cell}' USING utf8mb4) AS DECIMAL(${col.precision},${col.scale}))`;
-    }
-    if (col.kind === "temporal") {
-      return `CAST(CONVERT(X'${cell}' USING utf8mb4) AS ${col.sqlType})`;
-    }
-    return `CONVERT(X'${cell}' USING utf8mb4)`;
-  };
   const where = (r: Change) => matchingKeys(c.columns, c.pk, (j) => r.keys[j]);
   const exactImage = (image: Image) =>
     image.map((cell, i) =>
@@ -793,64 +1061,22 @@ export function emitMysqlRollbackSql(
     "  BEGIN ROLLBACK; RESIGNAL; END;",
     "  SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
     "  START TRANSACTION READ WRITE;",
-    // Take the table's MySQL metadata lock as part of the first locking read,
-    // then recheck the schema and lock every expected row/gap before any DML.
-    ...verify(c.rows[0], c.rows[0].after, "post-image no longer matches"),
-    `  IF ${c.rowsOnly
-      ? `NOT EXISTS (SELECT 1 FROM information_schema.TABLES t WHERE ${relation("t", s, t)} AND t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB')`
-      : unsafeTable(c.server, s, t, dict)}
-      OR NOT (${tableIdQuery(c.server, dict)} <=> '${c.tableId}')
-      OR (SELECT COUNT(*) FROM information_schema.COLUMNS c WHERE ${
-      relation("c", s, t)
-    }) <> ${c.columns.length}
-      OR (SELECT COUNT(*) FROM information_schema.COLUMNS c WHERE ${
-      relation("c", s, t)
-    }
-           AND ${fingerprint} IN (${
-      c.columns.map((col) => `'${col.fingerprint}'`).join(", ")
-    })) <> ${c.columns.length}
-      ${c.upsert ? `OR ${competingUnique(s, t)}` : ""}
-    THEN ${diagnostics("target metadata changed or is not visible")} END IF;`,
-    ...c.rows.slice(1).flatMap((r) =>
-      verify(r, r.after, "post-image no longer matches")
-    ),
   ];
-  for (const r of c.rows) {
-    if (!r.before) {
-      lines.push(
-        `  DELETE FROM ${target} WHERE ${where(r)} AND ${
-          exactImage(r.after!)
-        };`,
-      );
-    } else if (!r.after) {
-      lines.push(
-        `  INSERT INTO ${target} (${names.join(", ")}) VALUES (${
-          r.before.map(values).join(", ")
-        });`,
-      );
+  for (const step of rollbackSteps(c)) {
+    if (step.kind === "row") lines.push(...verify(step.row, step.image, reasons[step.phase]));
+    else if (step.kind === "meta") {
+      lines.push(`  IF ${metaCondition(c)}
+    THEN ${diagnostics(reasons.meta)} END IF;`);
     } else {
-      const after = r.after;
       lines.push(
-        `  UPDATE ${target} SET ${
-          r.before.flatMap((cell, i) =>
-            cell === after[i] ? [] : [`${names[i]} = ${values(cell, i)}`]
-          ).join(", ")
-        } WHERE ${where(r)} AND ${exactImage(r.after)};`,
+        `  ${step.sql};`,
+        "  GET DIAGNOSTICS claix_affected = ROW_COUNT;",
+        `  IF claix_affected <> 1 THEN ${diagnostics(reasons.dml)} END IF;`,
       );
     }
-    lines.push(
-      "  GET DIAGNOSTICS claix_affected = ROW_COUNT;",
-      `  IF claix_affected <> 1 THEN ${
-        diagnostics("expected exactly one affected row")
-      } END IF;`,
-    );
-    lines.push(
-      ...verify(r, r.before, "inverse write did not restore the before-image"),
-    );
   }
   const sql = `${header}
-SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_AUTO_VALUE_ON_ZERO';
-SET SESSION foreign_key_checks = 1, SESSION unique_checks = 1;
+${MYSQL_ROLLBACK_SESSION.map((statement) => `${statement};`).join("\n")}
 DELIMITER $$
 CREATE PROCEDURE ${routine}()
 SQL SECURITY INVOKER
@@ -865,4 +1091,65 @@ DROP PROCEDURE ${routine};
 `;
   if (encoder.encode(sql).length > MAX_SQL_BYTES) return unverified();
   return { sql, scope: "rows", rowCount: c.rows.length };
+}
+
+const sameImage = (row: RecordRow | undefined, image: Image | null, width: number) => {
+  if (image === null) return row === undefined;
+  if (row === undefined) return false;
+  for (let i = 0; i < width; i++) {
+    const live = row[`c_${i}`];
+    const cell = live === null || live === undefined ? null : String(live).toUpperCase();
+    if (cell !== image[i]) return false;
+  }
+  return true;
+};
+
+/**
+ * Runs the same checked block as the stored procedure, as plain statements in
+ * one transaction (no CREATE ROUTINE needed): metadata checks, locking
+ * pre-verify, the inverse DML, and a post-verify compared here. Any mismatch
+ * rolls back.
+ */
+export async function applyMysqlRollback(
+  conn: Pick<MysqlConnection, "query" | "write" | "rollback" | "commit">,
+  plan: MysqlRollbackPlan,
+): Promise<number> {
+  const steps = rollbackSteps(plan);
+  if (!steps.length) return 0;
+  for (const statement of MYSQL_ROLLBACK_SESSION) await conn.query(statement);
+  await conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  await conn.query("START TRANSACTION READ WRITE");
+  try {
+    for (const step of steps) {
+      if (step.kind === "row") {
+        const [rows] = await conn.query(rowSelect(plan, step.row));
+        if (rows.length > 1 || !sameImage(rows[0], step.image, plan.columns.length)) {
+          throw step.phase === "pre"
+            ? new RollbackApplyRefused("rollback_drifted", "The live rows no longer match the captured post-image.")
+            : new RollbackApplyRefused(
+              "rollback_restore_mismatch",
+              "The inverse write did not restore the exact before-image, so it was rolled back.",
+            );
+        }
+      } else if (step.kind === "meta") {
+        const [rows] = await conn.query(`SELECT (${metaCondition(plan)}) AS changed`);
+        if (rows.length !== 1 || ![0, 0n, "0", false].includes(rows[0].changed as never)) {
+          throw new RollbackApplyRefused(
+            "rollback_target_changed",
+            "The table changed since the capture (triggers, foreign keys, columns or identity), or its metadata is not visible.",
+          );
+        }
+      } else {
+        const affected = await conn.write(step.sql);
+        if (affected !== 1) {
+          throw new RollbackApplyRefused("rollback_drifted", "The inverse write did not match exactly one row.");
+        }
+      }
+    }
+    await conn.commit();
+  } catch (error) {
+    await conn.rollback().catch(() => {});
+    throw error;
+  }
+  return plan.rows.length;
 }

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import {
   AmbiguousRollbackId,
   clearRollbacks,
@@ -156,6 +157,86 @@ test("rollback store deletes the gzip file when the index insert fails", () => {
     if (existsSync(day)) {
       assert.deepEqual(readdirSync(day).filter((name) => name.endsWith(".sql.gz")), []);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const sample = (root: string, decisionId: string) =>
+  saveRollback({
+    root,
+    decisionId,
+    capturedAt: new Date().toISOString(),
+    operation: "update",
+    table: "public.orders",
+    dialect: "postgres",
+    artifact: { sql: "UPDATE public.orders SET amount = 1 WHERE id = 2;", scope: "rows", rowCount: 1 },
+  });
+
+function editIndex(root: string, sql: string, ...params: (string | null)[]) {
+  const db = new DatabaseSync(path.join(root, "index.sqlite"));
+  db.prepare(sql).run(...params);
+  db.close();
+}
+
+test("index rows are MAC-protected; tampered rows are flagged and their paths never followed (L10)", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claix-rb-mac-"));
+  const outside = mkdtempSync(path.join(tmpdir(), "claix-rb-outside-"));
+  try {
+    const id = "aaaa1111-0000-4000-8000-000000000001";
+    const saved = sample(root, id);
+    assert.equal(findRollback(root, id)?.integrity, "ok");
+    const victim = path.join(outside, "victim.sql.gz");
+    writeFileSync(victim, "keep");
+    const escape = path.relative(root, victim).split(path.sep).join("/");
+    editIndex(root, "update rollbacks set relative_path = ? where decision_id = ?", escape, id);
+    const tampered = findRollback(root, id)!;
+    assert.equal(tampered.integrity, "invalid");
+    assert.throws(() => readRollbackSql(root, tampered));
+    assert.match(formatRollbackTable([tampered]), /tampered/);
+    removeRollback(root, id);
+    assert.equal(readFileSync(victim, "utf8"), "keep");
+
+    const legacy = "aaaa2222-0000-4000-8000-000000000002";
+    sample(root, legacy);
+    editIndex(root, "update rollbacks set mac = null where decision_id = ?", legacy);
+    assert.equal(findRollback(root, legacy)?.integrity, "missing");
+    assert.ok(saved.relativePath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("store writes leave no temp files and the index key is private (L11)", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claix-rb-atomic-"));
+  try {
+    sample(root, "bbbb2222-0000-4000-8000-000000000001");
+    sample(root, "bbbb3333-0000-4000-8000-000000000002");
+    const key = readFileSync(path.join(root, "index.key"), "utf8").trim();
+    assert.match(key, /^[0-9a-f]{64}$/);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(path.join(root, "index.key")).mode & 0o777, 0o600);
+    }
+    const all = readdirSync(root, { recursive: true }).map(String);
+    assert.deepEqual(all.filter((name) => /\.tmp/.test(name)), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("lookups treat LIKE metacharacters literally and prefixes can be disabled (M1)", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claix-rb-like-"));
+  try {
+    const id = "cccc3333-0000-4000-8000-000000000001";
+    sample(root, id);
+    for (const raw of ["%", "%%%%%%%%", "________", "cccc%", "cccc3333-%"]) {
+      assert.equal(findRollback(root, raw), null, raw);
+    }
+    assert.equal(findRollback(root, id.slice(0, 12))?.decisionId, id);
+    assert.equal(findRollback(root, id.slice(0, 12), { prefix: false }), null);
+    assert.equal(findRollback(root, id, { prefix: false })?.decisionId, id);
+    assert.equal(listRollbacks(root, { table: "%" }).length, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

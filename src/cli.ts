@@ -29,6 +29,9 @@ Usage:
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
+  claix approvals list    Approve or reject writes an agent asked about (needs_approval)
+  claix approvals approve <decision_id>
+  claix approvals reject <decision_id>
   claix version           Print the version
 
 Configuration comes from the environment. A .env file in the current directory is
@@ -77,8 +80,11 @@ function boot() {
   }
 }
 
-const ENV_TEMPLATE = (key: string) => `# Claix Core. Every variable is documented in README.md.
+const ENV_TEMPLATE = (key: string, adminKey: string) => `# Claix Core. Every variable is documented in README.md.
+# The agent key: check-sql, retrieve and mcp. Give this one to your agent.
 CLAIX_API_KEY=${key}
+# The operator key: approvals, rollback apply, guard authoring and the data map. Never give it to an agent.
+CLAIX_ADMIN_KEY=${adminKey}
 CLAIX_BIND=127.0.0.1
 CLAIX_PORT=8787
 
@@ -121,7 +127,8 @@ function init(cwd: string) {
     process.stdout.write(".env already exists, leaving it untouched.\n");
   } else {
     const key = `claix_${randomBytes(32).toString("base64url")}`;
-    writeFileSync(envFile, ENV_TEMPLATE(key), { mode: 0o600 });
+    const adminKey = `claix_admin_${randomBytes(32).toString("base64url")}`;
+    writeFileSync(envFile, ENV_TEMPLATE(key, adminKey), { mode: 0o600 });
     created.push(".env");
   }
   for (const dir of ["claix/routes", "claix/agents", "claix/guards"]) {
@@ -346,13 +353,91 @@ async function start() {
     });
     if (!env.db) log.warn("database.not_configured", { issues: env.dbIssues });
   });
+  let stopping = false;
   const stop = () => {
+    if (stopping) return;
+    stopping = true;
     log.info("server.stopping");
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 5_000).unref();
+    // Stop accepting connections, let in-flight writes and applies finish, then
+    // close the database pools. A hard exit only after a generous grace period.
+    const grace = setTimeout(() => {
+      log.warn("server.forced_exit", { reason: "in-flight requests did not finish in 30s" });
+      process.exit(1);
+    }, 30_000);
+    grace.unref();
+    server.close(() => {
+      void (async () => {
+        try {
+          const targets = await import("./db/target.ts") as Record<string, unknown>;
+          if (typeof targets.closeAllTargets === "function") await (targets.closeAllTargets as () => Promise<void>)();
+        } catch (error) {
+          log.warn("server.close_failed", { detail: error instanceof Error ? error.message.slice(0, 200) : "unknown" });
+        }
+        ctx.approvals.close();
+        process.exit(0);
+      })();
+    });
+    if (typeof (server as { closeIdleConnections?: () => void }).closeIdleConnections === "function") {
+      (server as { closeIdleConnections: () => void }).closeIdleConnections();
+    }
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+}
+
+async function approvalsCommand(argv: string[]) {
+  const action = argv[0];
+  if (!action || action === "help" || action === "--help" || action === "-h") {
+    process.stdout.write(`Usage:
+  claix approvals list [--status pending|approved|rejected|redeemed]
+  claix approvals show <decision_id>
+  claix approvals approve <decision_id> [--note <text>]
+  claix approvals reject <decision_id> [--note <text>]
+
+Runs on this machine against CLAIX_DATA_DIR (the same store the server uses), so it
+needs no key. Over HTTP the same actions are POST /approvals/:id/approve and /reject
+with CLAIX_ADMIN_KEY.
+`);
+    return;
+  }
+  const { env } = boot();
+  const { ApprovalStore, approvalView } = await import("./guard/approval.ts");
+  const store = new ApprovalStore(path.join(env.dataDir, "approvals.sqlite"));
+  if (!store.persistent) fatal("approval store not available", [`cannot open ${path.join(env.dataDir, "approvals.sqlite")}`]);
+  const by = `cli:${process.env.USERNAME ?? process.env.USER ?? "operator"}`;
+  try {
+    if (action === "list") {
+      const args = parseArgs({ args: argv.slice(1), options: { status: { type: "string" } }, allowPositionals: false });
+      const status = args.values.status;
+      if (status !== undefined && !["pending", "approved", "rejected", "redeemed"].includes(status)) fatal("invalid --status", ["pending, approved, rejected or redeemed"]);
+      const items = store.list(status as "pending" | undefined, 100).map(approvalView);
+      if (items.length === 0) return void process.stdout.write("no approvals\n");
+      for (const item of items) {
+        process.stdout.write(`${item.id}  ${item.status.padEnd(8)}  ${item.operation} ${item.table ?? "-"}  rows=${item.rows}  ${item.created_at}\n`);
+      }
+      return;
+    }
+    const id = argv[1];
+    if (!id) fatal("missing id", [`usage: claix approvals ${action} <decision_id>`]);
+    if (action === "show") {
+      const record = store.get(id);
+      if (!record) fatal("not found", [`no approval "${id}"`]);
+      process.stdout.write(JSON.stringify(approvalView(record), null, 2) + "\n");
+      return;
+    }
+    if (action === "approve" || action === "reject") {
+      const args = parseArgs({ args: argv.slice(2), options: { note: { type: "string" } }, allowPositionals: false });
+      const ok = action === "approve" ? store.approve(id, by, args.values.note ?? null) : store.reject(id, by, args.values.note ?? null);
+      const record = store.get(id);
+      if (!record) fatal("not found", [`no approval "${id}"`]);
+      if (!ok) fatal("not pending", [`approval is ${record.status}`]);
+      process.stdout.write(`${action === "approve" ? "approved" : "rejected"} ${id}\n`);
+      return;
+    }
+    fatal(`unknown approvals action "${action}"`, ["see: claix approvals help"]);
+  } finally {
+    store.close();
+  }
 }
 
 /** stdio MCP: the client owns the process, so there is no HTTP key to check and stdout is the protocol.
@@ -362,6 +447,9 @@ async function startMcp() {
   if (!process.env.CLAIX_API_KEY || process.env.CLAIX_API_KEY.trim().length < 16) {
     process.env.CLAIX_API_KEY = `stdio-${randomBytes(16).toString("hex")}`;
   }
+  // stdio has no HTTP surface, so an admin key would have nothing to protect.
+  delete process.env.CLAIX_ADMIN_KEY;
+  delete process.env.CLAIX_ADMIN_KEY_FILE;
   let booted: ReturnType<typeof boot>;
   try {
     booted = boot();
@@ -397,6 +485,7 @@ async function main(argv: string[]) {
   }
   if (command === "validate") return await validate();
   if (command === "rollback") return await rollbackCommand(cwd, argv.slice(1));
+  if (command === "approvals") return await approvalsCommand(argv.slice(1));
   process.stderr.write(`Unknown command "${command}".\n\n${HELP}\n`);
   process.exit(2);
 }

@@ -42,7 +42,7 @@ test("needs_approval redeem captures rollback on the fresh preflight", async () 
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-approve-db-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call, dataDir } = testApp({
+  const { call, approve, dataDir } = testApp({
     CLAIX_DB_ENGINE: "sqlite",
     CLAIX_DB_PATH: file,
   }, configDir());
@@ -57,6 +57,7 @@ test("needs_approval redeem captures rollback on the fresh preflight", async () 
   db.exec("update items set qty = 99 where id = 2");
   db.close();
 
+  await approve(pending.body.decision_id);
   const redeemed = await call("POST", "/check-sql", { sql, decision_id: pending.body.decision_id });
   assert.equal(redeemed.status, 200, JSON.stringify(redeemed.body));
   assert.equal(redeemed.body.allowed, true, redeemed.body.reason);

@@ -753,6 +753,7 @@ function tokenize(
     }
     if (ch === "'") {
       const next = skipStandardString(sql, i, mysql);
+      if (next === -2) return fail("Could not apply the row scope: a backslash inside a string is not allowed.");
       if (next < 0) return fail("Could not apply the row scope: there is an unclosed string.");
       i = next;
       continue;
@@ -823,13 +824,11 @@ function tokenize(
   return { ok: true, tokens };
 }
 
+/** End of a '...' string, -1 when it is not closed, -2 for a MySQL backslash (its meaning depends on sql_mode). */
 function skipStandardString(sql: string, start: number, mysql: boolean): number {
   let i = start + 1;
   while (i < sql.length) {
-    if (mysql && sql[i] === "\\" && i + 1 < sql.length) {
-      i += 2;
-      continue;
-    }
+    if (mysql && sql[i] === "\\") return -2;
     if (sql[i] === "'" && sql[i + 1] === "'") {
       i += 2;
       continue;

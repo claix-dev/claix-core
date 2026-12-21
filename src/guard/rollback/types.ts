@@ -35,6 +35,24 @@ export type RollbackProbeRow = {
   after: (string | null)[] | null;
 };
 
+/** Column metadata the MySQL/MariaDB apply re-checks inside its write transaction. */
+export type MysqlApplyColumn =
+  & { name: string; fingerprint: string; onUpdate?: boolean }
+  & (
+    | { kind: "integer" }
+    | { kind: "text" }
+    | { kind: "decimal"; precision: number; scale: number }
+    | { kind: "temporal"; fsp: number }
+  );
+
+export type MysqlApplyMeta = {
+  server: "mysql" | "mariadb";
+  tableId: string;
+  upsert: boolean;
+  rowsOnly: boolean;
+  columns: MysqlApplyColumn[];
+};
+
 export type RollbackVerifyPlan = {
   dialect: string;
   schema: string;
@@ -42,6 +60,10 @@ export type RollbackVerifyPlan = {
   columns: string[];
   pk: string[];
   rows: RollbackProbeRow[];
+  /** PostgreSQL: qualified type of each pk column, so verify can use the primary key index. */
+  pkTypes?: string[];
+  /** MySQL/MariaDB: what the automatic apply re-checks before and after the inverse DML. */
+  mysql?: MysqlApplyMeta;
 };
 
 export type RollbackArtifact = {
@@ -49,7 +71,17 @@ export type RollbackArtifact = {
   scope: RollbackScope;
   rowCount: number;
   probes?: RollbackVerifyPlan;
+  /** End of retention; apply refuses the rollback afterwards. */
+  expiresAt?: string;
 };
+
+/** A safety check refused the automatic apply. The message is safe to return to API callers. */
+export class RollbackApplyRefused extends Error {
+  constructor(readonly code: string, message: string, readonly status = 409) {
+    super(message);
+    this.name = "RollbackApplyRefused";
+  }
+}
 
 export type RollbackPreparation =
   | { status: "plan_disabled" }

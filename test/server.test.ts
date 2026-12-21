@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { apiKeyOf } from "../src/server.ts";
+import { activeRules } from "../src/config/guards.ts";
+import { guardRevision } from "../src/guard/approval.ts";
+import { tenantKeyOf } from "../src/guard/tenant.ts";
 import { API_KEY, QUICKSTART, testApp } from "./helpers.ts";
 
 test("health needs no key and leaks nothing", async () => {
@@ -67,14 +70,29 @@ test("without guards every write is denied by default and no database is needed"
   assert.match(res.body.decision_id, /^[0-9a-f-]{36}$/);
 });
 
-test("concurrent decision_id redeem is single-use", async () => {
-  const { ctx, call } = testApp();
-  ctx.approvals.save("redeem-once", {
+function pendingApproval(ctx: ReturnType<typeof testApp>["ctx"], id: string, over: Record<string, unknown> = {}) {
+  ctx.approvals.create(id, {
     statementHash: "unused",
     rowCount: 1,
     pksHash: null,
     createdAt: Date.now(),
+    tenantKey: null,
+    actorId: null,
+    revision: guardRevision(activeRules(ctx.config.guards)),
+    ruleIds: [],
+    operation: "delete",
+    table: "public.orders",
+    reason: "needs a person",
+    sql: "delete from orders where id = 1",
+    params: "[]",
+    ...over,
   });
+}
+
+test("concurrent decision_id redeem is single-use", async () => {
+  const { ctx, call } = testApp();
+  pendingApproval(ctx, "redeem-once");
+  assert.ok(ctx.approvals.approve("redeem-once", "alice"));
   const body = { sql: "delete from orders where id = 1", decision_id: "redeem-once" };
   const [first, second] = await Promise.all([
     call("POST", "/check-sql", body),
@@ -84,7 +102,95 @@ test("concurrent decision_id redeem is single-use", async () => {
   assert.equal(codes.filter((code) => code === "approval_unknown").length, 1);
   assert.equal(first.body.allowed, false);
   assert.equal(second.body.allowed, false);
-  assert.equal(ctx.approvals.get("redeem-once"), null);
+  assert.equal(ctx.approvals.get("redeem-once")?.status, "redeemed");
+});
+
+test("C1: the agent cannot redeem its own needs_approval; only the operator moves it to approved", async () => {
+  const { ctx, call, callAdmin } = testApp();
+  pendingApproval(ctx, "self-approve");
+  const body = { sql: "delete from orders where id = 1", decision_id: "self-approve" };
+
+  const pending = await call("POST", "/check-sql", body);
+  assert.equal(pending.body.code, "approval_pending");
+  assert.equal(pending.body.allowed, false);
+
+  // the agent key is not an approver
+  const forged = await call("POST", "/approvals/self-approve/approve", {});
+  assert.equal(forged.status, 403);
+  assert.equal(forged.body.error, "insufficient_scope");
+  assert.equal(ctx.approvals.get("self-approve")?.status, "pending");
+
+  const rejected = await callAdmin("POST", "/approvals/self-approve/reject", { note: "no" });
+  assert.equal(rejected.status, 200);
+  assert.equal((await call("POST", "/check-sql", body)).body.code, "approval_rejected");
+  assert.equal((await callAdmin("POST", "/approvals/self-approve/approve", {})).status, 409, "a rejected approval stays rejected");
+});
+
+test("C1: an approval is bound to tenant, actor and guard revision", async () => {
+  const { ctx, call, callAdmin } = testApp();
+  pendingApproval(ctx, "bound", { actorId: "agent-1", revision: "an-older-revision" });
+  assert.equal((await callAdmin("POST", "/approvals/bound/approve", {})).status, 200);
+  const body = { sql: "delete from orders where id = 1", decision_id: "bound" };
+  assert.equal((await call("POST", "/check-sql", body, undefined, { "x-claix-actor-id": "agent-2" })).body.code, "approval_actor_mismatch");
+  assert.equal((await call("POST", "/check-sql", body, undefined, { "x-claix-actor-id": "agent-1" })).body.code, "approval_revision_changed");
+
+  pendingApproval(ctx, "tenanted", { tenantKey: tenantKeyOf({ tables: { orders: { customer_id: 1 } } }) });
+  ctx.approvals.approve("tenanted", "alice");
+  assert.equal((await call("POST", "/check-sql", { ...body, decision_id: "tenanted" })).body.code, "approval_tenant_mismatch");
+});
+
+test("H1: the agent key cannot reach admin routes and the admin key cannot call agent routes", async () => {
+  const { call, callAdmin } = testApp();
+  for (const [method, route] of [["GET", "/approvals"], ["POST", "/rollback/abcdef12/apply"], ["POST", "/guards/author"], ["POST", "/data-map"]] as const) {
+    const res = await call(method, route, method === "POST" ? {} : undefined);
+    assert.equal(res.status, 403, `${method} ${route}`);
+    assert.equal(res.body.error, "insufficient_scope");
+  }
+  assert.equal((await callAdmin("GET", "/approvals")).status, 200);
+  assert.equal((await callAdmin("POST", "/check-sql", { sql: "select 1" })).body.error, "insufficient_scope");
+  assert.equal((await callAdmin("GET", "/status")).status, 200, "status answers to both");
+});
+
+test("H1: without CLAIX_ADMIN_KEY the admin endpoints are off, not open", async () => {
+  const { call } = testApp({ CLAIX_ADMIN_KEY: undefined });
+  const res = await call("POST", "/guards/author", { operation: "insert", prompt: "orders up to 10" });
+  assert.equal(res.status, 403);
+  assert.equal(res.body.error, "admin_disabled");
+  assert.equal((await call("GET", "/approvals")).body.error, "admin_disabled");
+});
+
+test("approvals list shows what the operator reviews, never to the agent", async () => {
+  const { ctx, callAdmin } = testApp();
+  pendingApproval(ctx, "listed");
+  const list = await callAdmin("GET", "/approvals?status=pending");
+  assert.equal(list.body.approvals.length, 1);
+  assert.equal(list.body.approvals[0].sql, "delete from orders where id = 1");
+  assert.equal((await callAdmin("GET", "/approvals?status=bogus")).status, 400);
+  const approved = await callAdmin("POST", "/approvals/listed/approve", {}, { "x-claix-approver": "alice@example.com" });
+  assert.equal(approved.body.approval.decided_by, "alice@example.com");
+  assert.equal((await callAdmin("POST", "/approvals/nope/approve", {})).status, 404);
+});
+
+test("M3: a chunked body past the limit is cut off before it is buffered", async () => {
+  const { app } = testApp();
+  let pulled = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled += 1;
+      controller.enqueue(new Uint8Array(64 * 1024));
+      if (pulled > 400) controller.close();
+    },
+  });
+  const res = await app.request("/check-sql", { method: "POST", headers: { "x-api-key": API_KEY, "content-type": "application/json" }, body: stream, duplex: "half" } as RequestInit);
+  assert.equal(res.status, 413);
+  assert.ok(pulled < 40, `stopped reading early (read ${pulled} chunks)`);
+});
+
+test("M3: /mcp enforces the same stream limit", async () => {
+  const { app } = testApp();
+  const big = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(300_000) } });
+  const res = await app.request("/mcp", { method: "POST", headers: { "x-api-key": API_KEY, "content-type": "application/json" }, body: big });
+  assert.equal(res.status, 413);
 });
 
 test("a guarded write without a database is denied, never allowed", async () => {
@@ -160,3 +266,4 @@ test("retrieve: agent lookup, body checks, and the model is only required when u
   assert.equal(direct.status, 503, "a direct fixed route needs no key, only the database");
   assert.equal(direct.body.error, "database_not_configured");
 });
+

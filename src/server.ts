@@ -7,8 +7,9 @@ import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { applyRollback } from "./guard/rollback/apply.ts";
 import { parseActorId } from "./guard/tenant.ts";
+import { approvalView, type ApprovalStatus } from "./guard/approval.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
-import { errorBody, HttpError, readJsonObject } from "./http.ts";
+import { errorBody, HttpError, readBodyLimited, readJsonObject } from "./http.ts";
 import { resolveLlm } from "./llm.ts";
 import { findAgent, parseRetrieveRequest, retrieve, RETRIEVE_MAX_BODY_BYTES, tenantFromBody, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
@@ -62,8 +63,20 @@ export function llmStatus(ctx: CoreContext) {
   return { configured: false, code: state.code, message: state.message };
 }
 
+/** Routes only the operator may call: approvals, rollback apply, guard authoring and the data map. */
+function isAdminPath(path: string): boolean {
+  return /^\/approvals(\/|$)/.test(path) || /^\/rollback(\/|$)/.test(path) || /^\/guards(\/|$)/.test(path) || path === "/data-map";
+}
+
+function approverOf(header: (name: string) => string | undefined): string {
+  const raw = header("x-claix-approver")?.trim();
+  if (!raw) return "admin";
+  return raw.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 200) || "admin";
+}
+
 export function createApp(ctx: CoreContext) {
-  const expected = digest(ctx.env.apiKey);
+  const agentDigest = digest(ctx.env.apiKey);
+  const adminDigest = ctx.env.adminKey ? digest(ctx.env.adminKey) : null;
   const app = new Hono();
 
   app.onError((error, c) => {
@@ -79,9 +92,54 @@ export function createApp(ctx: CoreContext) {
   app.use("*", async (c, next) => {
     const key = apiKeyOf((name) => c.req.header(name));
     if (!key) throw new HttpError(401, "missing_api_key", "Send CLAIX_API_KEY in the x-api-key header or as a Bearer token in Authorization.");
-    if (!timingSafeEqual(digest(key), expected)) throw new HttpError(401, "invalid_api_key", "Invalid API key.");
+    const given = digest(key);
+    // Both digests are always compared, so timing does not reveal which scope a key almost matched.
+    const isAgent = timingSafeEqual(given, agentDigest);
+    const isAdmin = adminDigest ? timingSafeEqual(given, adminDigest) : false;
+    if (!isAgent && !isAdmin) throw new HttpError(401, "invalid_api_key", "Invalid API key.");
+    if (isAdminPath(c.req.path)) {
+      if (!ctx.env.adminKey) {
+        throw new HttpError(403, "admin_disabled", "This endpoint needs CLAIX_ADMIN_KEY, which is not set. Set it on the server and send it in x-api-key.");
+      }
+      if (!isAdmin) throw new HttpError(403, "insufficient_scope", "This endpoint needs the operator key (CLAIX_ADMIN_KEY). The agent key (CLAIX_API_KEY) cannot approve, apply rollbacks, author guards or write the data map.");
+    } else if (c.req.path !== "/status" && !isAgent) {
+      throw new HttpError(403, "insufficient_scope", "The operator key (CLAIX_ADMIN_KEY) is for administration. Agents call this endpoint with CLAIX_API_KEY.");
+    }
     await next();
   });
+
+  app.get("/approvals", (c) => {
+    const status = c.req.query("status");
+    if (status !== undefined && !["pending", "approved", "rejected", "redeemed"].includes(status)) {
+      throw new HttpError(400, "invalid_status", "status must be pending, approved, rejected or redeemed.");
+    }
+    const items = ctx.approvals.list(status as ApprovalStatus | undefined, 100).map(approvalView);
+    return c.json({ approvals: items });
+  });
+
+  app.get("/approvals/:id", (c) => {
+    const record = ctx.approvals.get(c.req.param("id"));
+    if (!record) throw new HttpError(404, "approval_unknown", "No approval with that id.");
+    return c.json({ approval: approvalView(record) });
+  });
+
+  for (const action of ["approve", "reject"] as const) {
+    app.post(`/approvals/:id/${action}`, async (c) => {
+      const raw = c.req.header("content-length") === "0" ? {} : await readJsonObject(c, 4_096).catch((error) => {
+        if (error instanceof HttpError && error.code === "invalid_json") return {};
+        throw error;
+      });
+      const note = typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : null;
+      const id = c.req.param("id");
+      const by = approverOf((name) => c.req.header(name));
+      const ok = action === "approve" ? ctx.approvals.approve(id, by, note) : ctx.approvals.reject(id, by, note);
+      const record = ctx.approvals.get(id);
+      if (!record) throw new HttpError(404, "approval_unknown", "No approval with that id.");
+      if (!ok) throw new HttpError(409, "approval_not_pending", `That approval is ${record.status} and can no longer be ${action === "approve" ? "approved" : "rejected"}.`, { status: record.status });
+      ctx.log.info(`approval.${action}d`, { decision_id: id, by });
+      return c.json({ ok: true, approval: approvalView(record) });
+    });
+  }
 
   app.get("/status", (c) => c.json({
     ok: true,
@@ -113,6 +171,7 @@ export function createApp(ctx: CoreContext) {
     },
     traces: ctx.env.traces,
     guard: { unmatched: ctx.env.guardUnmatched },
+    admin: { enabled: ctx.env.adminKey !== null, approvals_persistent: ctx.approvals.persistent },
   }));
 
   app.post("/check-sql", async (c) => {
@@ -162,8 +221,7 @@ export function createApp(ctx: CoreContext) {
   });
 
   app.post("/mcp", async (c) => {
-    const buffer = await c.req.arrayBuffer();
-    if (buffer.byteLength > MCP_MAX_BODY_BYTES) throw new HttpError(413, "body_too_large", `The body is larger than ${MCP_MAX_BODY_BYTES} bytes.`);
+    const buffer = await readBodyLimited(c, MCP_MAX_BODY_BYTES);
     let body: unknown;
     try {
       body = JSON.parse(new TextDecoder().decode(buffer));
@@ -179,7 +237,11 @@ export function createApp(ctx: CoreContext) {
       }
       throw error;
     }
-    const response = await handleMcpBody(ctx, body, tenantHeaders);
+    const actor = parseActorId(c.req.header("x-claix-actor-id"));
+    if (actor === "invalid") {
+      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32602, message: "Header x-claix-actor-id is not a valid actor id." } }, 400);
+    }
+    const response = await handleMcpBody(ctx, body, tenantHeaders, { actorId: actor });
     return response ? c.json(response) : c.body(null, 202);
   });
   app.on(["GET", "DELETE"], "/mcp", (c) => c.json({ error: "method_not_allowed", message: "This MCP endpoint is stateless: send JSON-RPC with POST." }, 405, { allow: "POST" }));

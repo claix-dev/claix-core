@@ -1,5 +1,5 @@
 import type { RollbackCapture, RollbackProbeRow, RollbackVerifyPlan } from "./types.ts";
-import type { MysqlRollbackCapture } from "./mysql.ts";
+import { mysqlApplyMeta, type MysqlRollbackCapture } from "./mysql.ts";
 
 type SqliteCell =
   | { kind: "null" }
@@ -44,7 +44,8 @@ export function probesFromPg(capture: RollbackCapture): RollbackVerifyPlan {
       after: present(row.after) ? row.after : null,
     };
   });
-  return { dialect: "postgres", schema: capture.schema, table: capture.table, columns, pk, rows };
+  const pkTypes = capture.pk.map((i) => capture.columns[i].pgType);
+  return { dialect: "postgres", schema: capture.schema, table: capture.table, columns, pk, rows, pkTypes };
 }
 
 export function probesFromMysql(capture: MysqlRollbackCapture): RollbackVerifyPlan {
@@ -55,7 +56,15 @@ export function probesFromMysql(capture: MysqlRollbackCapture): RollbackVerifyPl
     before: row.before,
     after: row.after,
   }));
-  return { dialect: "mysql", schema: capture.schema, table: capture.table, columns, pk, rows };
+  return {
+    dialect: "mysql",
+    schema: capture.schema,
+    table: capture.table,
+    columns,
+    pk,
+    rows,
+    mysql: mysqlApplyMeta(capture),
+  };
 }
 
 export function probesFromSqlite(capture: SqliteCapture): RollbackVerifyPlan {

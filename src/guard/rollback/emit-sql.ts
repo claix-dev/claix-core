@@ -18,6 +18,50 @@ export const pgFormat = [
   "SET LOCAL extra_float_digits = 3",
 ] as const;
 
+const pgFormatSettings = ["TimeZone", "DateStyle", "IntervalStyle", "bytea_output", "extra_float_digits"] as const;
+
+type PgRead = (sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>;
+
+/**
+ * Captured and verified text must be produced under the same output settings
+ * as the script's SET LOCAL list. Uses set_config(..., true) so it works inside
+ * the READ ONLY session, and restores the previous values for later reads.
+ * The DateStyle field order only affects input, and the agent's own literals
+ * are parsed in the capture query, so it keeps the server's order; ISO output
+ * reads back identically under the script's 'ISO, YMD'.
+ */
+export async function withPgRollbackFormat<T>(
+  read: PgRead,
+  work: () => Promise<T>,
+  options: { parsesInput?: boolean } = {},
+): Promise<T> {
+  const [previous] = await read(
+    `SELECT ${pgFormatSettings.map((name, i) => `pg_catalog.current_setting('${name}') AS s_${i}`).join(", ")}`,
+    [],
+  );
+  if (!previous) failRollback("rollback_capture_failed", "Guard could not read the PostgreSQL output settings.");
+  const order = /^\s*\w+\s*,\s*(MDY|DMY|YMD)\s*$/i.exec(String(previous.s_1))?.[1]?.toUpperCase() ?? "MDY";
+  // sql_standard changes how mixed-sign interval input is read; iso_8601 would not.
+  if (options.parsesInput && String(previous.s_2).toLowerCase() === "sql_standard") {
+    failRollback("rollback_ambiguous_dml", "IntervalStyle sql_standard changes how interval input is read; rollback capture is disabled.");
+  }
+  const wanted = ["UTC", `ISO, ${order}`, "iso_8601", "hex", "3"];
+  await read(
+    `SELECT ${pgFormatSettings.map((name, i) => `pg_catalog.set_config('${name}', $${i + 1}, true) AS s_${i}`).join(", ")}`,
+    wanted,
+  );
+  try {
+    return await work();
+  } finally {
+    if (previous) {
+      await read(
+        `SELECT ${pgFormatSettings.map((name, i) => `pg_catalog.set_config('${name}', $${i + 1}, true) AS s_${i}`).join(", ")}`,
+        pgFormatSettings.map((_, i) => String(previous[`s_${i}`])),
+      ).catch(() => {});
+    }
+  }
+}
+
 export function emitRollbackSql(c: RollbackCapture, decisionId: string, capturedAt: string, sql: string, truncate = false): RollbackArtifact {
   const table = `${ident(c.schema)}.${ident(c.table)}`;
   const col = (i: number) => ident(c.columns[i].name);

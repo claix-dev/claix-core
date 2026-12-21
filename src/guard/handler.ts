@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { activeRules } from "../config/guards.ts";
 import type { CoreContext } from "../context.ts";
+import type { DbSettings } from "../env.ts";
 import { HttpError } from "../http.ts";
 import { captureRollbackIfNeeded, check, type Decision } from "./check.ts";
 import {
@@ -17,9 +18,9 @@ import {
   shouldPushRollback,
   shouldStoreRollback,
 } from "./rollback/webhook.ts";
-import { hashStatement, type ApprovalSnapshot } from "./approval.ts";
+import { guardRevision, hashStatement, type ApprovalRecord } from "./approval.ts";
 import { stampArtifact } from "./rollback/meta.ts";
-import { dialectOf, explainDbError, withGuardSession } from "./session.ts";
+import { describeDbError, dialectOf, withGuardSession } from "./session.ts";
 import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
 import { markRollbackExecution } from "./rollback/store.ts";
 import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
@@ -65,6 +66,8 @@ export type CheckResponse = {
   violations: Decision["violations"];
   rules_checked: number;
   latency_ms: number;
+  /** Present on needs_approval: a person must approve decision_id before the agent can redeem it. */
+  approval?: { status: "pending"; expires_in_seconds: number };
   rollback?: {
     status: "ready" | "plan_disabled";
     id?: string;
@@ -76,6 +79,30 @@ export type CheckResponse = {
     pushed?: boolean;
   };
 };
+
+const APPROVAL_MESSAGES = {
+  approval_unknown: "That decision_id is unknown, expired, or already redeemed. Ask for a new approval.",
+  approval_pending: "That decision_id is still waiting for a person to approve it. An operator approves it with POST /approvals/:id/approve; the agent cannot.",
+  approval_rejected: "A person rejected that decision_id. Do not run the write.",
+} as const;
+
+function ruleIdsOf(result: Decision): string[] {
+  return [...new Set(result.violations.map((violation) => violation.rule_id).filter((id): id is string => typeof id === "string"))].sort();
+}
+
+function targetKeyOf(settings: DbSettings): string {
+  return settings.engine === "sqlite"
+    ? `sqlite:${settings.path}`
+    : `${settings.engine}:${settings.host}:${settings.port}/${settings.database}@${settings.user}`;
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return "null";
+  }
+}
 
 function denyRollback(result: Decision, code: string, reason: string): Decision {
   return {
@@ -102,7 +129,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
   const rules = activeRules(ctx.config.guards);
   const target = ctx.target;
   const dialect = target ? dialectOf(target.settings.engine) : "postgres";
-  const tenant = resolveGuardTenant(ctx.config.tenantTemplate, call.tenant);
+  const tenant = resolveGuardTenant(ctx.config.tenantTemplate, call.tenant, { requireTenant: ctx.env.requireTenant });
   if (!tenant.ok) {
     return {
       allowed: false,
@@ -124,27 +151,38 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
   const rollbackRoot = resolveRollbackRoot(ctx.env.dataDir, rollbackCfg.dir);
   maybeAutoPrune(rollbackRoot, rollbackCfg);
 
-  let claimed: ApprovalSnapshot | null = null;
+  const revision = guardRevision(rules);
+  const earlyDeny = (code: string, reason: string): CheckResponse => ({
+    allowed: false,
+    needs_approval: false,
+    verdict: "deny",
+    decision_id: decisionId,
+    code,
+    reason,
+    operation: "unknown",
+    table: null,
+    affected_rows: null,
+    executed: false,
+    violations: [{ guard_id: null, guard_name: null, rule_id: null, rule_title: null, code, message: reason }],
+    rules_checked: 0,
+    latency_ms: Date.now() - started,
+  });
+
+  let approvalMeta: CheckResponse["approval"];
+  let claimed: ApprovalRecord | null = null;
   if (request.decisionId) {
-    claimed = ctx.approvals.take(request.decisionId);
-    if (!claimed) {
-      const reason = "That decision_id is unknown, expired, or already redeemed. Ask for a new approval.";
-      return {
-        allowed: false,
-        needs_approval: false,
-        verdict: "deny",
-        decision_id: decisionId,
-        code: "approval_unknown",
-        reason,
-        operation: "unknown",
-        table: null,
-        affected_rows: null,
-        executed: false,
-        violations: [{ guard_id: null, guard_name: null, rule_id: null, rule_title: null, code: "approval_unknown", message: reason }],
-        rules_checked: 0,
-        latency_ms: Date.now() - started,
-      };
-    }
+    // The agent cannot approve its own write: the record has to be moved to
+    // `approved` by the operator (POST /approvals/:id/approve, CLAIX_ADMIN_KEY)
+    // and then it can be redeemed once, by the same tenant and actor, under the
+    // same guard revision.
+    const found = ctx.approvals.lookupForRedeem(request.decisionId);
+    if (!found.ok) return earlyDeny(found.code, APPROVAL_MESSAGES[found.code]);
+    const record = found.record;
+    if (record.tenantKey !== tenant.tenantKey) return earlyDeny("approval_tenant_mismatch", "That approval was granted to a different tenant.");
+    if ((record.actorId ?? null) !== (call.actorId ?? null)) return earlyDeny("approval_actor_mismatch", "That approval was granted to a different actor.");
+    if (record.revision !== revision) return earlyDeny("approval_revision_changed", "The guards changed since the approval was requested. Ask for a new approval.");
+    claimed = ctx.approvals.redeem(request.decisionId);
+    if (!claimed) return earlyDeny("approval_unknown", APPROVAL_MESSAGES.approval_unknown);
   }
 
   let result: Decision;
@@ -168,11 +206,17 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       actions: ctx.tracer.actions,
       actorId: call.actorId ?? null,
       tenantKey: tenant.tenantKey,
+      targetKey: target ? targetKeyOf(target.settings) : undefined,
     });
   } catch (error) {
-    const detail = error instanceof HttpError ? error.message : explainDbError(error);
-    ctx.log.warn("guard.check_failed", { detail: detail.slice(0, 300) });
-    const reason = `Guard could not complete the check, so it denies the write. ${detail}`.slice(0, 500);
+    // Raw database text can carry data from any table the statement reads
+    // (a subquery can surface a value in a cast error). It goes to the server
+    // log under the decision id; the caller only gets a fixed message.
+    const detail = error instanceof HttpError ? error.message : describeDbError(error).detail;
+    ctx.log.warn("guard.check_failed", { decision_id: decisionId, detail: detail.slice(0, 300) });
+    const reason = error instanceof HttpError
+      ? `Guard could not complete the check, so it denies the write. ${error.message}`.slice(0, 500)
+      : "Guard could not complete the check, so it denies the write. The database rejected the statement or the check; the detail is in the server log.";
     result = {
       allowed: false,
       needsApproval: false,
@@ -193,8 +237,13 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     } else if (result.allowed || result.needsApproval) {
       const rowCount = result.rowCount ?? 0;
       const pksHash = result.pksHash ?? null;
+      const ruleIds = ruleIdsOf(result);
       if (rowCount !== snapshot.rowCount || pksHash !== snapshot.pksHash) {
         result = denyRollback(result, "approval_state_drift", "The rows this write would touch changed since the approval was requested.");
+      } else if (result.needsApproval && ruleIds.join("\n") !== snapshot.ruleIds.join("\n")) {
+        result = denyRollback(result, "approval_state_drift", "A different rule asks for approval now than when the approval was requested.");
+      } else if (pksHash === null && rowCount > 0 && result.operation !== "insert") {
+        result = denyRollback(result, "approval_unverifiable", "Guard cannot pin the affected rows (no primary key, or too many rows), so an approval cannot be bound to them.");
       } else {
         result = {
           ...result,
@@ -207,12 +256,26 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       }
     }
   } else if (result.needsApproval) {
-    ctx.approvals.save(decisionId, {
+    const queued = ctx.approvals.create(decisionId, {
       statementHash: hashStatement(request.sql, request.params),
       rowCount: result.rowCount ?? 0,
       pksHash: result.pksHash ?? null,
       createdAt: Date.now(),
+      tenantKey: tenant.tenantKey,
+      actorId: call.actorId ?? null,
+      revision,
+      ruleIds: ruleIdsOf(result),
+      operation: result.operation,
+      table: result.table,
+      reason: result.reason,
+      sql: request.sql,
+      params: safeJson(request.params),
     });
+    if (!queued) {
+      result = denyRollback(result, "approval_queue_full", "Too many approvals are waiting for a person. Ask the operator to review them, then retry.");
+    } else {
+      approvalMeta = { status: "pending", expires_in_seconds: 3600 };
+    }
   }
 
   if (claimed && result.allowed && !result.rollback) {
@@ -238,11 +301,12 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         tenantKey: tenant.tenantKey,
       }, result);
     } catch (error) {
-      const detail = error instanceof HttpError ? error.message : explainDbError(error);
+      const detail = error instanceof HttpError ? error.message : describeDbError(error).detail;
+      ctx.log.warn("guard.rollback_capture_failed", { decision_id: decisionId, detail: detail.slice(0, 300) });
       result = denyRollback(
         result,
         "rollback_capture_failed",
-        `Guard could not prepare rollback SQL, so it denies the write. ${detail}`.slice(0, 500),
+        `Guard could not prepare rollback SQL, so it denies the write.${error instanceof HttpError ? ` ${error.message}` : " The detail is in the server log."}`.slice(0, 500),
       );
     }
   }
@@ -325,11 +389,11 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         };
       } catch (error) {
         const detail = error instanceof Error ? error.message : "unknown";
-        ctx.log.warn("guard.rollback_save_failed", { detail: detail.slice(0, 300) });
+        ctx.log.warn("guard.rollback_save_failed", { decision_id: decisionId, detail: detail.slice(0, 300) });
         result = denyRollback(
           result,
           "rollback_capture_failed",
-          `Guard captured rollback SQL but could not save it, so it denies the write. ${detail}`.slice(0, 500),
+          "Guard captured rollback SQL but could not save it, so it denies the write. The detail is in the server log.",
         );
       }
     } else if (result.allowed && pushed) {
@@ -348,20 +412,44 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
   let affectedRowCount: number | undefined;
   let actualRowCount: number | undefined;
   if (result.allowed && target && executeOnAllowFor(rules, dialect, result.operation, result.table)) {
-    const outcome = await executeApprovedWrite(target, {
+    const writeTarget = target;
+    const outcome = await executeApprovedWrite(writeTarget, {
       sql: request.sql,
       params: request.params,
       expected: result.rowCount ?? 0,
       dialect,
+      // The write transaction re-runs this decision on the locked rows first.
+      verify: {
+        input: {
+          dialect,
+          sql: request.sql,
+          params: request.params,
+          rules,
+          unmatched: ctx.env.guardUnmatched,
+          sessionSchema: writeTarget.settings.schema,
+          now: new Date(started).toISOString(),
+          open: (work) => withGuardSession(writeTarget, work),
+          recent: async (windowSeconds, sameTable, operation, table) => ctx.tracer.recentAllowed(windowSeconds, sameTable, operation, table),
+          rollback: { decisionId, defaults: rollbackCfg },
+          tenant: tenant.scope,
+          actorId: call.actorId ?? null,
+          tenantKey: tenant.tenantKey,
+        },
+        decision: result,
+        approvedRuleIds: claimed ? claimed.ruleIds : null,
+      },
     });
     if (outcome.ok) {
       executed = true;
       affectedRowCount = outcome.affected;
       if (rollbackMeta?.stored) markRollbackExecution(rollbackRoot, decisionId, "executed");
     } else {
+      // The detail can carry row values; it stays in the server log.
+      ctx.log.warn("guard.execute_failed", { decision_id: decisionId, code: outcome.code, detail: outcome.detail?.slice(0, 300) });
       actualRowCount = outcome.actual_row_count;
       result = denyRollback(result, outcome.code, outcome.reason);
-      if (rollbackMeta?.stored) markRollbackExecution(rollbackRoot, decisionId, "not_applied");
+      // outcome_unknown: COMMIT may have landed, so the rollback stays usable.
+      if (rollbackMeta?.stored && outcome.applied === false) markRollbackExecution(rollbackRoot, decisionId, "not_applied");
     }
   }
 
@@ -408,6 +496,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     rules_checked: result.rulesChecked,
     latency_ms: latency,
     ...(rollbackMeta ? { rollback: rollbackMeta } : {}),
+    ...(approvalMeta && result.needsApproval ? { approval: approvalMeta } : {}),
     ...(result.cascadeTables?.length ? { cascade_tables: result.cascadeTables } : {}),
   };
 }

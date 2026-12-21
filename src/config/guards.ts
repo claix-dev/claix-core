@@ -60,6 +60,8 @@ const guardSchema = z.object({
   rollback_enabled: z.boolean().optional(),
   rollback_max_rows: z.number().int().min(1).max(25_000).optional(),
   rollback_scope: z.enum(["strict", "rows_only"]).optional(),
+  /** Accept a structural rollback that cannot restore data (TRUNCATE, DROP TABLE). Default false. */
+  allow_lossy: z.boolean().optional(),
   /** Run the approved DML after allow. Default false. DML only. */
   execute_on_allow: z.boolean().optional(),
   prompt: z.string().max(2000).optional(),
@@ -226,6 +228,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         // Placeholder 25_000 is the schema max; prepareRollback mins this with rollback.yaml max_rows.
         rollbackMaxRows: rollbackEnabled ? (rollbackMaxRows ?? 25_000) : undefined,
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
+        allowLossy: rollbackEnabled && parsed.data.allow_lossy === true ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
         rule: storedRule,
       });

@@ -162,6 +162,15 @@ async function typeName(format: string): Promise<Node> {
 
 type Walk = { params: number; skip: Set<unknown> };
 
+const HARMLESS_PG_SETTINGS = new Set([
+  "statement_timeout",
+  "lock_timeout",
+  "idle_in_transaction_session_timeout",
+  "idle_session_timeout",
+  "application_name",
+  "transaction_isolation",
+]);
+
 function refuse(code: string, reason: string): never {
   throw new Denied(code, reason);
 }
@@ -519,14 +528,25 @@ function classifyPg(tag: string, body: Node): Analysis | null {
   }
   if (tag === "VariableSetStmt") {
     const name = String(body.name ?? "").toLowerCase();
+    const kind = String(body.kind ?? "");
     if (name === "session_replication_role") return lock("session_replication_role");
     if (name === "role" || name === "session_authorization") return lock("set_role");
     if (name === "search_path") return lock("search_path");
+    const args = Array.isArray(body.args) ? body.args : [];
     if (name === "row_security") {
-      const args = Array.isArray(body.args) ? body.args : [];
-      if (constText(args[0])?.toLowerCase() !== "on") return lock("row_security_off");
+      return kind === "VAR_SET_VALUE" && constText(args[0])?.toLowerCase() === "on" ? { kind: "session" } : lock("row_security_off");
     }
-    return { kind: "session" };
+    // Only settings that cannot change how a later statement parses, compares or
+    // stores a value. standard_conforming_strings, client_encoding, TimeZone,
+    // DateStyle, transaction_read_only, RESET ALL and the rest are locked.
+    if (kind === "VAR_SET_MULTI" && name === "transaction") {
+      const all = args.every((item) => inner(item, "DefElem")?.defname === "transaction_isolation");
+      return all && args.length > 0 ? { kind: "session" } : lock("session_variable");
+    }
+    if (HARMLESS_PG_SETTINGS.has(name) && (kind === "VAR_SET_VALUE" || kind === "VAR_SET_DEFAULT" || kind === "VAR_RESET")) {
+      return { kind: "session" };
+    }
+    return lock("session_variable");
   }
   if (tag === "LockStmt") return lock("lock_table");
   if (tag === "CreateExtensionStmt") return lock("create_extension");
@@ -861,9 +881,11 @@ export async function buildPgConflictRows(plan: PgPlan, live: LiveTable, needed:
     }
   }
   if (list.length === 0) list.push(target("__claix_x", boolConst(true)));
+  // IS NOT DISTINCT FROM: a NULLS NOT DISTINCT index makes two NULLs collide. With an
+  // ordinary index it only adds rows, and rules run on a superset safely.
   const joinOn = plan.conflict.columns.map((name) => ({
     A_Expr: {
-      kind: "AEXPR_OP",
+      kind: "AEXPR_NOT_DISTINCT",
       name: [str("=")],
       lexpr: columnRef(oldAlias, name),
       rexpr: columnRef(exAlias, name),

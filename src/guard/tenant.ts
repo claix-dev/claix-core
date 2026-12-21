@@ -1,15 +1,16 @@
 // Out-of-band tenant scope for Guard DML. Same headers as Retrieve. The checker
 // stays read-only: it only counts rows the statement would touch that fall outside
 // the session tenant.
+import { createHash } from "node:crypto";
 import { compileScopeDocument, type CompiledScope, type ScopeConjunction, type ScopeLiteral } from "../retrieve/scope-rewrite.ts";
 import {
   bindScopeTemplate,
   parseTenantVars,
   scopeLooksLikeTemplate,
-  type TenantVars,
 } from "../retrieve/tenant-bind.ts";
 import type { Dialect, LiveTable, RowSet } from "./types.ts";
 import { ROWS } from "./types.ts";
+import { exactText, literal } from "./compile.ts";
 import type { Session } from "./session.ts";
 
 export type GuardTenantInput = {
@@ -23,28 +24,64 @@ export type TenantResolve =
   | { ok: true; scope: CompiledScope | null; tenantKey: string | null }
   | { ok: false; code: string; reason: string };
 
-const quoteText = (value: string) => `'${value.replace(/'/g, "''")}'`;
-
-export function tenantKeyOf(vars: TenantVars | undefined, conf: unknown): string | null {
-  if (vars && Object.keys(vars).length > 0) {
-    return JSON.stringify(Object.keys(vars).sort().map((key) => [key, vars[key]]));
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
   }
-  if (conf !== undefined) return JSON.stringify(conf);
-  return null;
+  return JSON.stringify(value) ?? "null";
 }
 
-export function resolveGuardTenant(template: unknown | null, input: GuardTenantInput | undefined): TenantResolve {
+/**
+ * A stable, opaque id for the tenant the check ran for. It is computed over the
+ * canonical scope document (sorted keys, only what the scope really uses) and
+ * hashed, so neither the raw tenant values (personal data) nor the key order or
+ * extra variables of the caller reach traces.jsonl, the rollback index or the
+ * webhook, and a caller cannot open a fresh recent_actions window by reshuffling.
+ */
+export function tenantKeyOf(scopeDocument: unknown): string | null {
+  if (scopeDocument === undefined || scopeDocument === null) return null;
+  return `t_${createHash("sha256").update(canonicalJson(scopeDocument)).digest("hex").slice(0, 32)}`;
+}
+
+export type GuardTenantPolicy = { requireTenant?: boolean };
+
+export function resolveGuardTenant(template: unknown | null, input: GuardTenantInput | undefined, policy: GuardTenantPolicy = {}): TenantResolve {
   const confPresent = Boolean(input?.confPresent);
   const varsPresent = Boolean(input?.varsPresent);
-  if (!confPresent && !varsPresent) return { ok: true, scope: null, tenantKey: null };
+  if (!confPresent && !varsPresent) {
+    if (template != null && !scopeLooksLikeTemplate(template)) {
+      const compiled = compileScopeDocument(template);
+      if (compiled === "invalid" || compiled === null) {
+        return { ok: false, code: "invalid_tenant_conf", reason: "claix/tenant.yaml is not a valid tenant scope. Guard denies the write." };
+      }
+      return { ok: true, scope: compiled, tenantKey: tenantKeyOf(template) };
+    }
+    if (template != null || policy.requireTenant) {
+      return {
+        ok: false,
+        code: "missing_tenant",
+        reason: "This Core serves tenants (claix/tenant.yaml exists or CLAIX_REQUIRE_TENANT is on): send x-claix-tenant-vars with every check. Guard denies the write.",
+      };
+    }
+    return { ok: true, scope: null, tenantKey: null };
+  }
 
   if (confPresent) {
+    if (template != null) {
+      return {
+        ok: false,
+        code: "tenant_conf_not_allowed",
+        reason: "claix/tenant.yaml defines the tenant scope: send x-claix-tenant-vars, not a caller-written x-claix-tenant-conf. Guard denies the write.",
+      };
+    }
     if (input?.conf == null) return { ok: false, code: "missing_tenant", reason: "Header x-claix-tenant-conf is empty. Guard denies the write." };
     const compiled = compileScopeDocument(input.conf);
     if (compiled === "invalid" || compiled === null) {
       return { ok: false, code: "invalid_tenant_conf", reason: "Header x-claix-tenant-conf is not a valid tenant scope. Guard denies the write." };
     }
-    return { ok: true, scope: compiled, tenantKey: tenantKeyOf(undefined, input.conf) };
+    return { ok: true, scope: compiled, tenantKey: tenantKeyOf(input.conf) };
   }
 
   const parsed = parseTenantVars(input?.vars);
@@ -59,7 +96,7 @@ export function resolveGuardTenant(template: unknown | null, input: GuardTenantI
     if (compiled === "invalid" || compiled === null) {
       return { ok: false, code: "invalid_tenant_conf", reason: "claix/tenant.yaml is not a valid tenant scope. Guard denies the write." };
     }
-    return { ok: true, scope: compiled, tenantKey: tenantKeyOf(parsed, undefined) };
+    return { ok: true, scope: compiled, tenantKey: tenantKeyOf(template) };
   }
   const bound = bindScopeTemplate(template, parsed);
   if (bound === "missing_var") return { ok: false, code: "missing_var", reason: "A tenant variable required by claix/tenant.yaml is missing. Guard denies the write." };
@@ -68,7 +105,9 @@ export function resolveGuardTenant(template: unknown | null, input: GuardTenantI
   if (compiled === "invalid" || compiled === null) {
     return { ok: false, code: "invalid_tenant_conf", reason: "Bound tenant scope is not valid. Guard denies the write." };
   }
-  return { ok: true, scope: compiled, tenantKey: tenantKeyOf(parsed, undefined) };
+  // The key follows the BOUND scope, so variables the template does not use
+  // (or a different key order) cannot open a new recent_actions window.
+  return { ok: true, scope: compiled, tenantKey: tenantKeyOf(bound) };
 }
 
 export function scopeForTable(scope: CompiledScope, schema: string, table: string): readonly ScopeConjunction[] | null {
@@ -89,20 +128,32 @@ function liveName(live: LiveTable, column: string): string | null {
   return hit?.name ?? null;
 }
 
-function literalSql(dialect: Dialect, value: ScopeLiteral): string {
-  if (typeof value === "number") {
-    if (dialect === "postgres") return `${quoteText(String(value))}::numeric`;
-    return String(value);
+const CANONICAL_NUMBER = /^-?\d+(\.\d+)?$/;
+
+/**
+ * One tenant value against the row's column, typed and exact: a text column
+ * compares byte for byte (no case-insensitive collation, no implicit cast), a
+ * numeric column only matches a canonical number.
+ */
+function equalsSql(dialect: Dialect, live: LiveTable, column: string, ref: string, value: ScopeLiteral): string {
+  const never = dialect === "sqlserver" ? "(1=0)" : "FALSE";
+  const type = live.columns.find((col) => col.name === column)?.type;
+  if (type === "int" || type === "numeric") {
+    const text = String(value);
+    if (!CANONICAL_NUMBER.test(text)) return never;
+    return `${ref} = ${literal(dialect, { op: "lit", type: "number", value: text })}`;
   }
-  return dialect === "postgres" ? `${quoteText(value)}::text` : quoteText(value);
+  if (type !== "string") return never;
+  const own = dialect === "postgres" ? `(${ref})::text` : ref;
+  return `${exactText(dialect, own)} = ${exactText(dialect, literal(dialect, { op: "lit", type: "text", value: String(value) }))}`;
 }
 
-function matchSql(dialect: Dialect, rows: RowSet, prefix: "n" | "o", column: string, values: readonly ScopeLiteral[]): string {
+function matchSql(dialect: Dialect, rows: RowSet, live: LiveTable, prefix: "n" | "o", column: string, values: readonly ScopeLiteral[]): string {
   const i = rows.index.get(column);
   if (i === undefined) return dialect === "sqlserver" ? "(1=0)" : "FALSE";
   const ref = `${prefix}_${i}`;
-  const list = values.map((value) => `${ref} = ${literalSql(dialect, value)}`).join(" OR ");
-  const hit = values.length === 1 ? `${ref} = ${literalSql(dialect, values[0])}` : `(${list})`;
+  const list = values.map((value) => equalsSql(dialect, live, column, ref, value)).join(" OR ");
+  const hit = values.length === 1 ? equalsSql(dialect, live, column, ref, values[0]) : `(${list})`;
   if (!rows.unknown.has(column)) return hit;
   const known = dialect === "sqlserver" ? `u_${i} = 0` : `NOT u_${i}`;
   return `(${known} AND ${hit})`;
@@ -112,7 +163,7 @@ function groupSql(dialect: Dialect, rows: RowSet, live: LiveTable, prefix: "n" |
   const parts = group.map((pred) => {
     const name = liveName(live, pred.column);
     if (!name) return dialect === "sqlserver" ? "(1=0)" : "FALSE";
-    return matchSql(dialect, rows, prefix, name, pred.values);
+    return matchSql(dialect, rows, live, prefix, name, pred.values);
   });
   return parts.length === 1 ? parts[0] : `(${parts.join(" AND ")})`;
 }

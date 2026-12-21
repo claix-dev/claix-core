@@ -4,8 +4,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { findRollback, resolveRollbackRoot } from "../../src/guard/rollback/store.ts";
-import { mysqlCasStatements } from "../../src/guard/rollback/apply.ts";
+import {
+  findRollback,
+  markRollbackExecution,
+  readRollbackSql,
+  resolveRollbackRoot,
+  saveRollback,
+} from "../../src/guard/rollback/store.ts";
+import { applyRollback, postgresApplyScript } from "../../src/guard/rollback/apply.ts";
+import type { RollbackScope } from "../../src/guard/rollback/types.ts";
 import { isDbPermissionError } from "../../src/guard/execute.ts";
 import { testApp } from "../helpers.ts";
 
@@ -47,18 +54,18 @@ test("rollback apply restores a ready_to_revert write and rejects a second apply
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-apply-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const { call, callAdmin, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
   const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(written.body.executed, true, written.body.reason);
   assert.equal(qty(file, 2), 7);
 
-  const applied = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const applied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   assert.equal(applied.body.ok, true);
   assert.equal(applied.body.status, "applied");
   assert.equal(qty(file, 2), 20);
 
-  const again = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const again = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(again.status, 409);
   assert.equal(again.body.error, "rollback_already_applied");
   const record = findRollback(resolveRollbackRoot(dataDir, ".claix/rollbacks"), written.body.decision_id);
@@ -69,13 +76,13 @@ test("rollback apply refuses drifted rows and names the primary key", async () =
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-drift-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
   const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(written.body.executed, true, written.body.reason);
   const drift = new DatabaseSync(file);
   drift.exec("update items set qty = 8 where id = 2");
   drift.close();
-  const applied = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const applied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(applied.status, 409, JSON.stringify(applied.body));
   assert.equal(applied.body.error, "rollback_drifted");
   assert.ok(Array.isArray(applied.body.drifted));
@@ -97,11 +104,11 @@ rules:
     allow_when: { op: lit, type: boolean, value: true }
     deny_message: no
 `);
-  const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
   const checked = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(checked.body.allowed, true, checked.body.reason);
   assert.equal(checked.body.executed, false);
-  const applied = await call("POST", `/rollback/${checked.body.decision_id}/apply`);
+  const applied = await callAdmin("POST", `/rollback/${checked.body.decision_id}/apply`);
   assert.equal(applied.status, 409, JSON.stringify(applied.body));
   assert.equal(applied.body.error, "rollback_write_not_applied");
   assert.equal(qty(file, 2), 20);
@@ -111,12 +118,12 @@ test("concurrent apply claims once and the loser gets rollback_already_applied",
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-race-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
   const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(written.body.executed, true, written.body.reason);
   const [first, second] = await Promise.all([
-    call("POST", `/rollback/${written.body.decision_id}/apply`),
-    call("POST", `/rollback/${written.body.decision_id}/apply`),
+    callAdmin("POST", `/rollback/${written.body.decision_id}/apply`),
+    callAdmin("POST", `/rollback/${written.body.decision_id}/apply`),
   ]);
   const statuses = [first.status, second.status].sort();
   assert.deepEqual(statuses, [200, 409], JSON.stringify({ first: first.body, second: second.body }));
@@ -129,7 +136,7 @@ test("apply permission failure does not set applied_at and can be retried", asyn
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-perm-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const { call, callAdmin, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
   const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(written.body.executed, true, written.body.reason);
   try {
@@ -138,7 +145,7 @@ test("apply permission failure does not set applied_at and can be retried", asyn
     t.skip("cannot mark the sqlite file read-only");
     return;
   }
-  const denied = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const denied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   try {
     chmodSync(file, 0o644);
   } catch {
@@ -153,35 +160,150 @@ test("apply permission failure does not set applied_at and can be retried", asyn
   const record = findRollback(resolveRollbackRoot(dataDir, ".claix/rollbacks"), written.body.decision_id);
   assert.equal(record?.appliedAt, null);
   assert.equal(qty(file, 2), 7);
-  const retried = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const retried = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.equal(qty(file, 2), 20);
 });
 
-test("mysql apply extracts CAS DML and leaves CREATE PROCEDURE in the stored script", () => {
-  const sql = `-- header
-SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES,NO_AUTO_VALUE_ON_ZERO';
-SET SESSION foreign_key_checks = 1, SESSION unique_checks = 1;
-DELIMITER $$
-CREATE PROCEDURE \`shop\`.\`_claix_rb_abc\`()
-SQL SECURITY INVOKER
-MODIFIES SQL DATA
-BEGIN
-  DECLARE claix_seen BIGINT DEFAULT 0;
-  BEGIN
-    SELECT 1 INTO claix_seen FROM \`shop\`.\`orders\` WHERE \`id\` = 2 FOR UPDATE;
-  END;
-  UPDATE \`shop\`.\`orders\` SET \`amount\` = 3 WHERE \`id\` = 2;
-  COMMIT;
-END$$
-DELIMITER ;
-CALL \`shop\`.\`_claix_rb_abc\`();
-DROP PROCEDURE \`shop\`.\`_claix_rb_abc\`;
-`;
-  const parsed = mysqlCasStatements(sql);
-  assert.equal(parsed.setup.length, 2);
-  assert.deepEqual(parsed.dml, ["UPDATE `shop`.`orders` SET `amount` = 3 WHERE `id` = 2"]);
-  assert.match(sql, /CREATE PROCEDURE/);
+function pendingConfig(): string {
+  const cfg = configDir(true);
+  writeFileSync(path.join(cfg, "guards", "items-update.yaml"), `
+operation: update
+rollback: true
+rules:
+  - title: Update qty
+    applies_to: items
+    effect: allow
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`);
+  return cfg;
+}
+
+async function executedWrite(prefix: string) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  const file = path.join(dir, "app.sqlite");
+  seed(file);
+  const app = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const written = await app.call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
+  assert.equal(written.body.executed, true, written.body.reason);
+  const root = resolveRollbackRoot(app.dataDir, ".claix/rollbacks");
+  return { ...app, file, root, decisionId: written.body.decision_id as string };
+}
+
+test("a write Core did not execute is never applied automatically (H9)", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-h9-"));
+  const file = path.join(dir, "app.sqlite");
+  seed(file);
+  const { call, callAdmin, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, pendingConfig());
+  const checked = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
+  assert.equal(checked.body.executed, false);
+  // The caller runs the write itself after the check, so verify now sees the post-image.
+  const db = new DatabaseSync(file);
+  db.exec("update items set qty = 7 where id = 2");
+  db.close();
+  const root = resolveRollbackRoot(dataDir, ".claix/rollbacks");
+  assert.equal(findRollback(root, checked.body.decision_id)?.preimageVerified, false);
+  // Verify runs first and reports ready_to_revert; only the missing preimage proof blocks apply.
+  const applied = await callAdmin("POST", `/rollback/${checked.body.decision_id}/apply`);
+  assert.equal(applied.status, 409, JSON.stringify(applied.body));
+  assert.equal(applied.body.error, "rollback_preimage_unverified");
+  assert.equal(qty(file, 2), 7);
+  assert.equal(findRollback(root, checked.body.decision_id)?.appliedAt, null);
+});
+
+test("an expired rollback is refused (L9)", async () => {
+  const { callAdmin, file, root, decisionId } = await executedWrite("claix-rb-l9-");
+  const record = findRollback(root, decisionId)!;
+  saveRollback({
+    root,
+    decisionId,
+    capturedAt: record.createdAt,
+    operation: record.operation,
+    table: record.tableName,
+    dialect: record.dialect,
+    artifact: { sql: readRollbackSql(root, record), scope: record.scope as RollbackScope, rowCount: record.rowCount, probes: record.probes! },
+    expiresAt: new Date(Date.now() - 1000).toISOString(),
+  });
+  markRollbackExecution(root, decisionId, "executed");
+  const applied = await callAdmin("POST", `/rollback/${decisionId}/apply`);
+  assert.equal(applied.status, 409, JSON.stringify(applied.body));
+  assert.equal(applied.body.error, "rollback_expired");
+  assert.equal(qty(file, 2), 7);
+});
+
+test("new rollbacks carry the retention expiry (L9)", async () => {
+  const { root, decisionId } = await executedWrite("claix-rb-l9b-");
+  const record = findRollback(root, decisionId)!;
+  assert.ok(record.expiresAt && Date.parse(record.expiresAt) > Date.now());
+  assert.equal(record.preimageVerified, true);
+  assert.equal(record.integrity, "ok");
+});
+
+test("a tampered index row is not applied (L10)", async () => {
+  const { callAdmin, file, root, decisionId } = await executedWrite("claix-rb-l10-");
+  for (const [column, value] of [
+    ["probes_json", null],
+    ["relative_path", "../../outside.sql.gz"],
+    ["table_name", "other"],
+  ] as const) {
+    const index = new DatabaseSync(path.join(root, "index.sqlite"));
+    const original = index.prepare(`select ${column} as v from rollbacks where decision_id = ?`).get(decisionId) as { v: string };
+    index.prepare(`update rollbacks set ${column} = ? where decision_id = ?`).run(value, decisionId);
+    index.close();
+    const applied = await callAdmin("POST", `/rollback/${decisionId}/apply`);
+    assert.equal(applied.status, 409, `${column}: ${JSON.stringify(applied.body)}`);
+    assert.equal(applied.body.error, "rollback_integrity_failed");
+    assert.equal(qty(file, 2), 7);
+    const restore = new DatabaseSync(path.join(root, "index.sqlite"));
+    restore.prepare(`update rollbacks set ${column} = ? where decision_id = ?`).run(original.v, decisionId);
+    restore.close();
+  }
+  const applied = await callAdmin("POST", `/rollback/${decisionId}/apply`);
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+});
+
+test("REST apply needs an exact id; LIKE metacharacters are rejected; the CLI may use a prefix (M1)", async () => {
+  const { callAdmin, ctx, file, decisionId } = await executedWrite("claix-rb-m1-");
+  for (const raw of ["%25", "%25%25%25%25%25%25%25%25", "________", "abc"]) {
+    const res = await callAdmin("POST", `/rollback/${raw}/apply`);
+    assert.equal(res.status, 400, `${raw}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.error, "invalid_rollback_id");
+  }
+  const prefix = decisionId.slice(0, 12);
+  const rest = await callAdmin("POST", `/rollback/${prefix}/apply`);
+  assert.equal(rest.status, 404, JSON.stringify(rest.body));
+  assert.equal(qty(file, 2), 7);
+  const wrongTenant = await applyRollback(ctx, decisionId, { tenant: "someone-else" });
+  assert.equal(wrongTenant.ok, false);
+  assert.equal(!wrongTenant.ok && wrongTenant.code, "rollback_tenant_mismatch");
+  const wrongActor = await applyRollback(ctx, decisionId, { actor: "mallory" });
+  assert.equal(!wrongActor.ok && wrongActor.code, "rollback_actor_mismatch");
+  assert.equal(qty(file, 2), 7);
+  const cli = await applyRollback(ctx, prefix, { requireAllowApply: false });
+  assert.equal(cli.ok, true, JSON.stringify(cli));
+  assert.equal(qty(file, 2), 20);
+});
+
+test("a zero-row rollback applies as a no-op (L7)", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-l7-"));
+  const file = path.join(dir, "app.sqlite");
+  seed(file);
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 99" });
+  assert.equal(written.body.executed, true, written.body.reason);
+  const applied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  assert.equal(applied.body.rows, 0);
+  assert.equal(qty(file, 1), 10);
+  assert.equal(qty(file, 2), 20);
+});
+
+test("postgres apply scripts get local lock and statement timeouts (M4)", () => {
+  const script = "-- header\nSET search_path = pg_catalog;\nBEGIN;\nUPDATE t SET a = 1;\nCOMMIT;\n";
+  const out = postgresApplyScript(script);
+  assert.match(out, /\nBEGIN;\nSET LOCAL lock_timeout = 1500;\nSET LOCAL statement_timeout = 4000;\nUPDATE t/);
+  assert.throws(() => postgresApplyScript("UPDATE t SET a = 1;"));
 });
 
 test("permission mapper covers MySQL 1044/1227/1370 and SQLITE_PERM", () => {
@@ -195,7 +317,7 @@ test("a stale applying claim can be retried after 60 seconds", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-stale-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const { call, callAdmin, dataDir } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
   const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(written.body.executed, true, written.body.reason);
   const root = resolveRollbackRoot(dataDir, ".claix/rollbacks");
@@ -203,7 +325,7 @@ test("a stale applying claim can be retried after 60 seconds", async () => {
   index.prepare(`update rollbacks set execution_status = 'applying', applying_at = ? where decision_id = ?`)
     .run(new Date().toISOString(), written.body.decision_id);
   index.close();
-  const blocked = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const blocked = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
   assert.equal(blocked.body.error, "rollback_already_applied");
   assert.equal(qty(file, 2), 7);
@@ -212,7 +334,7 @@ test("a stale applying claim can be retried after 60 seconds", async () => {
   stale.prepare(`update rollbacks set execution_status = 'applying', applying_at = ? where decision_id = ?`)
     .run(new Date(Date.now() - 61_000).toISOString(), written.body.decision_id);
   stale.close();
-  const retried = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const retried = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(retried.status, 200, JSON.stringify(retried.body));
   assert.equal(qty(file, 2), 20);
 });
@@ -221,10 +343,10 @@ test("http rollback apply is blocked when allow_apply is false", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-off-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
-  const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(false));
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(false));
   const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
   assert.equal(written.body.executed, true, written.body.reason);
-  const applied = await call("POST", `/rollback/${written.body.decision_id}/apply`);
+  const applied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(applied.status, 403);
   assert.equal(applied.body.error, "rollback_apply_disabled");
   assert.equal(qty(file, 2), 7);

@@ -834,7 +834,11 @@ SELECT @claix_identity_current = CONVERT(decimal(38,0), last_value)
 FROM sys.identity_columns WHERE object_id = OBJECT_ID(${unicode(table)}, 'U');
 IF @claix_identity_current IS NULL THROW 51000, 'Claix rollback: identity counter unavailable', 1;
 ${identityChecks.join("\n")}`;
-  const disableIdentity = `EXEC sys.sp_executesql ${unicode(`SET IDENTITY_INSERT ${table} OFF;`)};`;
+  // A SET inside sp_executesql reverts when that batch returns, so
+  // IDENTITY_INSERT must be switched on in the same batch as the INSERTs.
+  const writes = identity < 0
+    ? changes
+    : `SET IDENTITY_INSERT ${table} ON;\n${changes}\nSET IDENTITY_INSERT ${table} OFF;`;
   const schemaGuard = `IF NOT EXISTS (SELECT 1 FROM (
 ${catalog(unicode(target.schema), unicode(target.name), rowsOnly)}
 ) AS m WHERE m.signature = '${target.signature}')
@@ -856,7 +860,6 @@ SET ARITHABORT ON;
 SET CONCAT_NULL_YIELDS_NULL ON;
 SET QUOTED_IDENTIFIER ON;
 SET NUMERIC_ROUNDABORT OFF;
-${identity < 0 ? "" : "DECLARE @claix_identity_enabled bit = 0;"}
 BEGIN TRY
   BEGIN TRANSACTION;
   ${schemaGuard}
@@ -866,21 +869,12 @@ SELECT @claix_lock = COUNT_BIG(*) FROM
   (SELECT TOP (1) 1 AS row_present FROM ${table} WITH (TABLOCKX, HOLDLOCK)) AS locked;`)
   };
   ${schemaGuard}
-  ${
-    identity < 0 ? "" : `${checkIdentity}
-  EXEC sys.sp_executesql ${unicode(`SET IDENTITY_INSERT ${table} ON;`)};
-  SET @claix_identity_enabled = 1;`
-  }
-  EXEC sys.sp_executesql ${unicode(changes)};
-  ${
-    identity < 0 ? "" : `${disableIdentity}
-  SET @claix_identity_enabled = 0;`
-  }
+  ${identity < 0 ? "" : checkIdentity}
+  EXEC sys.sp_executesql ${unicode(writes)};
   COMMIT TRANSACTION;
 END TRY
 BEGIN CATCH
   IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
-  ${identity < 0 ? "" : `IF @claix_identity_enabled = 1 ${disableIdentity}`}
   THROW;
 END CATCH;
 `;

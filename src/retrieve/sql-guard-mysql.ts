@@ -144,10 +144,8 @@ function tokenize(input: string): Tok[] {
       i++;
       let closed = false;
       while (i < s.length) {
-        if (s[i] === "\\") {
-          i += 2;
-          continue;
-        }
+        // Where the string ends depends on NO_BACKSLASH_ESCAPES; refuse instead of guessing.
+        if (s[i] === "\\") throw new GuardError("A backslash inside a string is not allowed. Write the value without it.");
         if (s[i] === "'" && s[i + 1] === "'") {
           i += 2;
           continue;

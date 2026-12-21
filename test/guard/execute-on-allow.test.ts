@@ -147,20 +147,32 @@ rules:
     needs_approval_message: A person must approve that rename.
 `,
   });
-  const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  const { call, approve } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
   const sql = "update items set name = 'cancelled' where id = 2";
   const pending = await call("POST", "/check-sql", { sql });
   assert.equal(pending.body.code, "needs_approval", pending.body.reason);
   assert.equal(pending.body.executed, false);
+  assert.equal(pending.body.approval?.status, "pending");
   assert.equal(nameOf(file, 2), "b");
 
+  // C1: the agent repeating the call with the decision_id is not an approval.
+  const selfApproved = await call("POST", "/check-sql", { sql, decision_id: pending.body.decision_id });
+  assert.equal(selfApproved.body.code, "approval_pending");
+  assert.equal(selfApproved.body.allowed, false);
+  assert.equal(selfApproved.body.executed, false);
+  assert.equal(nameOf(file, 2), "b", "the write did not run");
+
+  await approve(pending.body.decision_id);
   const redeemed = await call("POST", "/check-sql", { sql, decision_id: pending.body.decision_id });
   assert.equal(redeemed.body.allowed, true, redeemed.body.reason);
   assert.equal(redeemed.body.executed, true);
   assert.equal(nameOf(file, 2), "cancelled");
+  const twice = await call("POST", "/check-sql", { sql, decision_id: pending.body.decision_id });
+  assert.equal(twice.body.code, "approval_unknown", "an approval is single-use");
 
   const pending2 = await call("POST", "/check-sql", { sql: "update items set name = 'cancelled' where id = 1" });
   assert.equal(pending2.body.code, "needs_approval");
+  await approve(pending2.body.decision_id);
   const drift = new DatabaseSync(file);
   drift.exec("delete from items where id = 1");
   drift.close();

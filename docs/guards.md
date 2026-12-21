@@ -33,7 +33,7 @@ rules:
 | `row_count`, `batch`, `recent_actions` | Batch size and rate. `recent_actions` accepts optional `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. |
 | `allow_cascade`, `allow_triggers` | Opt in to inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers. Default is deny. |
 | `rollback`, `rollback_scope` | Guard-level. `rollback: true` captures reverse SQL on allow, including after a `needs_approval` redeem. `rollback_scope` is `strict` (default) or `rows_only`. `strict` rejects `allow_cascade` / `allow_triggers` on the same guard. |
-| `execute_on_allow` | Guard-level, DML only. Default `false`. When true, an `allow` verdict runs the approved INSERT/UPDATE/DELETE in a write transaction after rollback capture. The response then includes `executed: true` and `affected_row_count`. If the live row count differs, Core rolls back and returns `execution_row_count_mismatch`. A missing write privilege returns `db_permission_denied`. The stored rollback stays on disk and is marked `not_applied`. `needs_approval` still pauses; the write runs only after a successful redeem. |
+| `execute_on_allow` | Guard-level, DML only. Default `false`. When true, an `allow` verdict runs the approved INSERT/UPDATE/DELETE in a write transaction after rollback capture. The response then includes `executed: true` and `affected_row_count`. If the live row count differs, Core rolls back and returns `execution_row_count_mismatch`. A missing write privilege returns `db_permission_denied`. The stored rollback stays on disk and is marked `not_applied`. `needs_approval` still pauses: the write runs only after the operator approves the `decision_id` and the agent redeems it. |
 
 Unqualified tables resolve to `public` (Postgres), `dbo` (SQL Server), `main` (SQLite), or `CLAIX_DB_NAME` (MySQL/MariaDB). Set `CLAIX_DB_SCHEMA` to use another schema, such as `sales` or `app`. `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.
 
@@ -81,7 +81,7 @@ rules:
 
 Every action on every target must be covered. `TRUNCATE` on a table that has a `delete` guard is denied unless a `truncate` permission covers it. `SET ROLE`, `SET search_path`, `SET row_security = off`, `COPY` to a file or program, `LOCK`, `CREATE EXTENSION`, and MySQL `LOAD DATA` / `INTO OUTFILE` are always denied once any guard exists. No rule can allow them.
 
-`POST /guards/author` with `"save": true` writes the YAML and the server reloads it. `"save": false` (the default) only returns the draft.
+`POST /guards/author` (operator key `CLAIX_ADMIN_KEY`, not the agent key) with `"save": true` writes the YAML and the server reloads it. `"save": false` (the default) only returns the draft. Editing an existing guard rewrites only `description`, `prompt`, `needs_approval_prompt` and `rules`: `enabled`, `rollback*`, `execute_on_allow` and `tables` are kept, and the same file (`.yaml`, `.yml` or `.json`) is updated.
 
 ## What the checker returns
 
@@ -89,8 +89,20 @@ Every action on every target must be covered. `TRUNCATE` on a table that has a `
 | --- | --- |
 | `allow` | A permission covers the statement. If `execute_on_allow` is off, your code may run it. If it is on, Core already ran it and `executed` is true. |
 | `deny` | It does not. `code` is `not_permitted`, `no_guards`, `rule_denied`, or a parse/shape code. After a failed `execute_on_allow`, `code` is `execution_row_count_mismatch`, `db_permission_denied`, or `execution_failed`. |
-| `needs_approval` | A permission covers it and asks for a person. `allowed` is false until that person acts. Re-check with the same `decision_id` before running it. If the affected rows changed, the verdict is `approval_state_drift`. |
+| `needs_approval` | A permission covers it and asks for a person. `allowed` is false until that person acts. The agent cannot approve it: the operator approves the `decision_id` (`POST /approvals/:id/approve` with `CLAIX_ADMIN_KEY`, or `claix approvals approve <id>`), then the agent re-checks the same SQL and `decision_id` once. Before approval the answer is `approval_pending`. If the affected rows changed, the verdict is `approval_state_drift`; if a guard was edited, `approval_revision_changed`. See [configuration.md](configuration.md#approvals). |
 | `expected_row_count` | On `allow`, the row count the write must affect. Core enforces it when `execute_on_allow` is on. Otherwise your executor can `ROLLBACK` when the live count differs. |
-| `executed` | True only when Core ran the approved DML. Client helpers must not run that statement again. |
+| `executed` | True only when Core ran the approved DML. A client must not run that statement again. |
 
-Default remains preflight only: Core does not execute the statement and does not approve it for you. The caller does, unless a covering guard sets `execute_on_allow: true`. Rollback apply is a separate opt-in in `rollback.yaml` (`allow_apply`) and is documented in [configuration.md](configuration.md). Tenant headers `x-claix-tenant-conf` / `x-claix-tenant-vars` (and optional `claix/tenant.yaml`) bind Guard DML to the same out-of-band tenant as Retrieve. `x-claix-actor-id` scopes `recent_actions` when a rule asks for `scope: actor`.
+Default remains preflight only: Core does not execute the statement. The caller does, unless a covering guard sets `execute_on_allow: true`. A person, not the agent, approves a `needs_approval` verdict. Rollback apply is a separate opt-in in `rollback.yaml` (`allow_apply`) and is documented in [configuration.md](configuration.md). Tenant headers `x-claix-tenant-conf` / `x-claix-tenant-vars` (and optional `claix/tenant.yaml`) bind Guard DML to the same out-of-band tenant as Retrieve. `x-claix-actor-id` scopes `recent_actions` when a rule asks for `scope: actor`. When `claix/tenant.yaml` exists (or `CLAIX_REQUIRE_TENANT=true`) every check must carry `x-claix-tenant-vars`; a check without a tenant is denied with `missing_tenant`, and a caller-written `x-claix-tenant-conf` is refused (`tenant_conf_not_allowed`). The tenant is stored and traced as an opaque hash, never as the raw values. Over MCP the headers (HTTP) or `CLAIX_TENANT_*` / `CLAIX_ACTOR_ID` (stdio) apply to `claix_guard_check` too.
+
+## Strictness notes
+
+- MySQL / MariaDB: "..." is a string, a backslash inside a string is denied (mbiguous_sql), and adjacent strings are denied.
+- The number of parameters must equal the number of placeholders (missing_param, parameter_count_mismatch). NaN, Infinity and integers beyond 2^53 are rejected.
+- A LIMIT is trusted only when ORDER BY covers the primary key. Otherwise every row matching the WHERE must be allowed.
+- Upserts and `REPLACE` are checked against every unique key. Expression or prefix unique keys, and two `VALUES` rows with the same key, are denied. `REPLACE` is a delete plus an insert, cascades included.
+- Only a short list of `SET` statements stays a session statement (timeouts, isolation level, `application_name`, `row_security = on`, MySQL `autocommit`, SQL Server `NOCOUNT` / `XACT_ABORT` / `LOCK_TIMEOUT`). Any other `SET` is locked.
+- An approval condition that cannot be evaluated (a NULL it needs) asks for approval instead of passing.
+- `recent_actions` reserves its window slot while the check runs, so concurrent checks cannot all pass a `max_rows` limit. The UPDATE side of an upsert is counted.
+- PostgreSQL `CREATE RULE` rewrite rules count as triggers and need `allow_triggers`.
+- A guard with `rollback: true` denies a structural change whose inverse cannot restore the data (`TRUNCATE` without a primary key, `DROP TABLE`) unless it sets `allow_lossy: true`.

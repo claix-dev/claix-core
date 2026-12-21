@@ -3,6 +3,7 @@
 import type { CoreContext } from "../../context.ts";
 import { HttpError } from "../../http.ts";
 import {
+  type Target,
   withMysqlWrite,
   withPostgresApply,
   withSqliteWrite,
@@ -18,9 +19,12 @@ import {
   maybeAutoPrune,
   readRollbackSql,
   resolveRollbackRoot,
+  ROLLBACK_ID_PATTERN,
   unclaimRollbackApply,
   type RollbackRecord,
 } from "./store.ts";
+import { applyMysqlRollback, mysqlPlanFromProbes } from "./mysql.ts";
+import { RollbackApplyRefused, type RollbackVerifyPlan } from "./types.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
 
@@ -38,38 +42,56 @@ export type ApplyFail = {
   code: string;
   message: string;
   drifted?: (string | null)[][];
+  /** Raw database detail for server-side logs. Never send it to API callers. */
+  detail?: string;
 };
 
-/** Inverse CAS DML from a stored MySQL/MariaDB script. The procedure stays in the .sql.gz for manual runs. */
-export function mysqlCasStatements(sql: string): { setup: string[]; dml: string[] } {
-  const cleaned = sql
-    .replace(/^\s*--.*$/gm, "")
-    .replace(/^\s*DELIMITER\s+.*$/gim, "")
-    .replace(/\$\$/g, "")
-    .trim();
-  const setup: string[] = [];
-  const setMode = /SET SESSION sql_mode\s*=\s*'[^']*'\s*;/i.exec(cleaned);
-  const setChecks = /SET SESSION foreign_key_checks\s*=\s*1,\s*SESSION unique_checks\s*=\s*1\s*;/i.exec(cleaned);
-  if (setMode) setup.push(setMode[0].replace(/;$/, ""));
-  if (setChecks) setup.push(setChecks[0].replace(/;$/, ""));
-  const body = /CREATE PROCEDURE[\s\S]*\nBEGIN\n([\s\S]*)\n  COMMIT;\nEND(?=\s*;?\s*CALL\b)/i.exec(cleaned);
-  if (!body) throw new Error("The MySQL rollback script is not a supported procedure block.");
-  const dml: string[] = [];
-  const pattern = /(?:^|\n)\s*((?:INSERT INTO|UPDATE|DELETE FROM)\b[\s\S]*?;)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(body[1]))) dml.push(match[1].replace(/;$/, "").trim());
-  if (dml.length === 0) throw new Error("The MySQL rollback script has no inverse DML.");
-  return { setup, dml };
+export type ApplyOptions = {
+  requireAllowApply?: boolean;
+  /** Accept a unique id prefix. Defaults to true only for the CLI (requireAllowApply: false). */
+  allowPrefix?: boolean;
+  /** When given, the record's tenant key must match. */
+  tenant?: string | null;
+  /** When given, the record's actor must match. */
+  actor?: string | null;
+};
+
+// Each statement of the PostgreSQL script ends well inside the 15 s apply
+// budget, so the server has finished (committed or rolled back) by the time
+// a budget timeout is reported.
+const PG_LOCK_TIMEOUT_MS = 1_500;
+const PG_STATEMENT_TIMEOUT_MS = 4_000;
+const SETTLE_MS = PG_LOCK_TIMEOUT_MS + PG_STATEMENT_TIMEOUT_MS + 5_000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Bounds every statement of the stored script inside its own transaction. */
+export function postgresApplyScript(sql: string): string {
+  const marker = "\nBEGIN;\n";
+  const at = sql.indexOf(marker);
+  if (at < 0) {
+    throw new RollbackApplyRefused("rollback_integrity_failed", "The stored PostgreSQL script has no transaction block.");
+  }
+  const head = sql.slice(0, at + marker.length);
+  return `${head}SET LOCAL lock_timeout = ${PG_LOCK_TIMEOUT_MS};\nSET LOCAL statement_timeout = ${PG_STATEMENT_TIMEOUT_MS};\n${
+    sql.slice(at + marker.length)
+  }`;
 }
 
-async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: string): Promise<void> {
+type Attempt = { pgPid: number | null };
+
+async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: string, attempt: Attempt): Promise<void> {
   const target = ctx.target;
   if (!target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));
   const dialect = record.dialect || dialectOf(target.settings.engine);
   if (dialect === "postgres") {
+    const script = postgresApplyScript(sql);
     await withPostgresApply(target, async (client) => {
+      const rows = await client.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid") as Record<string, unknown>[];
+      const pid = Number(rows?.[0]?.pid);
+      attempt.pgPid = Number.isSafeInteger(pid) && pid > 0 ? pid : null;
       try {
-        await client.unsafe(sql);
+        await client.unsafe(script);
       } catch (error) {
         await client.unsafe("ROLLBACK").catch(() => {});
         throw error;
@@ -78,23 +100,11 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
     return;
   }
   if (dialect === "mysql") {
-    const { setup, dml } = mysqlCasStatements(sql);
-    await withMysqlWrite(target, async (conn) => {
-      for (const statement of setup) await conn.query(statement);
-      await conn.beginTransaction();
-      try {
-        for (const statement of dml) {
-          const affected = await conn.write(statement);
-          if (affected !== 1) {
-            throw new Error(`Claix rollback: expected exactly one affected row, got ${affected}.`);
-          }
-        }
-        await conn.commit();
-      } catch (error) {
-        await conn.rollback().catch(() => {});
-        throw error;
-      }
-    });
+    const plan = mysqlPlanFromProbes(record.probes!);
+    if (plan.rows.length !== record.rowCount) {
+      throw new RollbackApplyRefused("rollback_integrity_failed", "The stored MySQL rollback plan does not match its record.");
+    }
+    await withMysqlWrite(target, (conn) => applyMysqlRollback(conn, plan));
     return;
   }
   if (dialect === "sqlserver") {
@@ -122,10 +132,70 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
   });
 }
 
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown })?.code;
+  return typeof code === "string" ? code : "";
+}
+
+/** A SQL error returned by the server: the transaction it ran in did not commit. */
+function serverRejected(error: unknown): boolean {
+  if (error instanceof RollbackApplyRefused) return true;
+  if (/^[0-9A-Z]{5}$/.test(errorCode(error))) return true;
+  return typeof (error as { errno?: unknown })?.errno === "number" &&
+    typeof (error as { sqlState?: unknown })?.sqlState === "string";
+}
+
+function busy(error: unknown): boolean {
+  const code = errorCode(error);
+  const errno = (error as { errno?: unknown })?.errno;
+  return code === "55P03" || code === "57014" || errno === 1205 || errno === 3024 || errno === 1969;
+}
+
+/**
+ * After a client-side failure (budget, lost connection) the PostgreSQL backend
+ * may still be running the script. Cancel it and wait until it holds no
+ * transaction, so the re-probe sees the final state. False if it never settles.
+ */
+async function settlePostgres(target: Target, pid: number): Promise<boolean> {
+  const deadline = Date.now() + SETTLE_MS;
+  let cancelled = false;
+  while (Date.now() < deadline) {
+    const running = await withGuardSession(target, async (session) => {
+      const read = session.rollbackRead!.bind(session);
+      if (!cancelled) {
+        await read("SELECT pg_catalog.pg_cancel_backend($1::pg_catalog.int4) AS cancelled", [pid]);
+        cancelled = true;
+      }
+      const rows = await read(
+        `SELECT 1 AS running FROM pg_catalog.pg_stat_activity
+         WHERE pid = $1::pg_catalog.int4 AND application_name = 'claix-guard-apply' AND state IS DISTINCT FROM 'idle'`,
+        [pid],
+      );
+      return rows.length > 0;
+    }).catch(() => true);
+    if (!running) return true;
+    await sleep(500);
+  }
+  return false;
+}
+
+/** True when every captured row now holds its before-image. */
+async function restored(target: Target, probes: RollbackVerifyPlan): Promise<boolean | null> {
+  try {
+    const result = await withGuardSession(target, (session) => verifyRollbackPlan(session, probes));
+    return result.status === "write_not_applied";
+  } catch {
+    return null;
+  }
+}
+
+const oneLine = (error: unknown) =>
+  error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 300) : "unknown";
+
 export async function applyRollback(
   ctx: CoreContext,
-  id: string,
-  options: { requireAllowApply?: boolean } = {},
+  rawId: string,
+  options: ApplyOptions = {},
 ): Promise<ApplyOk | ApplyFail> {
   if (options.requireAllowApply !== false && !ctx.config.rollback.allowApply) {
     return {
@@ -135,19 +205,46 @@ export async function applyRollback(
       message: "Rollback apply is disabled. Set allow_apply: true in claix/rollback.yaml.",
     };
   }
+  const id = rawId.trim();
+  if (!ROLLBACK_ID_PATTERN.test(id)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_rollback_id",
+      message: "A rollback id is the decision_id (UUID) or its 8-character short id.",
+    };
+  }
+  const allowPrefix = options.allowPrefix ?? options.requireAllowApply === false;
   const root = resolveRollbackRoot(ctx.env.dataDir, ctx.config.rollback.dir);
   maybeAutoPrune(root, ctx.config.rollback);
-  let record: RollbackRecord | null;
+  let found: RollbackRecord | null;
   try {
-    record = findRollback(root, id);
+    found = findRollback(root, id, { prefix: allowPrefix });
   } catch (error) {
     if (error instanceof AmbiguousRollbackId) {
-      return { ok: false, status: 409, code: "ambiguous_rollback_id", message: `"${id}" matches more than one rollback.` };
+      return { ok: false, status: 409, code: "ambiguous_rollback_id", message: `"${id}" matches more than one rollback. Use the full decision_id.` };
     }
     throw error;
   }
-  if (!record) {
+  if (!found) {
     return { ok: false, status: 404, code: "rollback_not_found", message: `No rollback matches "${id}".` };
+  }
+  const record = found;
+  if (record.integrity !== "ok") {
+    return {
+      ok: false,
+      status: 409,
+      code: "rollback_integrity_failed",
+      message: record.integrity === "missing"
+        ? "This rollback was stored without an integrity code, so it is not applied automatically. Review and run its script manually."
+        : "The stored rollback failed its integrity check, so it was not applied.",
+    };
+  }
+  if (options.tenant !== undefined && (options.tenant ?? null) !== record.tenant) {
+    return { ok: false, status: 403, code: "rollback_tenant_mismatch", message: "That rollback belongs to a different tenant." };
+  }
+  if (options.actor !== undefined && (options.actor ?? null) !== record.actor) {
+    return { ok: false, status: 403, code: "rollback_actor_mismatch", message: "That rollback belongs to a different actor." };
   }
   if (record.appliedAt) {
     return {
@@ -155,6 +252,22 @@ export async function applyRollback(
       status: 409,
       code: "rollback_already_applied",
       message: "That rollback was already applied.",
+    };
+  }
+  if (record.executionStatus === "not_applied") {
+    return {
+      ok: false,
+      status: 409,
+      code: "rollback_write_not_applied",
+      message: "Core rolled back the original write, so there is nothing to undo.",
+    };
+  }
+  if (record.expiresAt && !(Date.parse(record.expiresAt) > Date.now())) {
+    return {
+      ok: false,
+      status: 409,
+      code: "rollback_expired",
+      message: "That rollback is past its retention period and is no longer applied automatically.",
     };
   }
   if (!record.probes || isStructural(record.operation) || record.scope !== "rows") {
@@ -165,10 +278,39 @@ export async function applyRollback(
       message: "Automatic apply is limited to DML rollbacks that have stored row probes.",
     };
   }
-  if (!ctx.target) {
+  const target = ctx.target;
+  if (!target) {
     return { ok: false, status: 503, code: "database_not_configured", message: ctx.env.dbIssues.join(" ") };
   }
-  const verified = await withGuardSession(ctx.target, (session) => verifyRollbackPlan(session, record!.probes!));
+  const probes = record.probes;
+  let verified: Awaited<ReturnType<typeof verifyRollbackPlan>>;
+  try {
+    verified = await withGuardSession(target, (session) => verifyRollbackPlan(session, probes));
+  } catch (error) {
+    ctx.log.warn("rollback.verify_failed", { decision_id: record.decisionId, detail: oneLine(error) });
+    if (isDbPermissionError(error)) {
+      return { ok: false, status: 403, code: "db_permission_denied", message: DB_PERMISSION_DENIED };
+    }
+    return {
+      ok: false,
+      status: 500,
+      code: "rollback_verify_failed",
+      message: "Core could not read the live rows to verify the rollback.",
+      detail: oneLine(error),
+    };
+  }
+  if (verified.status !== "ready_to_revert") {
+    // A concurrent apply may have restored the rows after this request read the record.
+    const latest = findRollback(root, record.decisionId, { prefix: false });
+    if (latest?.appliedAt || latest?.executionStatus === "applying") {
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_already_applied",
+        message: "That rollback was already applied or is being applied.",
+      };
+    }
+  }
   if (verified.status === "drifted") {
     return {
       ok: false,
@@ -186,19 +328,26 @@ export async function applyRollback(
       message: "The original write is not present, so the rollback was not applied.",
     };
   }
+  if (!record.preimageVerified) {
+    return {
+      ok: false,
+      status: 409,
+      code: "rollback_preimage_unverified",
+      message:
+        "Core did not execute the original write itself, so the captured before-image was never locked and re-checked against it. " +
+        "Review the stored script (claix rollback show <id>) and run it manually if it is still correct.",
+    };
+  }
   if (!claimRollbackApply(root, record.decisionId)) {
     return {
       ok: false,
       status: 409,
       code: "rollback_already_applied",
-      message: "That rollback was already applied.",
+      message: "That rollback was already applied or is being applied.",
     };
   }
-  try {
-    const sql = readRollbackSql(root, record);
-    await runApplyScript(ctx, record, sql);
-    const appliedAt = new Date().toISOString();
-    markRollbackApplied(root, record.decisionId, appliedAt);
+  const applied = (): ApplyOk => {
+    markRollbackApplied(root, record.decisionId, new Date().toISOString());
     ctx.tracer.write({
       kind: "rollback.apply",
       decision_id: record.decisionId,
@@ -208,17 +357,58 @@ export async function applyRollback(
       status: "applied",
     });
     return { ok: true, decision_id: record.decisionId, id: record.id, status: "applied", rows: record.rowCount };
+  };
+  if (record.rowCount === 0 && probes.rows.length === 0) return applied();
+  const attempt: Attempt = { pgPid: null };
+  try {
+    const sql = readRollbackSql(root, record);
+    await runApplyScript(ctx, record, sql, attempt);
+    return applied();
   } catch (error) {
-    unclaimRollbackApply(root, record.decisionId);
+    const detail = oneLine(error);
+    ctx.log.warn("rollback.apply_failed", { decision_id: record.decisionId, detail });
+    if (error instanceof RollbackApplyRefused) {
+      unclaimRollbackApply(root, record.decisionId);
+      return { ok: false, status: error.status, code: error.code, message: error.message };
+    }
     if (isDbPermissionError(error)) {
+      unclaimRollbackApply(root, record.decisionId);
       return { ok: false, status: 403, code: "db_permission_denied", message: DB_PERMISSION_DENIED };
     }
-    const detail = error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 180) : "unknown";
+    if (!serverRejected(error)) {
+      // The transaction may have committed after the client gave up. Never
+      // report a failure until the final state is known.
+      const settled = record.dialect === "postgres" && attempt.pgPid !== null
+        ? await settlePostgres(target, attempt.pgPid)
+        : (await sleep(500), true);
+      const outcome = settled ? await restored(target, probes) : null;
+      if (outcome === true) return applied();
+      if (outcome === null) {
+        return {
+          ok: false,
+          status: 500,
+          code: "rollback_apply_outcome_unknown",
+          message: "The apply did not finish in time and its outcome could not be confirmed. Run claix rollback verify before retrying.",
+          detail,
+        };
+      }
+    }
+    unclaimRollbackApply(root, record.decisionId);
+    if (busy(error)) {
+      return {
+        ok: false,
+        status: 503,
+        code: "rollback_apply_busy",
+        message: "The table was locked by another transaction. Nothing was changed; retry later.",
+        detail,
+      };
+    }
     return {
       ok: false,
       status: 500,
       code: "rollback_apply_failed",
-      message: `The rollback script could not be applied. ${detail}`.slice(0, 400),
+      message: "The rollback script failed and was rolled back. Nothing was changed.",
+      detail,
     };
   }
 }

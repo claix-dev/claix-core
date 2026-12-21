@@ -3,6 +3,7 @@
 // string formatting, so NO_BACKSLASH_ESCAPES and other sql_mode settings cannot change
 // how a value is read. Array parameters expand to one placeholder per element.
 import { isIP } from "node:net";
+import { mysqlParam, ParamError, scanPlaceholders } from "./params.ts";
 type MysqlDriver = typeof import("mysql2/promise");
 let mysqlDriver: MysqlDriver | null = null;
 async function mysql(): Promise<MysqlDriver> {
@@ -38,62 +39,32 @@ const NO_RESULT = /^(set|start|begin|rollback|commit|savepoint|release)\b/i;
 const MYSQL_TYPE_TINY = 1;
 const MYSQL_TYPE_BIT = 16;
 
+/**
+ * `?` placeholders as MySQL's prepare sees them (not in strings, names or comments),
+ * each value serialized by the shared mysqlParam. The count must match exactly.
+ */
 export function expandPlaceholders(sql: string, params: readonly unknown[]): { sql: string; params: unknown[] } {
+  const scan = scanPlaceholders(sql, "qmark", { mysql: true });
+  if (scan.marks.length !== params.length) {
+    throw new ParamError(`The SQL has ${scan.marks.length} placeholders and ${params.length} parameters were sent. Send exactly one value per placeholder.`);
+  }
   const flat: unknown[] = [];
-  let index = 0;
-  let out = "";
-  let quote: "'" | "\"" | "`" | null = null;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i];
-    if (quote) {
-      out += ch;
-      if (ch === "\\" && quote !== "`") {
-        const next = sql[i + 1];
-        if (next) {
-          out += next;
-          i++;
-        }
-      } else if (ch === quote) {
-        if (sql[i + 1] === quote) {
-          out += sql[i + 1];
-          i++;
-        } else {
-          quote = null;
-        }
-      }
-      continue;
-    }
-    if (ch === "'" || ch === "\"" || ch === "`") {
-      quote = ch;
-      out += ch;
-      continue;
-    }
-    if (ch !== "?") {
-      out += ch;
-      continue;
-    }
-    const value = params[index++];
+  let out = scan.parts[0];
+  params.forEach((raw, i) => {
+    const value = mysqlParam(raw, i);
     if (Array.isArray(value)) {
-      if (value.length === 0) {
-        out += "null";
-      } else {
+      if (value.length === 0) out += "null";
+      else {
         flat.push(...value);
         out += value.map(() => "?").join(", ");
       }
-      continue;
+    } else {
+      flat.push(value);
+      out += "?";
     }
-    flat.push(value);
-    out += "?";
-  }
+    out += scan.parts[i + 1];
+  });
   return { sql: out, params: flat };
-}
-
-function bindable(value: unknown): unknown {
-  if (value === undefined) return null;
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "bigint") return value.toString();
-  if (value !== null && typeof value === "object" && !(value instanceof Date) && !Buffer.isBuffer(value)) return JSON.stringify(value);
-  return value;
 }
 
 type Field = { name: string; columnType?: number; type?: number; columnLength?: number; length?: number };
@@ -136,6 +107,8 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
     allowPublicKeyRetrieval: dial.ssl === "disable",
     connectTimeout: CONNECT_TIMEOUT_MS,
     multipleStatements: false,
+    // FOUND_ROWS: affectedRows counts matched rows, the count Guard computed.
+    flags: ["FOUND_ROWS", "-LOCAL_FILES"],
     supportBigNumbers: true,
     bigNumberStrings: false,
     dateStrings: false,
@@ -156,7 +129,7 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
         if (flags.length > 0) rows.forEach((row) => applyBooleans(row, flags));
         return [rows];
       }
-      const [result, fields] = await conn.execute(expanded.sql, expanded.params.map(bindable) as never[]);
+      const [result, fields] = await conn.execute(expanded.sql, expanded.params as never[]);
       if (!Array.isArray(result)) return [[]];
       const rows = result as Record<string, unknown>[];
       const flags = booleanColumns(fields as Field[] | undefined);
@@ -170,7 +143,7 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
         if (Array.isArray(result)) return result.length;
         return Number((result as { affectedRows?: number }).affectedRows ?? 0);
       }
-      const [result] = await conn.execute(expanded.sql, expanded.params.map(bindable) as never[]);
+      const [result] = await conn.execute(expanded.sql, expanded.params as never[]);
       if (Array.isArray(result)) return result.length;
       return Number((result as { affectedRows?: number }).affectedRows ?? 0);
     },

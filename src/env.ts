@@ -42,7 +42,12 @@ export type LogLevel = "debug" | "info" | "warn";
 export type GuardUnmatched = "allow" | "deny";
 
 export type CoreEnv = {
+  /** The agent credential: check-sql, retrieve and mcp. It cannot approve, apply, author or write the data map. */
   apiKey: string;
+  /** The operator credential: approvals, rollback apply, guard authoring and the data map. Null disables those endpoints. */
+  adminKey: string | null;
+  /** Deny every Guard check that arrives without a tenant, even when claix/tenant.yaml does not exist. */
+  requireTenant: boolean;
   bind: string;
   port: number;
   configDir: string;
@@ -198,12 +203,46 @@ function readDb(source: Source, issues: string[], cwd: string): { db: DbSettings
   return { db: { engine, host, port, database, user, password, ssl, ca, schema }, dbIssues: [] };
 }
 
+/** Keys that ship in the repo, the compose quickstart and the docs. Never acceptable off loopback. */
+const KNOWN_WEAK_KEYS = new Set([
+  "quickstart-key-change-me",
+  "change-me-change-me",
+  "changeme-changeme",
+  "claix-api-key-change-me",
+  "test-key-0123456789abcdef",
+]);
+
+export function isLoopbackBind(bind: string): boolean {
+  const host = bind.trim().toLowerCase();
+  return host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+function looksWeak(key: string): boolean {
+  const lower = key.toLowerCase();
+  return KNOWN_WEAK_KEYS.has(lower) || /change-?me/.test(lower) || /^(.)\1+$/.test(key);
+}
+
 /** Reads the public environment. Throws EnvError only for what makes serving impossible. */
 export function readEnv(source: Source = process.env, cwd = process.cwd()): CoreEnv {
   const issues: string[] = [];
   const apiKey = secret(source, "CLAIX_API_KEY", issues);
   if (!apiKey) issues.push("CLAIX_API_KEY is not set. Run `claix init` to generate one, or set it in the environment.");
   else if (apiKey.length < 16) issues.push("CLAIX_API_KEY must be at least 16 characters.");
+  const adminKey = secret(source, "CLAIX_ADMIN_KEY", issues);
+  if (adminKey !== null) {
+    if (adminKey.length < 16) issues.push("CLAIX_ADMIN_KEY must be at least 16 characters.");
+    else if (adminKey === apiKey) issues.push("CLAIX_ADMIN_KEY must differ from CLAIX_API_KEY: the agent key must never be able to approve writes.");
+  }
+  const bind = value(source, "CLAIX_BIND") ?? "127.0.0.1";
+  const allowQuickstartKey = flag(source, "CLAIX_ALLOW_QUICKSTART_KEY", false, issues);
+  if (!isLoopbackBind(bind) && !allowQuickstartKey) {
+    for (const [name, key] of [["CLAIX_API_KEY", apiKey], ["CLAIX_ADMIN_KEY", adminKey]] as const) {
+      if (key && looksWeak(key)) {
+        issues.push(`${name} is a placeholder key and CLAIX_BIND=${bind} is not loopback. Generate a real key (claix init), or set CLAIX_ALLOW_QUICKSTART_KEY=true only for a local demo.`);
+      }
+    }
+  }
+  const requireTenant = flag(source, "CLAIX_REQUIRE_TENANT", false, issues);
 
   const portRaw = value(source, "CLAIX_PORT");
   const port = portRaw === null ? 8787 : Number(portRaw);
@@ -235,7 +274,9 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   if (issues.length > 0) throw new EnvError(issues);
   return {
     apiKey: apiKey!,
-    bind: value(source, "CLAIX_BIND") ?? "127.0.0.1",
+    adminKey,
+    requireTenant,
+    bind,
     port,
     configDir: path.resolve(cwd, value(source, "CLAIX_CONFIG_DIR") ?? "./claix"),
     dataDir: path.resolve(cwd, value(source, "CLAIX_DATA_DIR") ?? "./data"),

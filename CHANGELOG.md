@@ -5,7 +5,6 @@
 - Guard denies inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers unless a rule sets `allow_cascade` or `allow_triggers`.
 - `recent_actions` accepts `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`.
 - Approvals snapshot the statement hash, row count, and primary-key set. Redeeming `decision_id` is single-use. A changed affected set returns `approval_state_drift`.
-- Client helpers `executeGuardedWrite` (TypeScript) and `execute_guarded_write` (Python) re-check that `decision_id` before the write runs.
 - MySQL, MariaDB, SQLite, and SQL Server use a dialect lexer so string escapes and quoted identifiers cannot smuggle a second statement.
 - PostgreSQL WASM and database drivers load only for the configured engine. Requires Node.js 22.13 or newer.
 - Redeeming a `needs_approval` `decision_id` captures Rollback on the fresh re-preflight and binds it to the new allow `decision_id`. Capture failure denies the write.
@@ -13,9 +12,40 @@
 - Rollback archives write atomically, key `index.sqlite` by the full `decision_id`, and record `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`.
 - `claix rollback verify <id>` re-reads the affected rows in a READ ONLY session and reports `ready_to_revert`, `write_not_applied` or `drifted`.
 - Optional `execute_on_allow: true` on DML guards runs the approved statement after a READ ONLY preflight and returns `executed` / `affected_row_count`. Default remains preflight only. A row-count mismatch rolls the write back. A failed execute marks the stored rollback `not_applied`.
-- Optional `allow_apply: true` in `rollback.yaml` enables `POST /rollback/:id/apply` and MCP `claix_rollback_apply`. CLI `claix rollback apply <id> --yes` verifies first and refuses drifted, unapplied, or already applied scripts.
+- Optional `allow_apply: true` in `rollback.yaml` enables `POST /rollback/:id/apply` (operator key only). CLI `claix rollback apply <id> --yes` verifies first and refuses drifted, unapplied, or already applied scripts.
 - Rollback apply claims `decision_id` atomically, retries after a recoverable permission error, and recovers a stale `applying` claim after 60 seconds. MySQL and MariaDB apply run the stored CAS DML in one transaction and do not need `CREATE ROUTINE` or `ALTER ROUTINE`.
 
+### Security hardening (audit 2026-12-21)
+
+Breaking for anyone who ran the unreleased 0.2.0 preview:
+
+- Two credentials. `CLAIX_API_KEY` is the agent key (`/check-sql`, `/retrieve`, `/mcp`). `CLAIX_ADMIN_KEY` is the operator key (`/approvals`, `/rollback/:id/apply`, `/guards/author`, `/data-map`). Without it those routes answer `403 admin_disabled`. The MCP tool `claix_rollback_apply` is removed.
+- A `needs_approval` write is approved by a person, not by repeating the `decision_id`. `POST /approvals/:id/approve` or `claix approvals approve <id>`. Approvals persist in `approvals.sqlite`, bind to tenant, actor and guard revision, expire after 1 h and redeem once. New codes: `approval_pending`, `approval_rejected`, `approval_unknown`, `approval_tenant_mismatch`, `approval_actor_mismatch`, `approval_revision_changed`, `approval_unverifiable`, `approval_queue_full`.
+- Placeholder keys are refused on a non-loopback bind unless `CLAIX_ALLOW_QUICKSTART_KEY=true`. `claix init` generates both keys.
+- MySQL / MariaDB: `"..."` is a string, any backslash inside a string is denied, adjacent strings are denied. Parameter counts must match exactly (`missing_param`, `parameter_count_mismatch`).
+- A tenant is mandatory when `claix/tenant.yaml` exists or `CLAIX_REQUIRE_TENANT=true`; callers cannot send their own `x-claix-tenant-conf` then. Tenant text matches byte for byte.
+- Only a short `SET` allowlist stays a session statement; any other `SET` is locked (`session_system`).
+- `LIMIT` without an `ORDER BY` that covers the primary key is allowed only if every row matching the `WHERE` is allowed.
+- Upserts and `REPLACE` are checked against every unique key and, for `REPLACE`, as delete + insert including cascades. `ON DUPLICATE KEY UPDATE` parameters bound in the wrong order; fixed.
+- Approval conditions that cannot be evaluated (NULL) ask for approval in allowlist mode too.
+- PostgreSQL rewrite rules count as triggers (`allow_triggers`). SQLite case-sensitive `LIKE` becomes `GLOB`; SQL Server compares text exactly.
+- `recent_actions` reserves its slot at check time (no race between concurrent checks) and counts the UPDATE side of upserts.
+
+Execution and Rollback:
+
+- `execute_on_allow` runs at SERIALIZABLE isolation and re-runs the check inside the write transaction (`state_changed` if rows, verdict or pre-image moved). New codes: `state_changed`, `outcome_unknown`, `write_timeout`, `bad_params`. Write sessions have statement, lock and idle timeouts.
+- SQL Server parameters go through `sp_executesql` as typed parameters; the textual inliner is gone. SQLite preflight runs in a child process with a 5 s limit. NaN, Infinity and integers beyond 2^53 are rejected as parameters. Database error text is no longer returned to callers.
+- Rollback: MySQL/MariaDB values restore exactly (DATETIME fractions, DECIMAL, time zone pinned to UTC). Apply rebuilds its steps from HMAC-protected metadata, never from the stored script. `ON UPDATE CURRENT_TIMESTAMP` columns must be assigned. Apply needs a verified pre-image (`rollback_preimage_unverified`), expires with the record (`rollback_expired`), and is bounded by lock and statement timeouts (`rollback_apply_busy`, `rollback_apply_outcome_unknown`). Index rows carry an HMAC (`index.key`; `rollback_integrity_failed`). Archives write atomically. REST and MCP use exact ids (`invalid_rollback_id`).
+- A structural inverse that cannot restore data (for example `TRUNCATE` without a primary key, `DROP TABLE`) is denied unless the guard sets `allow_lossy: true`.
+- Webhooks do not follow redirects and can be verified with a 300 s timestamp tolerance and a replay guard.
+
+Other:
+
+- `/guards/author` keeps `enabled`, `rollback*`, `execute_on_allow` and the original file when it edits a guard. Request bodies are size-limited while streaming. The MCP schema accepts `params` of any type, `explain`, and a batch of at most 20 messages. Over MCP, `x-claix-actor-id` reaches Guard.
+- SSRF: more cloud metadata addresses and IPv4-compatible / NAT64 forms are blocked. The version check ignores redirects and sanitises what it prints.
+- `claix start` shuts down cleanly (closes the server, database sessions and the approvals store).
+- The image pins `node:22-alpine` by digest. `server.json` lists every variable, including MariaDB, `CLAIX_DB_PORT`, `*_FILE` and `USER_LLM_*`.
+- CI runs the write e2e (`execute_on_allow`, approval, rollback apply) on PostgreSQL, MySQL and MariaDB.
 ## 0.1.0
 
 - First public Core: Guard, Rollback, and Retrieve over REST and MCP.

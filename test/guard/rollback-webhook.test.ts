@@ -22,8 +22,8 @@ test("webhook URL accepts https and loopback http only", () => {
 test("HMAC signature round-trips", () => {
   const body = JSON.stringify({ decision_id: "x", log_id: "x" });
   const sig = signRollbackWebhook("secret-value", "1700000000", body);
-  assert.equal(verifyRollbackWebhook("secret-value", "1700000000", body, `sha256=${sig}`), true);
-  assert.equal(verifyRollbackWebhook("secret-value", "1700000000", body, `sha256=${sig}ff`), false);
+  assert.equal(verifyRollbackWebhook("secret-value", "1700000000", body, `sha256=${sig}`, { now: 1_700_000_000_000 }), true);
+  assert.equal(verifyRollbackWebhook("secret-value", "1700000000", body, `sha256=${sig}ff`, { now: 1_700_000_000_000 }), false);
 });
 
 test("postRollbackWebhook posts decision_id/log_id and SQL, signed", async () => {
@@ -73,7 +73,7 @@ test("postRollbackWebhook posts decision_id/log_id and SQL, signed", async () =>
   const headers = calls[0].init.headers as Record<string, string>;
   assert.match(headers["x-claix-signature"], /^sha256=[0-9a-f]+$/);
   assert.equal(
-    verifyRollbackWebhook("test-secret-value", headers["x-claix-timestamp"], body, headers["x-claix-signature"]),
+    verifyRollbackWebhook("test-secret-value", headers["x-claix-timestamp"], body, headers["x-claix-signature"], { now: 1_700_000_000_000 }),
     true,
   );
 });

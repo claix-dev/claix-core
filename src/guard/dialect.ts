@@ -5,11 +5,17 @@ export type SqlDialect = "mysql" | "mariadb" | "sqlite" | "mssql";
 
 export type DialectProfile = {
   dialect: SqlDialect;
+  /**
+   * A backslash inside a string means different things depending on the server
+   * sql_mode (NO_BACKSLASH_ESCAPES), so the lexer denies it instead of guessing.
+   */
   backslashEscapes: boolean;
   hashComments: boolean;
   dashCommentNeedsSpace: boolean;
   executableComments: boolean;
   doubleQuoteIdent: boolean;
+  /** MySQL without ANSI_QUOTES (the default sql_mode) reads "x" as a string, not a name. */
+  doubleQuoteString: boolean;
   backtickIdent: boolean;
   bracketIdent: boolean;
   nationalStrings: boolean;
@@ -33,6 +39,7 @@ export function dialectProfile(mode: string): DialectProfile {
       dashCommentNeedsSpace: false,
       executableComments: false,
       doubleQuoteIdent: true,
+      doubleQuoteString: false,
       backtickIdent: true,
       bracketIdent: true,
       nationalStrings: false,
@@ -47,6 +54,7 @@ export function dialectProfile(mode: string): DialectProfile {
       dashCommentNeedsSpace: false,
       executableComments: false,
       doubleQuoteIdent: true,
+      doubleQuoteString: false,
       backtickIdent: false,
       bracketIdent: true,
       nationalStrings: true,
@@ -59,7 +67,8 @@ export function dialectProfile(mode: string): DialectProfile {
     hashComments: true,
     dashCommentNeedsSpace: true,
     executableComments: true,
-    doubleQuoteIdent: true,
+    doubleQuoteIdent: false,
+    doubleQuoteString: true,
     backtickIdent: true,
     bracketIdent: false,
     nationalStrings: false,

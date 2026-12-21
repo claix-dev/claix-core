@@ -101,6 +101,22 @@ function mysqlLikePattern(pattern: string) {
   return out;
 }
 
+/** The rule's LIKE pattern as a case-sensitive SQLite GLOB: % is *, _ is ?, and every other character is literal. */
+function globPattern(pattern: string) {
+  const literalChar = (ch: string) => ch === "*" || ch === "?" || ch === "[" ? `[${ch}]` : ch;
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      if (i + 1 >= pattern.length) throw new Unsupported("The LIKE pattern ends with a backslash.");
+      out += literalChar(pattern[++i]);
+    } else if (ch === "%") out += "*";
+    else if (ch === "_") out += "?";
+    else out += literalChar(ch);
+  }
+  return out;
+}
+
 function textLit(dialect: Dialect, value: string) {
   if (dialect === "postgres") return `${quoteText(value)}::text`;
   if (dialect === "sqlserver") return `CAST(${quoteText(value)} AS nvarchar(max))`;
@@ -133,14 +149,17 @@ function typed(dialect: Dialect, ref: string, type: ValueType): string {
 }
 
 /**
- * Text compares character by character on both engines: case, accents and trailing
- * spaces count. MySQL would otherwise use the column collation (usually case- and
+ * Text compares character by character on every engine: case and accents count.
+ * MySQL would otherwise use the column collation (usually case- and
  * accent-insensitive with PAD SPACE), so the same rule would mean different things.
+ * SQL Server first goes through nvarchar, so varchar, char and nvarchar values share
+ * one byte encoding, and drops trailing spaces as its own = and unique keys do (a
+ * CHAR(n) value is always padded).
  */
-function exactText(dialect: Dialect, sql: string): string {
+export function exactText(dialect: Dialect, sql: string): string {
   if (dialect === "postgres") return `(${sql} COLLATE "C")`;
   if (dialect === "sqlite") return `CAST(${sql} AS BLOB)`;
-  if (dialect === "sqlserver") return `CAST(${sql} AS varbinary(max))`;
+  if (dialect === "sqlserver") return `CAST(RTRIM(CAST(${sql} AS nvarchar(max))) AS varbinary(max))`;
   return `CAST(CONVERT(${sql} USING utf8mb4) AS BINARY)`;
 }
 
@@ -266,10 +285,14 @@ class Compiler {
         const not = e.op === "not_like" ? "NOT " : "";
         let sql: string;
         if (d === "postgres") sql = `(${arg.sql} ${not}${e.case_insensitive ? "ILIKE" : "LIKE"} ${quoteText(e.pattern)} ESCAPE '\\')`;
-        else if (d === "sqlserver" || d === "sqlite") {
-          const side = (x: string) => e.case_insensitive ? `LOWER(${x})` : x;
-          const binary = d === "sqlite" && !e.case_insensitive ? " COLLATE BINARY" : "";
-          sql = `(${side(arg.sql)} ${not}LIKE ${side(quoteText(e.pattern))} ESCAPE '\\'${binary})`;
+        else if (d === "sqlite" && !e.case_insensitive) {
+          // SQLite LIKE ignores ASCII case whatever the collation; GLOB does not.
+          sql = `(${arg.sql} ${not}GLOB ${quoteText(globPattern(e.pattern))})`;
+        } else if (d === "sqlserver" && !e.case_insensitive) {
+          const exact = (x: string) => `CAST(${x} AS nvarchar(max)) COLLATE Latin1_General_100_BIN2`;
+          sql = `(${exact(arg.sql)} ${not}LIKE ${exact(quoteText(e.pattern))} ESCAPE '\\')`;
+        } else if (d === "sqlserver" || d === "sqlite") {
+          sql = `(LOWER(${arg.sql}) ${not}LIKE LOWER(${quoteText(e.pattern)}) ESCAPE '\\')`;
         } else {
           const utf8 = (x: string) => e.case_insensitive ? `LOWER(CONVERT(${x} USING utf8mb4)) COLLATE utf8mb4_bin` : `CONVERT(${x} USING utf8mb4) COLLATE utf8mb4_bin`;
           sql = `(${utf8(arg.sql)} ${not}LIKE ${utf8(mysqlText(mysqlLikePattern(e.pattern)))} ESCAPE '!')`;

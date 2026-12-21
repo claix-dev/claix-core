@@ -1,8 +1,11 @@
 // READ ONLY diagnosis of a stored rollback: compare live rows to the captured
 // pre-image and post-image probes. Never executes the inverse SQL.
 import type { Session } from "../session.ts";
+import { withPgRollbackFormat } from "./emit-sql.ts";
 import { imagesEqual, sqliteCell } from "./probes.ts";
 import type { RollbackProbeRow, RollbackVerifyPlan } from "./types.ts";
+
+const pgTypePattern = /^pg_catalog\."[a-z0-9_]+"(?:\[\])?$/;
 
 export type RollbackVerifyStatus = "ready_to_revert" | "write_not_applied" | "drifted";
 
@@ -49,9 +52,17 @@ async function readCurrent(
     const cols = plan.columns.map((name, i) =>
       `pg_catalog.encode(pg_catalog.convert_to(${pgIdent(name)}::pg_catalog.text, 'UTF8'), 'hex') AS c_${i}`
     );
-    const where = plan.pk.map((name, i) =>
-      `pg_catalog.encode(pg_catalog.convert_to(${pgIdent(name)}::pg_catalog.text, 'UTF8'), 'hex') IS NOT DISTINCT FROM $${i + 1}`
-    ).join(" AND ");
+    const types = plan.pkTypes?.length === plan.pk.length && plan.pkTypes.every((t) => pgTypePattern.test(t))
+      ? plan.pkTypes
+      : null;
+    // The typed equality lets the planner use the primary key index; the hex
+    // comparison keeps the match exact.
+    const where = plan.pk.map((name, i) => {
+      const exact = `pg_catalog.encode(pg_catalog.convert_to(${pgIdent(name)}::pg_catalog.text, 'UTF8'), 'hex') IS NOT DISTINCT FROM $${i + 1}`;
+      return types
+        ? `${pgIdent(name)} = pg_catalog.convert_from(pg_catalog.decode($${i + 1}, 'hex'), 'UTF8')::${types[i]} AND ${exact}`
+        : exact;
+    }).join(" AND ");
     const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, row.key);
     if (rows.length === 0) return null;
     if (rows.length !== 1) throw new Error("rollback verify found more than one row for a primary key");
@@ -60,7 +71,10 @@ async function readCurrent(
   if (dialect === "mysql") {
     const table = `${mysqlIdent(plan.schema)}.${mysqlIdent(plan.table)}`;
     const cols = plan.columns.map((name, i) => `HEX(CAST(${mysqlIdent(name)} AS BINARY)) AS c_${i}`);
-    const where = plan.pk.map((name) => `CAST(${mysqlIdent(name)} AS DECIMAL(20,0)) = CAST(? AS DECIMAL(20,0))`).join(" AND ");
+    const where = plan.pk.map((name) => `${mysqlIdent(name)} = CAST(? AS DECIMAL(20,0))`).join(" AND ");
+    if (row.key.some((key) => typeof key !== "string" || !/^-?[0-9]{1,20}$/.test(key))) {
+      throw new Error("rollback verify primary key is not a captured MySQL integer");
+    }
     const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, row.key);
     if (rows.length === 0) return null;
     if (rows.length !== 1) throw new Error("rollback verify found more than one row for a primary key");
@@ -98,7 +112,8 @@ async function readCurrent(
     const key = row.key[i];
     if (key === null) return `${sqlServerIdent(name)} IS NULL`;
     if (!/^(?:[0-9a-f]{2})*$/i.test(key)) throw new Error("rollback verify primary key is not a captured SQL Server image");
-    return `CONVERT(varbinary(max), ${sqlServerIdent(name)}) = CONVERT(varbinary(max), 0x${key})`;
+    // varbinary equality ignores trailing zero bytes (0x01 = 0x0100); the length makes it exact.
+    return `CONVERT(varbinary(max), ${sqlServerIdent(name)}) = CONVERT(varbinary(max), 0x${key}) AND DATALENGTH(CONVERT(varbinary(max), ${sqlServerIdent(name)})) = ${key.length / 2}`;
   }).join(" AND ");
   const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, []);
   if (rows.length === 0) return null;
@@ -147,6 +162,13 @@ function sqlServerLiveCell(value: unknown): string | null {
 }
 
 export async function verifyRollbackPlan(session: Session, plan: RollbackVerifyPlan): Promise<RollbackVerifyResult> {
+  if (plan.dialect === "postgres" && session.rollbackRead) {
+    return await withPgRollbackFormat(session.rollbackRead.bind(session), () => compare(session, plan));
+  }
+  return await compare(session, plan);
+}
+
+async function compare(session: Session, plan: RollbackVerifyPlan): Promise<RollbackVerifyResult> {
   const drifted: (string | null)[][] = [];
   let allAfter = true;
   let allBefore = true;

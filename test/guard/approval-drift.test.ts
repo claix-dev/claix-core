@@ -1,10 +1,32 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { ApprovalStore, hashStatement, readPksHash } from "../../src/guard/approval.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { ApprovalStore, hashStatement, MAX_PENDING_APPROVALS, readPksHash, type ApprovalSnapshot } from "../../src/guard/approval.ts";
 import { check, type StoredRule } from "../../src/guard/check.ts";
 import { pgSession } from "../../src/guard/session.ts";
 import type { Expr } from "../../src/guard/policy.ts";
+
+function snapshot(over: Partial<ApprovalSnapshot> = {}): ApprovalSnapshot {
+  return {
+    statementHash: "unused",
+    rowCount: 1,
+    pksHash: null,
+    createdAt: Date.now(),
+    tenantKey: null,
+    actorId: null,
+    revision: "rev",
+    ruleIds: [],
+    operation: "update",
+    table: "public.tickets",
+    reason: "needs a person",
+    sql: "update tickets set status = 'cancelled' where id = 1",
+    params: "[]",
+    ...over,
+  };
+}
 
 const db = new PGlite();
 await db.exec(`
@@ -59,12 +81,11 @@ test("needs_approval snapshots row count and PK hash", async () => {
   assert.equal(first.rowCount, 1);
   assert.equal(typeof first.pksHash, "string");
   const store = new ApprovalStore();
-  store.save("d1", {
+  store.create("d1", snapshot({
     statementHash: hashStatement("update tickets set status = 'cancelled' where id = 1", []),
     rowCount: first.rowCount ?? 0,
     pksHash: first.pksHash ?? null,
-    createdAt: Date.now(),
-  });
+  }));
   const again = await run("update tickets set status = 'cancelled' where id = 1");
   const snap = store.get("d1")!;
   assert.equal(again.rowCount, snap.rowCount);
@@ -80,24 +101,56 @@ test("approval_state_drift when the affected PK set changes", async () => {
   assert.notEqual(drifted.pksHash, first.pksHash);
 });
 
-test("approval take is single-use under concurrent redeem", async () => {
+test("approval redeem is single-use under concurrent redeem, and only after a person approved", async () => {
   const store = new ApprovalStore();
-  store.save("once", {
-    statementHash: hashStatement("update tickets set status = 'cancelled' where id = 1", []),
-    rowCount: 1,
-    pksHash: "abc",
-    createdAt: Date.now(),
-  });
+  store.create("once", snapshot({ statementHash: hashStatement("update tickets set status = 'cancelled' where id = 1", []), rowCount: 1, pksHash: "abc" }));
+  assert.equal(store.redeem("once"), null, "a pending approval cannot be redeemed");
+  assert.equal(store.approve("once", "alice"), true);
+  assert.equal(store.approve("once", "alice"), false, "approving twice does nothing");
   const barrier = Promise.resolve();
   const redeem = async () => {
     await barrier;
-    return store.take("once");
+    return store.redeem("once");
   };
   const [first, second] = await Promise.all([redeem(), redeem()]);
-  const winners = [first, second].filter(Boolean);
-  assert.equal(winners.length, 1);
-  assert.equal(store.get("once"), null);
-  assert.equal(store.take("once"), null);
+  assert.equal([first, second].filter(Boolean).length, 1);
+  assert.equal(store.get("once")?.status, "redeemed");
+  assert.equal(store.redeem("once"), null);
+  assert.equal(store.lookupForRedeem("once").ok, false);
+});
+
+test("a rejected approval can never be approved or redeemed", () => {
+  const store = new ApprovalStore();
+  store.create("no", snapshot());
+  assert.equal(store.reject("no", "alice", "too risky"), true);
+  assert.equal(store.approve("no", "alice"), false);
+  assert.equal(store.redeem("no"), null);
+  const lookup = store.lookupForRedeem("no");
+  assert.equal(lookup.ok, false);
+  assert.equal(!lookup.ok && lookup.code, "approval_rejected");
+});
+
+test("approvals survive a restart when the store is a file", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-approvals-"));
+  const file = path.join(dir, "approvals.sqlite");
+  const first = new ApprovalStore(file);
+  assert.equal(first.persistent, true);
+  first.create("keep", snapshot());
+  first.approve("keep", "alice");
+  first.close();
+  const second = new ApprovalStore(file);
+  assert.equal(second.lookupForRedeem("keep").ok, true);
+  assert.ok(second.redeem("keep"));
+  second.close();
+  const third = new ApprovalStore(file);
+  assert.equal(third.lookupForRedeem("keep").ok, false, "redeemed once, gone for good");
+  third.close();
+});
+
+test("too many pending approvals are refused", () => {
+  const store = new ApprovalStore();
+  for (let i = 0; i < MAX_PENDING_APPROVALS; i++) assert.equal(store.create(`p${i}`, snapshot()), true);
+  assert.equal(store.create("one-too-many", snapshot()), false);
 });
 
 test("readPksHash is stable for the same primary keys", async () => {
@@ -119,3 +172,4 @@ test("readPksHash is stable for the same primary keys", async () => {
   const hash = await readPksHash(session, "postgres", live, rows, "update");
   assert.equal(typeof hash, "string");
 });
+

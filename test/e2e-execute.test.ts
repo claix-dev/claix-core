@@ -58,7 +58,7 @@ test("e2e execute: read-only role returns db_permission_denied", { skip: !enable
 });
 
 test("e2e execute: allow writes, redeem, drift, apply and double apply", { skip: !enabled || !writeEnabled }, async () => {
-  const { call, dataDir, ctx } = testApp(db, configDir(true, true));
+  const { call, callAdmin, approve, dataDir, ctx } = testApp(db, configDir(true, true));
   const allowed = await call("POST", "/check-sql", { sql: "update orders set amount = 3 where id = 2" });
   assert.equal(allowed.body.allowed, true, allowed.body.reason);
   assert.equal(allowed.body.executed, true);
@@ -68,6 +68,13 @@ test("e2e execute: allow writes, redeem, drift, apply and double apply", { skip:
   assert.equal(pending.body.code, "needs_approval", pending.body.reason);
   assert.equal(pending.body.executed, false);
 
+  const selfApproved = await call("POST", "/check-sql", {
+    sql: "update orders set status = 'cancelled' where id = 2",
+    decision_id: pending.body.decision_id,
+  });
+  assert.equal(selfApproved.body.code, "approval_pending", "C1: the agent cannot approve its own write");
+  assert.equal(selfApproved.body.executed, false);
+  await approve(pending.body.decision_id);
   const redeemed = await call("POST", "/check-sql", {
     sql: "update orders set status = 'cancelled' where id = 2",
     decision_id: pending.body.decision_id,
@@ -77,6 +84,7 @@ test("e2e execute: allow writes, redeem, drift, apply and double apply", { skip:
 
   const pending2 = await call("POST", "/check-sql", { sql: "update orders set status = 'cancelled' where id = 4" });
   assert.equal(pending2.body.code, "needs_approval", pending2.body.reason);
+  await approve(pending2.body.decision_id);
   assert.ok(ctx.target);
   const dialect = dialectOf(ctx.target.settings.engine);
   const removed = await executeApprovedWrite(ctx.target, {
@@ -93,10 +101,12 @@ test("e2e execute: allow writes, redeem, drift, apply and double apply", { skip:
   assert.equal(drifted.body.code, "approval_state_drift", drifted.body.reason);
   assert.equal(drifted.body.executed, false);
 
-  const applied = await call("POST", `/rollback/${redeemed.body.decision_id}/apply`);
+  const agentApply = await call("POST", `/rollback/${redeemed.body.decision_id}/apply`);
+  assert.equal(agentApply.status, 403, "H1: the agent key cannot apply rollbacks");
+  const applied = await callAdmin("POST", `/rollback/${redeemed.body.decision_id}/apply`);
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   assert.equal(applied.body.status, "applied");
-  const again = await call("POST", `/rollback/${redeemed.body.decision_id}/apply`);
+  const again = await callAdmin("POST", `/rollback/${redeemed.body.decision_id}/apply`);
   assert.equal(again.status, 409);
   assert.equal(again.body.error, "rollback_already_applied");
 
@@ -121,11 +131,11 @@ test("e2e execute: mismatch rolls back on the live engine", { skip: !enabled || 
 });
 
 test("e2e apply: write_not_applied when the original write never ran", { skip: !enabled }, async () => {
-  const { call } = testApp(db, configDir(false, true));
+  const { call, callAdmin } = testApp(db, configDir(false, true));
   const checked = await call("POST", "/check-sql", { sql: `update orders set amount = ${p(1)} where id = 2`, params: [6] });
   assert.equal(checked.body.allowed, true, checked.body.reason);
   assert.equal(checked.body.executed, false);
-  const applied = await call("POST", `/rollback/${checked.body.decision_id}/apply`);
+  const applied = await callAdmin("POST", `/rollback/${checked.body.decision_id}/apply`);
   assert.equal(applied.status, 409, JSON.stringify(applied.body));
   assert.equal(applied.body.error, "rollback_write_not_applied");
 });

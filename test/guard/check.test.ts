@@ -222,6 +222,16 @@ const cases: Case[] = [
   ["set row security off is locked", "set row_security = off", ALL, "session_system"],
   ["set role is locked", "set role app", ALL, "session_system"],
   ["set search_path is locked", "set search_path to public", ALL, "session_system"],
+  ["C6: standard_conforming_strings off is locked", "set standard_conforming_strings = off", ALL, "session_system"],
+  ["C6: backslash_quote is locked", "set backslash_quote = on", ALL, "session_system"],
+  ["C6: client_encoding is locked", "set client_encoding = 'SJIS'", ALL, "session_system"],
+  ["C6: timezone is locked", "set timezone = 'America/New_York'", ALL, "session_system"],
+  ["C6: datestyle is locked", "set datestyle = 'SQL, DMY'", ALL, "session_system"],
+  ["C6: transaction_read_only is locked", "set transaction read only", ALL, "session_system"],
+  ["C6: reset all is locked", "reset all", ALL, "session_system"],
+  ["C6: set local lock_timeout stays a session statement", "set local lock_timeout = '1s'", ALL, "session_statement"],
+  ["C6: isolation level stays a session statement", "set transaction isolation level serializable", ALL, "session_statement"],
+  ["C6: row_security on stays a session statement", "set row_security = on", ALL, "session_statement"],
   ["reserved prefix", "update orders set amount = 1 where '__claix_r' = 'x'", ALL, "reserved_name"],
   ["writable cte hidden delete", "with d as (delete from orders returning *) select * from d", ALL, "unsupported_statement"],
   ["select with side-effect fn", "select set_config('a.b', 'c', false)", ALL, "unsupported_statement"],
@@ -276,3 +286,25 @@ for (const row of cases) {
     if (d.needsApproval !== pending) throw new Error(`needsApproval=${d.needsApproval} for ${expect}`);
   });
 }
+
+test("L17: a structural deny rule applies to an unqualified target in any schema", async () => {
+  const denyDrop: StoredRule = {
+    ...permit("drop", "no_drop_sales_orders", lit("boolean", true), undefined, ["sales.orders"]),
+  };
+  denyDrop.rule = { ...denyDrop.rule, effect: "deny" };
+  const allowAll = permit("drop", "drop_anything", lit("boolean", true), undefined, ["*"]);
+  const d = await check({
+    dialect: "postgres",
+    sql: "drop table orders",
+    params: [],
+    rules: [allowAll, denyDrop],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-21T12:00:00.000Z",
+    recent: async () => 0,
+    open: async () => {
+      throw new Error("structural checks do not open a session");
+    },
+  });
+  if (d.code !== "rule_denied") throw new Error(`expected rule_denied, got ${d.code}: ${d.reason}`);
+});

@@ -99,15 +99,26 @@ export function maybeVersionCheck(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
-  void doFetch(buildVersionCheckUrl(command, installId, env), {
+  // A malformed CLAIX_VERSION_CHECK_URL must never stop `serve` or `mcp`.
+  let url: string;
+  try {
+    url = buildVersionCheckUrl(command, installId, env);
+  } catch {
+    clearTimeout(timer);
+    return;
+  }
+
+  void doFetch(url, {
     method: "GET",
     headers: { Accept: "application/json" },
     signal: controller.signal,
+    redirect: "error",
   })
     .then(async (response) => {
       if (!response.ok || command === "mcp") return;
       const body = (await response.json().catch(() => null)) as { latest?: unknown } | null;
-      const latest = typeof body?.latest === "string" ? body.latest.trim() : "";
+      // Only a plain version string is printed: the endpoint is not trusted with terminal control characters.
+      const latest = typeof body?.latest === "string" && /^[0-9A-Za-z.+-]{1,40}$/.test(body.latest.trim()) ? body.latest.trim() : "";
       if (latest && latest !== VERSION) {
         process.stderr.write(`claix: update available ${VERSION} → ${latest}\n`);
       }

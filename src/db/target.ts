@@ -2,6 +2,7 @@
 // always inside a read-only transaction. Claix never stores anything here.
 import { lookup } from "node:dns/promises";
 import type { DbSettings, ServerSettings } from "../env.ts";
+import { sessionSettingsFor } from "./session-settings.ts";
 import type { MysqlConnection } from "./mysql.ts";
 import type { SqliteConnection } from "./sqlite.ts";
 import type { SqlServerConnection } from "./sqlserver.ts";
@@ -102,6 +103,7 @@ export async function withPostgres<T>(target: Target, options: PgSessionOptions,
     connection: { application_name: options.application },
     onnotice: () => {},
   });
+  const untrack = track(() => client.end({ timeout: 0 }));
   try {
     return await withBudget(client.begin(async (tx) => {
       await tx.unsafe("set transaction read only");
@@ -111,6 +113,7 @@ export async function withPostgres<T>(target: Target, options: PgSessionOptions,
     }) as Promise<T>, options.budgetMs);
   } finally {
     await client.end({ timeout: 1 }).catch(() => {});
+    untrack();
   }
 }
 
@@ -127,10 +130,12 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
   const address = await resolveAddress(target);
   const settings = target.settings;
   let conn: MysqlConnection | null = null;
+  let finished = false;
+  let untrack = () => {};
   try {
     return await withBudget((async () => {
       const mysql = await import("./mysql.ts");
-      conn = await mysql.openMysql({
+      const db = await mysql.openMysql({
         host: settings.host,
         address,
         port: settings.port,
@@ -140,7 +145,12 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
         ssl: settings.ssl,
         ca: settings.ca,
       });
-      const db = conn;
+      if (finished) {
+        mysql.closeMysql(db);
+        throw new DbError("timeout", ISSUES.timeout);
+      }
+      conn = db;
+      untrack = track(() => mysql.closeMysql(db));
       await mysql.limitStatementTime(db, options.statementTimeoutMs);
       for (const statement of options.setup) await db.query(statement);
       await db.query("start transaction read only");
@@ -149,7 +159,9 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
       return result;
     })(), options.budgetMs);
   } finally {
+    finished = true;
     if (conn) (await import("./mysql.ts")).closeMysql(conn);
+    untrack();
   }
 }
 
@@ -170,10 +182,12 @@ export async function withSqlServer<T>(target: Target, budgetMs: number, work: (
   if (settings.ssl === "disable") fail("ssl_required");
   const ssl = settings.ssl === "verify-full" ? "verify-full" : "require";
   let conn: SqlServerConnection | null = null;
+  let finished = false;
+  let untrack = () => {};
   try {
     return await withBudget((async () => {
       const sqlserver = await import("./sqlserver.ts");
-      conn = await sqlserver.openSqlServer({
+      const open = await sqlserver.openSqlServer({
         host: settings.host,
         address,
         port: settings.port,
@@ -184,15 +198,52 @@ export async function withSqlServer<T>(target: Target, budgetMs: number, work: (
         ca: settings.ca,
         resolveHost: (host) => resolveAddress({ ...target, settings: { ...settings, host } }),
       });
-      await sqlserver.limitStatementTime(conn);
-      return await work(conn);
+      if (finished) {
+        sqlserver.closeSqlServer(open);
+        throw new DbError("timeout", ISSUES.timeout);
+      }
+      conn = open;
+      untrack = track(() => sqlserver.closeSqlServer(open));
+      await sqlserver.limitStatementTime(open);
+      return await work(open);
     })(), budgetMs);
   } catch (error) {
     const mapped = sqlServerCode(error);
     if (mapped) fail(mapped);
     throw error;
   } finally {
+    finished = true;
     if (conn) (await import("./sqlserver.ts")).closeSqlServer(conn);
+    untrack();
+  }
+}
+
+/**
+ * Guard preflight on SQLite: the file opened read-only in a worker. A statement
+ * over `statementMs`, or the whole session over `budgetMs`, abandons the worker
+ * instead of blocking the server.
+ */
+export async function withSqliteReader<T>(
+  target: Target,
+  options: { statementMs: number; budgetMs: number },
+  work: (conn: import("./sqlite.ts").SqliteAsyncConnection) => Promise<T>,
+): Promise<T> {
+  if (target.settings.engine !== "sqlite") fail("host_not_allowed");
+  const sqlite = await import("./sqlite.ts");
+  let conn: import("./sqlite.ts").SqliteAsyncConnection | null = null;
+  let closing = false;
+  // Tracked before the reader starts, so shutdown also stops one still starting.
+  const untrack = track(async () => {
+    closing = true;
+    await conn?.close();
+  });
+  try {
+    conn = await sqlite.openSqliteReader(target.settings.path, { statementMs: options.statementMs, busyMs: 2_000 });
+    if (closing) fail("timeout");
+    return await withBudget(work(conn), options.budgetMs);
+  } finally {
+    await conn?.close();
+    untrack();
   }
 }
 
@@ -210,18 +261,108 @@ export async function withSqlite<T>(target: Target, work: (conn: SqliteConnectio
 
 const WRITE_LOCK_TIMEOUT_MS = 2_000;
 const WRITE_STATEMENT_TIMEOUT_MS = 5_000;
+/** Server-side ceiling for one rollback script (one simple-protocol message on PostgreSQL). */
+const APPLY_STATEMENT_TIMEOUT_MS = 12_000;
+const WRITE_IDLE_IN_TX_MS = 5_000;
+/** Above every server-side timeout, so the server normally aborts first and reports a definite error. */
 const WRITE_BUDGET_MS = 15_000;
-const WRITE_POOL_MAX = 4;
 
 export type PgWrite = (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; count: number }>;
 
+type PgReserved = {
+  unsafe: (sql: string, params?: unknown[]) => Promise<unknown> & { simple: () => Promise<unknown> };
+  release: () => void;
+};
+
 type PgClient = {
   unsafe: (sql: string, params?: unknown[]) => Promise<unknown> & { simple?: () => Promise<unknown> };
-  begin: <T>(work: (tx: PgClient) => Promise<T>) => Promise<T>;
+  reserve: () => Promise<PgReserved>;
   end: (options?: { timeout?: number }) => Promise<void>;
 };
 
-const postgresWritePools = new Map<string, PgClient>();
+// Every open customer-database connection, so shutdown can drain and close them.
+const openSessions = new Set<{ close: () => void | Promise<void>; done: Promise<void> }>();
+
+function track(close: () => void | Promise<void>): () => void {
+  let finish!: () => void;
+  const entry = { close, done: new Promise<void>((resolve) => { finish = resolve; }) };
+  openSessions.add(entry);
+  return () => {
+    openSessions.delete(entry);
+    finish();
+  };
+}
+
+/**
+ * Graceful shutdown: waits up to `drainMs` for sessions in flight to finish, then
+ * closes whatever is still open. An unfinished write transaction is rolled back
+ * by the server when its connection closes.
+ */
+export async function closeAllTargets(options: { drainMs?: number } = {}): Promise<void> {
+  const pending = [...openSessions];
+  if (pending.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.all(pending.map((entry) => entry.done)),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, options.drainMs ?? 5_000); }),
+  ]);
+  clearTimeout(timer);
+  await Promise.all([...openSessions].map(async (entry) => {
+    openSessions.delete(entry);
+    try {
+      await entry.close();
+    } catch {
+      // Already closed.
+    }
+  }));
+}
+
+/** COMMIT (or a script that contains it) was sent: from here a lost connection leaves the outcome unknown. */
+export type CommitGate = { sent: boolean };
+
+export function noteCommit(gate: CommitGate, sql: string) {
+  if (/\bcommit\b/i.test(sql)) gate.sent = true;
+}
+
+/**
+ * Write budget. On expiry it closes the connection first, so a transaction that
+ * never reached COMMIT is rolled back by the server and reported as
+ * `write_timeout`. Once COMMIT was sent the result is `outcome_unknown`: Claix
+ * cannot tell whether the write landed and must not report that it did not.
+ */
+export async function withWriteBudget<T>(
+  gate: CommitGate,
+  abort: () => void | Promise<void>,
+  work: Promise<T>,
+  budgetMs = WRITE_BUDGET_MS,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const sent = gate.sent;
+      Promise.resolve().then(abort).catch(() => {});
+      reject(sent
+        ? new DbError("outcome_unknown", "The write did not answer in time after COMMIT was sent; it may or may not have been applied.")
+        : new DbError("write_timeout", "The write did not finish in time and was rolled back."));
+    }, budgetMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const LOST = new Set(["ECONNRESET", "EPIPE", "ETIMEDOUT", "PROTOCOL_CONNECTION_LOST", "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED"]);
+
+/** A COMMIT that failed without a server answer (connection lost) may still have landed. */
+export function commitFailure(gate: CommitGate, error: unknown): unknown {
+  const code = String((error as { code?: unknown })?.code ?? "");
+  if (gate.sent && LOST.has(code)) {
+    return new DbError("outcome_unknown", "The connection was lost after COMMIT was sent; the write may or may not have been applied.");
+  }
+  return error;
+}
 
 function postgresOptions(target: Target, address: string, application: string, max: number, idleTimeout: number) {
   const settings = target.settings;
@@ -244,78 +385,129 @@ function postgresOptions(target: Target, address: string, application: string, m
   };
 }
 
-async function postgresWritePool(target: Target): Promise<PgClient> {
-  if (target.settings.engine !== "postgres") fail("host_not_allowed");
-  const address = await resolveAddress(target);
-  const settings = target.settings;
-  if (settings.engine !== "postgres") fail("host_not_allowed");
-  const key = [address, settings.port, settings.database, settings.user, settings.ssl, settings.password ?? ""].join("\0");
-  const existing = postgresWritePools.get(key);
-  if (existing) return existing;
-  const postgres = (await import("postgres")).default;
-  const pool = postgres(postgresOptions(target, address, "claix-guard-write", WRITE_POOL_MAX, 5)) as unknown as PgClient;
-  postgresWritePools.set(key, pool);
-  return pool;
-}
-
 function pgResult(result: unknown): { rows: Record<string, unknown>[]; count: number } {
   const rows = Array.isArray(result) ? result as Record<string, unknown>[] : [];
   const count = Number((result as { count?: number } | undefined)?.count ?? rows.length ?? 0);
   return { rows: [...rows], count };
 }
 
-/** Reused PostgreSQL pool. `begin` pins one connection for SET LOCAL + DML and rolls back on throw. */
+/** Session-level settings of a dedicated PostgreSQL write or apply connection. */
+function pgWriteSetup(target: Target, statementMs: number): string[] {
+  return [
+    `set statement_timeout = ${statementMs}`,
+    `set lock_timeout = ${WRITE_LOCK_TIMEOUT_MS}`,
+    `set idle_in_transaction_session_timeout = ${WRITE_IDLE_IN_TX_MS}`,
+    ...sessionSettingsFor("postgres", { schema: target.settings.schema, scope: "session" }),
+  ];
+}
+
+/**
+ * One dedicated PostgreSQL connection, pinned with reserve() so every statement of
+ * the transaction goes to the same backend. The connection is opened before the
+ * write budget starts; the caller sends BEGIN/COMMIT through `run`.
+ */
+async function withPostgresDedicated<T>(
+  target: Target,
+  application: string,
+  statementMs: number,
+  work: (run: (sql: string, params?: unknown[], simple?: boolean) => Promise<unknown>, gate: CommitGate) => Promise<T>,
+): Promise<T> {
+  if (target.settings.engine !== "postgres") fail("host_not_allowed");
+  const address = await resolveAddress(target);
+  const postgres = (await import("postgres")).default;
+  const client = postgres(postgresOptions(target, address, application, 1, 0)) as unknown as PgClient;
+  const untrack = track(() => client.end({ timeout: 0 }));
+  const gate: CommitGate = { sent: false };
+  try {
+    // postgres.js 3.4 never resolves reserve() on a fresh client with fetch_types
+    // off; opening the single connection with a query first avoids that.
+    const reserved = await withBudget((async () => {
+      await client.unsafe("select 1");
+      return await client.reserve();
+    })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
+    for (const statement of pgWriteSetup(target, statementMs)) await reserved.unsafe(statement);
+    const run = async (sql: string, params: unknown[] = [], simple = false) => {
+      noteCommit(gate, sql);
+      try {
+        const query = reserved.unsafe(sql, params);
+        return await (simple ? query.simple() : query);
+      } catch (error) {
+        throw commitFailure(gate, error);
+      }
+    };
+    return await withWriteBudget(gate, () => client.end({ timeout: 0 }), work(run, gate));
+  } finally {
+    await client.end({ timeout: 1 }).catch(() => {});
+    untrack();
+  }
+}
+
+/** Dedicated PostgreSQL write connection with the preflight's settings and server-side timeouts. */
 export async function withPostgresWrite<T>(target: Target, work: (run: PgWrite) => Promise<T>): Promise<T> {
-  const pool = await postgresWritePool(target);
-  return await withBudget(pool.begin(async (tx) => work(async (sql, params = []) => pgResult(await tx.unsafe(sql, params)))), WRITE_BUDGET_MS);
+  return await withPostgresDedicated(target, "claix-guard-write", WRITE_STATEMENT_TIMEOUT_MS, (run) =>
+    work(async (sql, params = []) => pgResult(await run(sql, params))));
 }
 
 /** Dedicated simple-protocol connection for a stored multi-statement rollback script. */
 export async function withPostgresApply<T>(target: Target, work: (client: { unsafe: (sql: string) => Promise<unknown> }) => Promise<T>): Promise<T> {
-  if (target.settings.engine !== "postgres") fail("host_not_allowed");
-  const address = await resolveAddress(target);
-  const postgres = (await import("postgres")).default;
-  const client = postgres(postgresOptions(target, address, "claix-guard-apply", 1, 1)) as unknown as PgClient;
-  try {
-    return await withBudget(work({
-      unsafe: (sql) => {
-        const query = client.unsafe(sql) as Promise<unknown> & { simple: () => Promise<unknown> };
-        return query.simple();
-      },
-    }), WRITE_BUDGET_MS);
-  } catch (error) {
-    await client.unsafe("ROLLBACK").catch(() => {});
-    throw error;
-  } finally {
-    await client.end({ timeout: 1 }).catch(() => {});
-  }
+  return await withPostgresDedicated(target, "claix-guard-apply", APPLY_STATEMENT_TIMEOUT_MS, (run) =>
+    work({ unsafe: (sql) => run(sql, [], true) }));
 }
 
-/** Dedicated MySQL/MariaDB connection for writes. multipleStatements stays off. */
+/**
+ * Dedicated MySQL/MariaDB connection for writes, with the preflight's session
+ * settings. multipleStatements stays off. Opened before the write budget starts.
+ */
 export async function withMysqlWrite<T>(target: Target, work: (conn: MysqlConnection) => Promise<T>): Promise<T> {
   if (target.settings.engine !== "mysql" && target.settings.engine !== "mariadb") fail("host_not_allowed");
   const address = await resolveAddress(target);
   const settings = target.settings;
-  let conn: MysqlConnection | null = null;
+  const mysql = await import("./mysql.ts");
+  const conn = await mysql.openMysql({
+    host: settings.host,
+    address,
+    port: settings.port,
+    database: settings.database,
+    username: settings.user,
+    password: settings.password,
+    ssl: settings.ssl,
+    ca: settings.ca,
+  });
+  const untrack = track(() => mysql.closeMysql(conn));
+  const gate: CommitGate = { sent: false };
+  const guarded = <A extends unknown[], R>(send: (sql: string, ...rest: A) => Promise<R>) =>
+    async (sql: string, ...rest: A): Promise<R> => {
+      noteCommit(gate, sql);
+      try {
+        return await send(sql, ...rest);
+      } catch (error) {
+        throw commitFailure(gate, error);
+      }
+    };
+  const wrapped: MysqlConnection = {
+    query: guarded(conn.query),
+    write: guarded(conn.write),
+    beginTransaction: conn.beginTransaction,
+    commit: async () => {
+      gate.sent = true;
+      try {
+        await conn.commit();
+      } catch (error) {
+        throw commitFailure(gate, error);
+      }
+    },
+    rollback: conn.rollback,
+    destroy: conn.destroy,
+  };
   try {
-    return await withBudget((async () => {
-      const mysql = await import("./mysql.ts");
-      conn = await mysql.openMysql({
-        host: settings.host,
-        address,
-        port: settings.port,
-        database: settings.database,
-        username: settings.user,
-        password: settings.password,
-        ssl: settings.ssl,
-        ca: settings.ca,
-      });
-      await mysql.limitStatementTime(conn, WRITE_STATEMENT_TIMEOUT_MS);
-      await conn.query(`set session innodb_lock_wait_timeout = ${Math.trunc(WRITE_LOCK_TIMEOUT_MS / 1000)}`);
-      return await work(conn);
-    })(), WRITE_BUDGET_MS);
+    for (const statement of sessionSettingsFor(settings.engine)) await conn.query(statement);
+    await mysql.limitStatementTime(conn, WRITE_STATEMENT_TIMEOUT_MS);
+    await conn.query(`set session innodb_lock_wait_timeout = ${Math.max(1, Math.trunc(WRITE_LOCK_TIMEOUT_MS / 1000))}`);
+    await conn.query(`set session lock_wait_timeout = ${Math.max(1, Math.trunc(WRITE_LOCK_TIMEOUT_MS / 1000))}`);
+    return await withWriteBudget(gate, () => mysql.closeMysql(conn), work(wrapped));
   } finally {
-    if (conn) (await import("./mysql.ts")).closeMysql(conn);
+    mysql.closeMysql(conn);
+    untrack();
   }
 }
 
@@ -327,30 +519,42 @@ export async function withSqlServerWrite<T>(target: Target, work: (conn: SqlServ
   if (settings.ssl === "disable") fail("ssl_required");
   const ssl = settings.ssl === "verify-full" ? "verify-full" : "require";
   let conn: SqlServerConnection | null = null;
+  let untrack = () => {};
+  const sqlserver = await import("./sqlserver.ts");
   try {
-    return await withBudget((async () => {
-      const sqlserver = await import("./sqlserver.ts");
-      conn = await sqlserver.openSqlServer({
-        host: settings.host,
-        address,
-        port: settings.port,
-        database: settings.database,
-        username: settings.user,
-        password: settings.password,
-        ssl,
-        ca: settings.ca,
-        readOnlyIntent: false,
-        resolveHost: (host) => resolveAddress({ ...target, settings: { ...settings, host } }),
-      });
-      await conn.query(`SET LOCK_TIMEOUT ${WRITE_LOCK_TIMEOUT_MS}`);
-      return await work(conn);
-    })(), WRITE_BUDGET_MS);
+    const open = await sqlserver.openSqlServer({
+      host: settings.host,
+      address,
+      port: settings.port,
+      database: settings.database,
+      username: settings.user,
+      password: settings.password,
+      ssl,
+      ca: settings.ca,
+      readOnlyIntent: false,
+      resolveHost: (host) => resolveAddress({ ...target, settings: { ...settings, host } }),
+    });
+    conn = open;
+    untrack = track(() => sqlserver.closeSqlServer(open));
+    const gate: CommitGate = { sent: false };
+    const guarded = <R>(send: (sql: string) => Promise<R>) => async (sql: string): Promise<R> => {
+      noteCommit(gate, sql);
+      try {
+        return await send(sql);
+      } catch (error) {
+        throw commitFailure(gate, error);
+      }
+    };
+    await open.query([...sessionSettingsFor("sqlserver"), `SET LOCK_TIMEOUT ${WRITE_LOCK_TIMEOUT_MS}`].join("; "));
+    const wrapped: SqlServerConnection = { query: guarded(open.query), write: guarded(open.write), exec: guarded(open.exec), destroy: open.destroy };
+    return await withWriteBudget(gate, () => sqlserver.closeSqlServer(open), work(wrapped));
   } catch (error) {
-    const mapped = sqlServerCode(error);
+    const mapped = error instanceof DbError ? "" : sqlServerCode(error);
     if (mapped) fail(mapped);
     throw error;
   } finally {
-    if (conn) (await import("./sqlserver.ts")).closeSqlServer(conn);
+    if (conn) sqlserver.closeSqlServer(conn);
+    untrack();
   }
 }
 

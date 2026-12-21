@@ -8,6 +8,7 @@ const BLOCKED_V4: Cidr4[] = [
   [ip4("10.0.0.0"), 8],
   [ip4("100.64.0.0"), 10],
   [ip4("127.0.0.0"), 8],
+  [ip4("168.63.129.16"), 32],
   [ip4("169.254.0.0"), 16],
   [ip4("172.16.0.0"), 12],
   [ip4("192.0.0.0"), 24],
@@ -176,7 +177,14 @@ export function chooseAddress(v4: string[], v6: string[]): Resolution {
  */
 export type SsrfPolicy = { allowPrivate: boolean; allowMetadata: boolean };
 
-const METADATA_V4: Cidr4[] = [[ip4("169.254.0.0"), 16]];
+// Link-local (AWS/GCP/Azure/OpenStack IMDS) plus the provider-specific addresses outside it:
+// Alibaba 100.100.100.200, Azure wire server 168.63.129.16, Oracle/others 192.0.0.192.
+const METADATA_V4: Cidr4[] = [
+  [ip4("169.254.0.0"), 16],
+  [ip4("100.100.100.200"), 32],
+  [ip4("168.63.129.16"), 32],
+  [ip4("192.0.0.192"), 32],
+];
 const NEVER_V4: Cidr4[] = [[ip4("0.0.0.0"), 8], [ip4("224.0.0.0"), 4], [ip4("240.0.0.0"), 4]];
 const LOCAL_HOST_RE = /^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,62})(\.[a-z0-9_]([a-z0-9_-]{0,62}))*$/;
 
@@ -207,6 +215,10 @@ export function isAddressAllowed(address: string, policy: SsrfPolicy): boolean {
   if (h.every((x) => x === 0)) return false;
   if ((h[0] & 0xff00) === 0xff00) return false;
   if (h.slice(0, 5).every((x) => x === 0) && h[5] === 0xffff) return v4AllowedPrivate(embeddedV4(h, 6), policy);
+  // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d) forms carry an IPv4 address the
+  // same way: judge the embedded address, so ::169.254.169.254 is not a way around the metadata block.
+  if (h.slice(0, 6).every((x) => x === 0) && h[6] !== 0) return v4AllowedPrivate(embeddedV4(h, 6), policy);
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h.slice(2, 6).every((x) => x === 0)) return v4AllowedPrivate(embeddedV4(h, 6), policy);
   // fd00:ec2::254 is the AWS IMDS IPv6 endpoint.
   if (h[0] === 0xfd00 && h[1] === 0x0ec2 && h.slice(2, 7).every((x) => x === 0) && h[7] === 0x254) return policy.allowMetadata;
   return true;

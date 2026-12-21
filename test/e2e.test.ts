@@ -162,13 +162,13 @@ test("e2e: an authored guard is saved and enforced by the next check", { skip: !
     questions: [],
   }));
   try {
-    const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
+    const { call, callAdmin } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
     assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "not_permitted");
-    const preview = await call("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit" });
+    const preview = await callAdmin("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit" });
     assert.equal(preview.status, 200, JSON.stringify(preview.body));
     assert.equal(preview.body.saved, false, "a draft is only returned until save is true");
     assert.equal((await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" })).body.code, "not_permitted");
-    const authored = await call("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit", save: true });
+    const authored = await callAdmin("POST", "/guards/author", { operation: "update", prompt: "Credit limits may go up to 10000.", name: "customers-credit", save: true });
     assert.equal(authored.body.status, "ok");
     assert.equal(authored.body.saved, true, authored.body.save_error);
     const big = await call("POST", "/check-sql", { sql: "update customers set credit_limit = 50000 where id = 1" });
@@ -189,8 +189,8 @@ test("e2e: a data map from the live catalog", { skip: !enabled }, async () => {
     glossary: [],
   }));
   try {
-    const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
-    const res = await call("POST", "/data-map", {});
+    const { call, callAdmin } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
+    const res = await callAdmin("POST", "/data-map", {});
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.tables, 2);
     assert.ok(res.body.relations >= 1, "the foreign key becomes a relation");
@@ -224,9 +224,9 @@ test("e2e: open questions read column meanings from the data map", { skip: !enab
     ? JSON.stringify({ tables: [{ name: `${schema}.orders`, description: "Orders.", columns: [{ name: "status", description: "Lifecycle marker: open, paid or cancelled." }] }], relations: [], glossary: [] })
     : brain(prompt));
   try {
-    const { call } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
-    assert.equal((await call("POST", "/data-map", { tables: ["orders"] })).body.saved, true);
-    assert.equal((await call("GET", "/status")).body.config.data_map.valid, true);
+    const { call, callAdmin } = testApp({ ...db, USER_LLM_KEY: "local", USER_LLM_BASE_URL: fake.url, USER_LLM_MODEL: "fake-1" }, dir);
+    assert.equal((await callAdmin("POST", "/data-map", { tables: ["orders"] })).body.saved, true);
+    assert.equal((await callAdmin("GET", "/status")).body.config.data_map.valid, true);
     const res = await call("POST", "/retrieve/shop", { question: "How many open orders?" });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.ok(fake.seen.some((seen) => seen.system.includes("ROUTES:") && seen.system.includes("Lifecycle marker")), "the data map description reaches the planner");

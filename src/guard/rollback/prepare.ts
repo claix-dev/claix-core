@@ -27,6 +27,8 @@ export type PrepareRollbackInput = {
   table?: LiveTable;
   open: <T>(work: (session: Session) => Promise<T>) => Promise<T>;
   rowsOnly?: boolean;
+  /** Guard allow_lossy: accept a structural inverse that cannot restore data (TRUNCATE, DROP TABLE). */
+  allowLossy?: boolean;
 };
 
 function rollbackDenied(error: unknown): never {
@@ -110,6 +112,13 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
       }
       if (rowsOnly && artifact.scope === "rows") artifact = { ...artifact, scope: "rows_only" };
     }
+    if (artifact.scope === "schema_lossy" && input.allowLossy !== true) {
+      failRollback(
+        "rollback_unsupported_ddl",
+        "The only inverse for this statement restores the schema but not the data (schema_lossy). Set allow_lossy: true on the guard to accept that.",
+      );
+    }
+    artifact = { ...artifact, expiresAt };
     return { status: "ready", artifact, capturedAt: context.capturedAt, expiresAt };
   } catch (error) {
     return rollbackDenied(error);

@@ -83,7 +83,8 @@ export function requireLlm(settings: LlmSettings): ResolvedLlm {
 }
 
 export class LlmError extends Error {
-  constructor(message: string, readonly status: number | null = null) {
+  /** Raw provider text for the server log. Never put it in a response. */
+  constructor(message: string, readonly status: number | null = null, readonly detail: string | null = null) {
     super(message);
     this.name = "LlmError";
   }
@@ -106,7 +107,8 @@ async function post(url: string, headers: Record<string, string>, body: unknown,
   }
   if (!response.ok) {
     const text = (await response.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 300);
-    throw new LlmError(`${label} answered ${response.status}: ${text}`, response.status);
+    // The provider's body can echo the prompt (schema, data) or account details: keep it out of the message callers see.
+    throw new LlmError(`${label} answered ${response.status}.`, response.status, text);
   }
   return await response.json();
 }

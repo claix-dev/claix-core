@@ -89,6 +89,22 @@ jobs:
           for i in $(seq 1 60); do mysql -h 127.0.0.1 -uroot -proot_dev -e "select 1" shop >/dev/null 2>&1 && break; sleep 2; done
           mysql -h 127.0.0.1 -uroot -proot_dev shop < examples/quickstart/seed/mysql.sql
       - run: npx tsx --test test/e2e.test.ts
+      - name: execute_on_allow with the read-only role (db_permission_denied)
+        run: npx tsx --test test/e2e-execute.test.ts
+      - name: Grant write privileges to claix_agent (Postgres)
+        if: matrix.engine == 'postgres'
+        env:
+          PGPASSWORD: shop_owner_dev
+        run: |
+          psql -h 127.0.0.1 -U shop_owner -d shop -v ON_ERROR_STOP=1 -c "grant insert, update, delete on all tables in schema public to claix_agent; grant usage on all sequences in schema public to claix_agent;"
+      - name: Grant write privileges to claix_agent (MySQL / MariaDB)
+        if: matrix.engine != 'postgres'
+        run: |
+          mysql -h 127.0.0.1 -uroot -proot_dev -e "grant insert, update, delete on shop.* to 'claix_agent'@'%'"
+      - name: execute_on_allow, approval, rollback apply (write e2e, no routine grants)
+        env:
+          CLAIX_E2E_WRITE: "1"
+        run: npx tsx --test test/e2e-execute.test.ts
       - name: claix validate against the live schema
         run: |
           export CLAIX_API_KEY=ci-key-0123456789abcdef CLAIX_CONFIG_DIR=examples/quickstart/claix
@@ -126,7 +142,23 @@ jobs:
           mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"claix_guard_check","arguments":{"sql":"delete from orders"}}}' | tee /dev/stderr | grep -q not_permitted
           mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"claix_retrieve_ask","arguments":{"agent":"shop","route":"order-status","variables":{"order_id":3}}}}' | tee /dev/stderr | grep -q 'Initech Labs'
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | docker compose exec -T claix node /app/dist/cli.js mcp | grep -q '"claix_retrieve_ask"'
-          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/guards/author -H "x-api-key: $KEY" -H 'content-type: application/json' -d '{"operation":"insert","prompt":"orders up to 10"}')" = 400
+          ADMIN=quickstart-admin-key-change-me
+          # H1: the agent key cannot author guards, approve or apply; the operator key can reach them.
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/guards/author -H "x-api-key: $KEY" -H 'content-type: application/json' -d '{"operation":"insert","prompt":"orders up to 10"}')" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/guards/author -H "x-api-key: $ADMIN" -H 'content-type: application/json' -d '{"operation":"insert","prompt":"orders up to 10"}')" = 400
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/check-sql -H "x-api-key: $ADMIN" -H 'content-type: application/json' -d '{"sql":"select 1"}')" = 403
+          # C1: needs_approval waits for a person. The agent cannot approve or redeem it by itself.
+          SQL="update orders set status = 'cancelled' where id = 2"
+          ID=$(check "$SQL" | sed -E 's/.*"decision_id":"([^"]+)".*/\1/')
+          test -n "$ID"
+          redeem() {
+            curl -fsS localhost:8787/check-sql -H "x-api-key: $KEY" -H 'content-type: application/json' -d "{\"sql\":\"$SQL\",\"decision_id\":\"$ID\"}"
+          }
+          redeem | tee /dev/stderr | grep -q '"code":"approval_pending"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8787/approvals/$ID/approve -H "x-api-key: $KEY")" = 403
+          curl -fsS -X POST localhost:8787/approvals/$ID/approve -H "x-api-key: $ADMIN" -H 'content-type: application/json' -d '{}' | tee /dev/stderr | grep -q '"status":"approved"'
+          redeem | tee /dev/stderr | grep -q '"allowed":true'
+          redeem | tee /dev/stderr | grep -q '"code":"approval_unknown"'
           docker compose exec -T claix node /app/dist/cli.js validate
           docker compose exec -T claix sh -c 'test -s /data/traces.jsonl && ! grep -qi "delete from" /data/traces.jsonl'
           docker image inspect ghcr.io/claix-dev/claix-core:latest --format 'image size: {{.Size}}'

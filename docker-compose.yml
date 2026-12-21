@@ -2,6 +2,8 @@
 #   docker compose up -d
 #   curl -s localhost:8787/check-sql -H "x-api-key: quickstart-key-change-me" \
 #     -H "content-type: application/json" -d '{"sql":"delete from orders"}'
+# A needs_approval answer waits for a person: approve it with the operator key, not the agent key:
+#   curl -s -X POST localhost:8787/approvals/<decision_id>/approve -H "x-api-key: quickstart-admin-key-change-me"
 # Questions / reasoned answers need USER_LLM_KEY. Enable agents/shop-summary.yaml (remove status: paused) to try reasoned mode.
 # A statement is allowed only when a guard permission covers it (same rule as Claix Cloud).
 # For your own database, drop sample-db and point CLAIX_DB_* at it (see README).
@@ -13,7 +15,14 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     environment:
+      # Two keys: the agent calls /check-sql, /retrieve and /mcp with CLAIX_API_KEY; only
+      # the operator holds CLAIX_ADMIN_KEY (approvals, rollback apply, guard authoring, data map).
+      # The defaults are for this local demo (the port is published on 127.0.0.1 only).
+      # CLAIX_BIND is 0.0.0.0 inside the container, so the demo keys need the flag below;
+      # remove the flag and set real keys before you publish the port anywhere else.
       CLAIX_API_KEY: ${CLAIX_API_KEY:-quickstart-key-change-me}
+      CLAIX_ADMIN_KEY: ${CLAIX_ADMIN_KEY:-quickstart-admin-key-change-me}
+      CLAIX_ALLOW_QUICKSTART_KEY: ${CLAIX_ALLOW_QUICKSTART_KEY:-true}
       CLAIX_GUARD_UNMATCHED: ${CLAIX_GUARD_UNMATCHED:-deny}
       CLAIX_DB_ENGINE: postgres
       CLAIX_DB_HOST: sample-db

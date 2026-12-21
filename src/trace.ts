@@ -45,7 +45,8 @@ export type TraceEvent =
 
 type Stamped = TraceEvent & { id: string; at: string };
 
-const TAIL_BYTES = 8 * 1_048_576;
+const SEED_CHUNK_BYTES = 8 * 1_048_576;
+const MAX_LINE_BYTES = 16 * 1_048_576;
 const KEEP_MS = 32 * 24 * 3_600_000;
 const MAX_KEPT = 50_000;
 
@@ -67,31 +68,55 @@ export class Tracer {
     }
   }
 
-  /** Reloads recent allowed writes and answered questions so recent_actions and call limits survive a restart. */
+  /**
+   * Reloads recent allowed writes and answered questions so recent_actions and call
+   * limits survive a restart. Reads the file backwards in chunks until it reaches
+   * events older than the longest window, so no window loses events however large
+   * the file grows.
+   */
   private seed() {
     if (!this.file || !existsSync(this.file)) return;
-    const size = statSync(this.file).size;
-    const start = Math.max(0, size - TAIL_BYTES);
-    const buffer = Buffer.alloc(size - start);
+    const cutoff = Date.now() - KEEP_MS;
     const fd = openSync(this.file, "r");
     try {
-      readSync(fd, buffer, 0, buffer.length, start);
+      let position = statSync(this.file).size;
+      let carry = Buffer.alloc(0);
+      while (position > 0) {
+        const length = Math.min(SEED_CHUNK_BYTES, position);
+        position -= length;
+        const chunk = Buffer.alloc(length);
+        readSync(fd, chunk, 0, length, position);
+        let data = Buffer.concat([chunk, carry]);
+        let head = Buffer.alloc(0);
+        if (position > 0) {
+          const newline = data.indexOf(10);
+          if (newline < 0) {
+            carry = data.length > MAX_LINE_BYTES ? Buffer.alloc(0) : data;
+            continue;
+          }
+          head = data.subarray(0, newline);
+          data = data.subarray(newline + 1);
+        }
+        carry = head.length > MAX_LINE_BYTES ? Buffer.alloc(0) : head;
+        let older = false;
+        for (const line of data.toString("utf8").split("\n")) {
+          if (!line) continue;
+          try {
+            const event = JSON.parse(line) as Stamped;
+            const at = Date.parse(event.at);
+            if (!(at >= cutoff)) {
+              older = true;
+              continue;
+            }
+            this.remember(event, at);
+          } catch {
+            // A torn last line after a crash is expected.
+          }
+        }
+        if (older) break;
+      }
     } finally {
       closeSync(fd);
-    }
-    const lines = buffer.toString("utf8").split("\n");
-    if (start > 0) lines.shift();
-    const cutoff = Date.now() - KEEP_MS;
-    for (const line of lines) {
-      if (!line) continue;
-      try {
-        const event = JSON.parse(line) as Stamped;
-        const at = Date.parse(event.at);
-        if (!(at >= cutoff)) continue;
-        this.remember(event, at);
-      } catch {
-        // A torn last line after a crash is expected.
-      }
     }
   }
 
@@ -112,7 +137,10 @@ export class Tracer {
 
   write(event: TraceEvent, id = crypto.randomUUID()): string {
     const stamped: Stamped = { id, at: new Date().toISOString(), ...event };
-    this.remember(event, Date.now());
+    // A check that reserved its recent_actions slot under this decision id is
+    // already counted: keep it when allowed, drop it otherwise, and do not count twice.
+    const reserved = event.kind === "guard.check" && this.actions.settle?.(id, event.allowed) === true;
+    if (!reserved) this.remember(event, Date.now());
     this.prune();
     if (this.file) {
       try {

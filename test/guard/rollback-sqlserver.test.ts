@@ -90,3 +90,63 @@ test("sqlserver delete rollback emits a verifiable inverse from mocked reads", a
   assert.match(artifact.sql, /CLAIX|rollback/i);
   assert.equal(reads, 3);
 });
+
+test("sqlserver identity restore switches IDENTITY_INSERT on in the same sp_executesql batch as the INSERT (M10)", async () => {
+  const catalog = {
+    signature: sig,
+    doc: JSON.stringify({
+      schema: "dbo",
+      name: "items",
+      columns: [
+        { name: "id", base: "bigint", nullable: false, pk: 1, computed: false, identity: false, width: 8, padded: true },
+        { name: "seq", base: "int", nullable: false, pk: 0, computed: false, identity: true, width: 4, padded: true, seed: "1", increment_value: "1" },
+      ],
+    }),
+  };
+  const rows: Obj[] = [{
+    row_total: 1,
+    byte_total: 100,
+    invalid: 0,
+    occupied: 0,
+    lossy: 0,
+    ...frame("o_0", "0000000000000007", utf16("7")),
+    ...frame("o_1", "00000005", utf16("5")),
+  }];
+  let reads = 0;
+  const session = {
+    rollbackRead: async () => {
+      reads += 1;
+      if (reads === 1 || reads === 3) return [catalog];
+      if (reads === 2) return rows;
+      throw new Error("unexpected read");
+    },
+  };
+  const dml: Dml = { kind: "dml", operation: "delete", refs: [], conflictUpdate: false, replace: false, target: { schema: "dbo", name: "items" }, plan: null };
+  const artifact = await prepareSqlServerRollback(session, dml, "DELETE FROM dbo.items WHERE id = 7", [], table, 3, "ss-dec-2", "2026-12-12T00:00:00Z");
+  const batches = [...artifact.sql.matchAll(/EXEC sys\.sp_executesql N'((?:[^']|'')*)'/g)].map((m) => m[1].replaceAll("''", "'"));
+  const write = batches.find((batch) => /INSERT INTO/.test(batch));
+  assert.ok(write, artifact.sql);
+  const on = write.indexOf("SET IDENTITY_INSERT [dbo].[items] ON;");
+  const insert = write.indexOf("INSERT INTO");
+  const off = write.indexOf("SET IDENTITY_INSERT [dbo].[items] OFF;");
+  assert.ok(on >= 0 && on < insert && insert < off, write);
+  assert.equal(batches.filter((batch) => /IDENTITY_INSERT/.test(batch)).length, 1);
+  assert.doesNotMatch(artifact.sql, /claix_identity_enabled/);
+});
+
+test("sqlserver verify compares keys by exact byte length (M15)", async () => {
+  const { verifyRollbackPlan } = await import("../../src/guard/rollback/verify.ts");
+  const seen: string[] = [];
+  const session = {
+    catalog: async () => [],
+    rollbackRead: async (sql: string) => {
+      seen.push(sql);
+      return [{ c_0: "0x0100", c_1: "0x61" }];
+    },
+  } as never;
+  const plan = { dialect: "sqlserver", schema: "dbo", table: "t", columns: ["k", "v"], pk: ["k"], rows: [{ key: ["0100"], before: ["0100", "62"], after: ["0100", "61"] }] } as const;
+  const result = await verifyRollbackPlan(session, structuredClone(plan) as never);
+  assert.equal(result.status, "ready_to_revert");
+  assert.match(seen[0], /CONVERT\(varbinary\(max\), \[k\]\) = CONVERT\(varbinary\(max\), 0x0100\) AND DATALENGTH\(CONVERT\(varbinary\(max\), \[k\]\)\) = 2/);
+  await assert.rejects(verifyRollbackPlan(session, { ...structuredClone(plan), rows: [{ key: ["01); DROP"], before: null, after: null }] } as never));
+});

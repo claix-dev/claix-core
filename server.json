@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.claix-dev/claix-core",
   "title": "Claix Core",
-  "description": "Guard first, Rollback second, Retrieve third — SQL firewall and scoped reads for agents. Postgres, MySQL, SQL Server, and SQLite.",
+  "description": "Guard first, Rollback second, Retrieve third — SQL firewall and scoped reads for agents. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite.",
   "websiteUrl": "https://www.claix.dev",
   "repository": {
     "url": "https://github.com/claix-dev/claix-core",
@@ -76,6 +76,42 @@
           "name": "CLAIX_DB_SSL",
           "description": "disable (local only), require, or verify-full. SQL Server cannot use disable.",
           "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_PASSWORD_FILE",
+          "description": "Path to a file (for example a Docker secret) holding the database password. Wins over CLAIX_DB_PASSWORD.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_TENANT_VARS",
+          "description": "JSON map of tenant variables bound into claix/tenant.yaml for stdio (for example {\"tenant\":\"acme\"}). Over HTTP use the x-claix-tenant-vars header.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_TENANT_CONF",
+          "description": "JSON tenant scope document for stdio when there is no claix/tenant.yaml.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_ACTOR_ID",
+          "description": "Actor id for recent_actions scope=actor and approvals, for stdio.",
+          "format": "string"
+        },
+        {
+          "name": "USER_LLM_KEY",
+          "description": "Optional model key (bring your own). Only for open questions, reasoned answers, guard authoring and data maps; guard checks never use it.",
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "USER_LLM_BASE_URL",
+          "description": "Optional OpenAI-compatible endpoint, for example http://localhost:11434/v1.",
+          "format": "string"
+        },
+        {
+          "name": "USER_LLM_MODEL",
+          "description": "Optional model name.",
+          "format": "string"
         }
       ]
     },
@@ -109,6 +145,11 @@
           "format": "string"
         },
         {
+          "name": "CLAIX_DB_PORT",
+          "description": "Database port. Defaults: 5432, 3306, or 1433.",
+          "format": "string"
+        },
+        {
           "name": "CLAIX_DB_NAME",
           "description": "Database name.",
           "format": "string"
@@ -138,6 +179,42 @@
           "name": "CLAIX_DB_SSL",
           "description": "disable (local only), require, or verify-full. SQL Server cannot use disable.",
           "format": "string"
+        },
+        {
+          "name": "CLAIX_DB_PASSWORD_FILE",
+          "description": "Path to a file (for example a Docker secret) holding the database password. Wins over CLAIX_DB_PASSWORD.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_TENANT_VARS",
+          "description": "JSON map of tenant variables bound into claix/tenant.yaml for stdio (for example {\"tenant\":\"acme\"}). Over HTTP use the x-claix-tenant-vars header.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_TENANT_CONF",
+          "description": "JSON tenant scope document for stdio when there is no claix/tenant.yaml.",
+          "format": "string"
+        },
+        {
+          "name": "CLAIX_ACTOR_ID",
+          "description": "Actor id for recent_actions scope=actor and approvals, for stdio.",
+          "format": "string"
+        },
+        {
+          "name": "USER_LLM_KEY",
+          "description": "Optional model key (bring your own). Only for open questions, reasoned answers, guard authoring and data maps; guard checks never use it.",
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "USER_LLM_BASE_URL",
+          "description": "Optional OpenAI-compatible endpoint, for example http://localhost:11434/v1.",
+          "format": "string"
+        },
+        {
+          "name": "USER_LLM_MODEL",
+          "description": "Optional model name.",
+          "format": "string"
         }
       ]
     }
@@ -157,3 +234,4 @@
     }
   ]
 }
+

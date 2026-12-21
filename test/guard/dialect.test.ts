@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { analyzeMysql, tokenize } from "../../src/guard/mysql.ts";
+import { analyzeMysql, countPlaceholders, tokenize } from "../../src/guard/mysql.ts";
 import { analyzeSqlite } from "../../src/guard/sqlite.ts";
 import { analyzeSqlServer } from "../../src/guard/sqlserver.ts";
 import { check, type StoredRule } from "../../src/guard/check.ts";
@@ -25,10 +25,26 @@ test("SQLite and MSSQL treat backslash as a literal inside strings", () => {
   assert.equal(mssql.some((tok) => tok.t === "word" && tok.up === "OR"), true);
 });
 
-test("MySQL treats backslash as an escape inside strings", () => {
-  const toks = tokenize("select 'abc\\' OR 1=1-- x'", "mysql");
-  assert.equal(toks.filter((tok) => tok.t === "str").length, 1);
-  assert.equal(toks.some((tok) => tok.t === "word" && tok.up === "OR"), false);
+test("MySQL denies a backslash inside strings: its meaning depends on sql_mode", () => {
+  assert.equal(denied(() => tokenize("select 'abc\\' OR 1=1-- x'", "mysql")), "ambiguous_sql");
+  assert.equal(denied(() => tokenize("select 'ope\\n'", "mysql")), "ambiguous_sql");
+  assert.equal(denied(() => tokenize("select \"50\\%\"", "mysql")), "ambiguous_sql");
+  assert.equal(denied(() => tokenize("select 'abc\\'", "sqlite")), "ok");
+});
+
+test("MySQL reads double quotes as a string, not an identifier", () => {
+  const toks = tokenize(`select "note" from t`, "mysql");
+  assert.equal(toks.some((tok) => tok.t === "str" && tok.v === "note"), true);
+  assert.equal(toks.some((tok) => tok.t === "qident"), false);
+});
+
+test("placeholder count must match the parameters sent", () => {
+  assert.equal(denied(() => analyzeMysql("update orders set amount = 1 where id = ?", [1, 2])), "parameter_count_mismatch");
+  assert.equal(denied(() => analyzeMysql("update orders set amount = 1 where id = ?", [1, 2], "sqlite")), "parameter_count_mismatch");
+  assert.equal(denied(() => analyzeMysql("update orders set amount = 1 where id = @p", [1, 2], "mssql")), "parameter_count_mismatch");
+  assert.equal(denied(() => analyzeSqlServer("update orders set amount = 1 where id = @p", [1, 2])), "parameter_count_mismatch");
+  assert.equal(denied(() => analyzeSqlite("update orders set amount = 1 where id = :id", [1, 2])), "parameter_count_mismatch");
+  assert.equal(countPlaceholders("update t set a = '?' /* ? */ where id = ?"), 1);
 });
 
 test("MySQL executable comments are denied", () => {
@@ -71,6 +87,27 @@ test("INSERT OR REPLACE without DELETE permission is denied", async () => {
     },
   });
   assert.equal(d.code, "replace_write_denied");
+});
+
+test("C6: SQL Server only lets harmless SET options through", () => {
+  for (const sql of ["set nocount on", "SET XACT_ABORT OFF;", "set lock_timeout 1000", "set deadlock_priority low", "set transaction isolation level snapshot"]) {
+    assert.equal(analyzeSqlServer(sql).kind, "session", sql);
+  }
+  for (const sql of [
+    "set quoted_identifier off",
+    "set ansi_nulls off",
+    "set dateformat dmy",
+    "set language us_english",
+    "set concat_null_yields_null off",
+    "set implicit_transactions on",
+    "set nocount on; delete from orders",
+    "set nocount on delete from orders",
+  ]) {
+    const a = analyzeSqlServer(sql);
+    assert.equal(a.kind, "lock", sql);
+  }
+  assert.equal(denied(() => analyzeSqlServer("set lock_timeout @p", [1, 2])), "parameter_count_mismatch");
+  assert.equal(denied(() => analyzeSqlServer("set nocount on", [1])), "parameter_count_mismatch");
 });
 
 test("SQL Server OUTPUT INTO is denied", () => {
