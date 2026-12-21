@@ -5,8 +5,8 @@ import { loadDataMap } from "./datamap/document.ts";
 import { DATA_MAP_MAX_BODY_BYTES, generateDataMap, parseDataMapRequest } from "./datamap/generate.ts";
 import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/author/handler.ts";
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
-import { applyRollback } from "./guard/rollback/apply.ts";
-import { parseActorId } from "./guard/tenant.ts";
+import { applyRollback, type ApplyOptions } from "./guard/rollback/apply.ts";
+import { parseActorId, resolveGuardTenant } from "./guard/tenant.ts";
 import { approvalView, type ApprovalStatus } from "./guard/approval.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readBodyLimited, readJsonObject } from "./http.ts";
@@ -185,7 +185,19 @@ export function createApp(ctx: CoreContext) {
   });
 
   app.post("/rollback/:id/apply", async (c) => {
-    const result = await applyRollback(ctx, c.req.param("id"));
+    // The operator may narrow the apply to one tenant or actor by sending the same
+    // headers the agent used on /check-sql; a record of another tenant or actor is refused.
+    const options: ApplyOptions = {};
+    const tenantHeaders = tenantFromHeaders((name) => c.req.header(name));
+    if (tenantHeaders.confPresent || tenantHeaders.varsPresent) {
+      const tenant = resolveGuardTenant(ctx.config.tenantTemplate, tenantHeaders, { requireTenant: ctx.env.requireTenant });
+      if (!tenant.ok) throw new HttpError(400, tenant.code, tenant.reason);
+      options.tenant = tenant.tenantKey;
+    }
+    const actor = parseActorId(c.req.header("x-claix-actor-id"));
+    if (actor === "invalid") throw new HttpError(400, "invalid_actor_id", "Header x-claix-actor-id is not a valid actor id.");
+    if (actor !== null) options.actor = actor;
+    const result = await applyRollback(ctx, c.req.param("id"), options);
     if (!result.ok) {
       return c.json({
         error: result.code,

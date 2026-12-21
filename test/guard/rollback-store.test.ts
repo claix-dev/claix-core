@@ -241,3 +241,20 @@ test("lookups treat LIKE metacharacters literally and prefixes can be disabled (
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("two captures in the same second that share the short id keep separate archives", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claix-rb-"));
+  try {
+    const base = { root, capturedAt: "2020-01-01T11:30:45.000Z", operation: "update", table: "public.orders", dialect: "postgres" as const };
+    const a = saveRollback({ ...base, decisionId: "abcd1234-0000-4000-8000-000000000001", artifact: { sql: "UPDATE a;", scope: "rows", rowCount: 1 } });
+    const b = saveRollback({ ...base, decisionId: "abcd1234-0000-4000-8000-000000000002", artifact: { sql: "UPDATE b;", scope: "rows", rowCount: 1 } });
+    assert.equal(a.id, b.id, "same short id");
+    assert.notEqual(a.relativePath, b.relativePath);
+    assert.equal(readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;");
+    assert.equal(readRollbackSql(root, findRollback(root, b.decisionId)!), "UPDATE b;");
+    assert.equal(removeRollback(root, b.decisionId), true);
+    assert.equal(readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;", "removing one keeps the other archive");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

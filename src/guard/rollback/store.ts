@@ -421,7 +421,8 @@ export function saveRollback(input: {
   const tablePart = sanitize((input.table ?? "unknown").replace(".", "_"));
   const op = sanitize(input.operation.toLowerCase());
   const id = shortId(input.decisionId);
-  const fileName = `${timeStamp(input.capturedAt)}_${op}_${tablePart}_${id}.sql.gz`;
+  // The full decision id keeps two captures in the same second from sharing a file.
+  const fileName = `${timeStamp(input.capturedAt)}_${op}_${tablePart}_${sanitize(input.decisionId)}.sql.gz`;
   const relativePath = path.join(day, fileName).split(path.sep).join("/");
   const absolute = archivePath(root, relativePath);
   if (!absolute) throw new Error("rollback archive path is not valid");

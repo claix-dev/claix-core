@@ -351,3 +351,19 @@ test("http rollback apply is blocked when allow_apply is false", async () => {
   assert.equal(applied.body.error, "rollback_apply_disabled");
   assert.equal(qty(file, 2), 7);
 });
+
+test("apply narrowed to an actor refuses a rollback captured for another actor", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-apply-"));
+  const file = path.join(dir, "app.sqlite");
+  seed(file);
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" }, undefined, { "x-claix-actor-id": "agent-a" });
+  assert.equal(written.body.executed, true, written.body.reason);
+  const other = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`, undefined, { "x-claix-actor-id": "agent-b" });
+  assert.equal(other.status, 403, JSON.stringify(other.body));
+  assert.equal(other.body.error, "rollback_actor_mismatch");
+  assert.equal(qty(file, 2), 7, "nothing was restored");
+  const own = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`, undefined, { "x-claix-actor-id": "agent-a" });
+  assert.equal(own.status, 200, JSON.stringify(own.body));
+  assert.equal(qty(file, 2), 20);
+});

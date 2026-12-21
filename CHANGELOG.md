@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Rollback archive file names carry the full decision id, so two captures in the same second that share a short id no longer share a file.
+- `POST /rollback/:id/apply` accepts the optional headers `x-claix-tenant-vars` / `x-claix-tenant-conf` and `x-claix-actor-id`; with them, a rollback captured for another tenant or actor is refused (`rollback_tenant_mismatch`, `rollback_actor_mismatch`).
+- The quickstart `docker-compose.yml` always builds the image from the checkout (`pull_policy: build`).
+
 ## 0.2.0
 
 - Guard denies inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers unless a rule sets `allow_cascade` or `allow_triggers`.

@@ -287,7 +287,7 @@ Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core
+    image: ghcr.io/claix-dev/claix-core:0.2.1
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}
