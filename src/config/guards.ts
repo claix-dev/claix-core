@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { StoredRule } from "../guard/check.ts";
 import { GUARD_OPERATIONS, rollbackSideEffectIssue, type GuardOperation, type PolicyRule, type RollbackScopeMode } from "../guard/policy.ts";
 import { resolveRuleConditionFields, TRUE_LIT } from "../guard/rule-fields.ts";
-import { ACTIONS, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
+import { ACTIONS, isDml, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
 import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
 
 export const MAX_RULES_PER_GUARD = 20;
@@ -20,6 +20,8 @@ export type GuardConfig = {
   /** Optional per-guard row cap; defaults come from rollback.yaml / built-in defaults. */
   rollbackMaxRows: number | null;
   rollbackScope: RollbackScopeMode;
+  /** When true, an allow verdict runs the approved DML in a write transaction. */
+  executeOnAllow: boolean;
   rules: StoredRule[];
 };
 
@@ -58,6 +60,8 @@ const guardSchema = z.object({
   rollback_enabled: z.boolean().optional(),
   rollback_max_rows: z.number().int().min(1).max(25_000).optional(),
   rollback_scope: z.enum(["strict", "rows_only"]).optional(),
+  /** Run the approved DML after allow. Default false. DML only. */
+  execute_on_allow: z.boolean().optional(),
   prompt: z.string().max(2000).optional(),
   needs_approval_prompt: z.string().max(2000).nullable().optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),
@@ -151,6 +155,14 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
     const rollbackEnabled = parsed.data.rollback ?? parsed.data.rollback_enabled ?? false;
     const rollbackMaxRows = parsed.data.rollback_max_rows ?? null;
     const rollbackScope: RollbackScopeMode = parsed.data.rollback_scope ?? "strict";
+    const executeOnAllow = parsed.data.execute_on_allow === true;
+    if (executeOnAllow && !isDml(parsed.data.operation)) {
+      issues.push({
+        file: doc.file,
+        message: "execute_on_allow: true is only valid on insert, update, or delete guards (execute_on_allow_unsupported_operation).",
+      });
+      continue;
+    }
     const rules: StoredRule[] = [];
     const ids = new Set<string>();
     let broken = false;
@@ -214,6 +226,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         // Placeholder 25_000 is the schema max; prepareRollback mins this with rollback.yaml max_rows.
         rollbackMaxRows: rollbackEnabled ? (rollbackMaxRows ?? 25_000) : undefined,
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
+        executeOnAllow: executeOnAllow || undefined,
         rule: storedRule,
       });
     });
@@ -231,6 +244,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       rollbackEnabled,
       rollbackMaxRows,
       rollbackScope,
+      executeOnAllow,
       rules,
     });
   }

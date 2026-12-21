@@ -25,6 +25,7 @@ Usage:
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
   claix rollback verify <id>
+  claix rollback apply <id> --yes
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -42,6 +43,7 @@ rollback:
   max_rows: 500
   retention_days: 7
   max_storage_mb: 100
+  # allow_apply: false
   # webhook:
   #   mode: local_and_push   # local | local_and_push | push_only
   #   url: https://hooks.example.com/claix-rollback
@@ -186,6 +188,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   claix rollback list [--table <name>] [--last <n>]
   claix rollback show <id>
   claix rollback verify <id> [--json]
+  claix rollback apply <id> --yes [--json]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -256,6 +259,33 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       return;
     }
     process.stdout.write(formatRollbackVerify(result));
+    return;
+  }
+  if (action === "apply") {
+    const args = parseArgs({
+      args: argv.slice(1),
+      options: { json: { type: "boolean" }, yes: { type: "boolean" } },
+      allowPositionals: true,
+    });
+    const id = args.positionals[0];
+    if (!id) fatal("missing id", ["usage: claix rollback apply <id> --yes [--json]"]);
+    if (!args.values.yes) fatal("confirmation required", ["re-run with --yes to apply the rollback"]);
+    const { env, config } = boot();
+    if (!env.db) fatal("database_not_configured", env.dbIssues);
+    const log = createLogger(env.logLevel);
+    const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
+    const ctx = createContext(env, config, tracer, log);
+    const { applyRollback } = await import("./guard/rollback/apply.ts");
+    const result = await applyRollback(ctx, id, { requireAllowApply: false });
+    if (!result.ok) {
+      if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
+      fatal(result.code, [result.message, ...(result.drifted ? [JSON.stringify(result.drifted)] : [])]);
+    }
+    if (args.values.json) {
+      process.stdout.write(JSON.stringify(result) + "\n");
+      return;
+    }
+    process.stdout.write(`applied ${result.decision_id} (${result.rows} row(s))\n`);
     return;
   }
   if (action === "rm") {

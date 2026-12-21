@@ -23,6 +23,11 @@ export type MysqlDial = {
 
 export type MysqlConnection = {
   query: (sql: string, params?: readonly unknown[]) => Promise<[Record<string, unknown>[]]>;
+  /** DML write. Returns affectedRows from the server result header. */
+  write: (sql: string, params?: readonly unknown[]) => Promise<number>;
+  beginTransaction: () => Promise<void>;
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
   destroy: () => void;
 };
 
@@ -157,6 +162,26 @@ export async function openMysql(dial: MysqlDial): Promise<MysqlConnection> {
       const flags = booleanColumns(fields as Field[] | undefined);
       if (flags.length > 0) rows.forEach((row) => applyBooleans(row, flags));
       return [rows];
+    },
+    async write(sql, params) {
+      const expanded = params && params.length > 0 ? expandPlaceholders(sql, params) : { sql, params: [] as unknown[] };
+      if (expanded.params.length === 0) {
+        const [result] = await conn.query(expanded.sql);
+        if (Array.isArray(result)) return result.length;
+        return Number((result as { affectedRows?: number }).affectedRows ?? 0);
+      }
+      const [result] = await conn.execute(expanded.sql, expanded.params.map(bindable) as never[]);
+      if (Array.isArray(result)) return result.length;
+      return Number((result as { affectedRows?: number }).affectedRows ?? 0);
+    },
+    async beginTransaction() {
+      await conn.beginTransaction();
+    },
+    async commit() {
+      await conn.commit();
+    },
+    async rollback() {
+      await conn.rollback();
     },
     destroy() {
       if (closed) return;

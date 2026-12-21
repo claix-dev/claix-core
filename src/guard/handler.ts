@@ -1,6 +1,7 @@
 // POST /check-sql: is this proposed statement (a write, DDL, grant or routine) allowed by the configured guards?
-// Deterministic. No model is called, even when USER_LLM_KEY is set. Claix never
-// executes the statement; it only reads the rows the statement would touch.
+// Deterministic. No model is called, even when USER_LLM_KEY is set. Preflight is
+// always READ ONLY. When a covering guard sets execute_on_allow, an allow verdict
+// then runs the approved DML in a separate write transaction.
 import { randomUUID } from "node:crypto";
 import { activeRules } from "../config/guards.ts";
 import type { CoreContext } from "../context.ts";
@@ -19,6 +20,8 @@ import {
 import { hashStatement, type ApprovalSnapshot } from "./approval.ts";
 import { stampArtifact } from "./rollback/meta.ts";
 import { dialectOf, explainDbError, withGuardSession } from "./session.ts";
+import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
+import { markRollbackExecution } from "./rollback/store.ts";
 import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
 
 const MAX_SQL_CHARS = 200_000;
@@ -56,6 +59,9 @@ export type CheckResponse = {
   table: string | null;
   affected_rows: number | null;
   expected_row_count?: number | null;
+  actual_row_count?: number | null;
+  executed: boolean;
+  affected_row_count?: number;
   violations: Decision["violations"];
   rules_checked: number;
   latency_ms: number;
@@ -108,6 +114,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       operation: "unknown",
       table: null,
       affected_rows: null,
+      executed: false,
       violations: [{ guard_id: null, guard_name: null, rule_id: null, rule_title: null, code: tenant.code, message: tenant.reason }],
       rules_checked: 0,
       latency_ms: Date.now() - started,
@@ -132,6 +139,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         operation: "unknown",
         table: null,
         affected_rows: null,
+        executed: false,
         violations: [{ guard_id: null, guard_name: null, rule_id: null, rule_title: null, code: "approval_unknown", message: reason }],
         rules_checked: 0,
         latency_ms: Date.now() - started,
@@ -336,6 +344,27 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     }
   }
 
+  let executed = false;
+  let affectedRowCount: number | undefined;
+  let actualRowCount: number | undefined;
+  if (result.allowed && target && executeOnAllowFor(rules, dialect, result.operation, result.table)) {
+    const outcome = await executeApprovedWrite(target, {
+      sql: request.sql,
+      params: request.params,
+      expected: result.rowCount ?? 0,
+      dialect,
+    });
+    if (outcome.ok) {
+      executed = true;
+      affectedRowCount = outcome.affected;
+      if (rollbackMeta?.stored) markRollbackExecution(rollbackRoot, decisionId, "executed");
+    } else {
+      actualRowCount = outcome.actual_row_count;
+      result = denyRollback(result, outcome.code, outcome.reason);
+      if (rollbackMeta?.stored) markRollbackExecution(rollbackRoot, decisionId, "not_applied");
+    }
+  }
+
   const latency = Date.now() - started;
   ctx.tracer.write({
     kind: "guard.check",
@@ -350,6 +379,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     tenant: tenant.tenantKey,
     actor: call.actorId ?? null,
     sums: result.actionSums,
+    executed,
+    ...(affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),
   }, decisionId);
   ctx.log.info("guard.decided", {
     allowed: result.allowed,
@@ -369,7 +400,10 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     operation: result.operation,
     table: result.table,
     affected_rows: result.rowCount,
-    ...(result.allowed ? { expected_row_count: result.rowCount ?? 0 } : {}),
+    ...(result.allowed || result.code === "execution_row_count_mismatch" ? { expected_row_count: result.rowCount ?? 0 } : {}),
+    ...(actualRowCount !== undefined ? { actual_row_count: actualRowCount } : {}),
+    executed,
+    ...(executed && affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),
     violations: result.violations,
     rules_checked: result.rulesChecked,
     latency_ms: latency,

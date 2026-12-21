@@ -18,6 +18,16 @@ export type TraceEvent =
     tenant?: string | null;
     actor?: string | null;
     sums?: Record<string, number>;
+    executed?: boolean;
+    affected_row_count?: number;
+  }
+  | {
+    kind: "rollback.apply";
+    decision_id: string;
+    id: string;
+    table: string;
+    rows: number;
+    status: "applied";
   }
   | {
     kind: "retrieve";

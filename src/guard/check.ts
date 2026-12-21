@@ -33,6 +33,8 @@ export type StoredRule = {
   /** Set when the guard has rollback enabled; absolute row cap before min with global defaults. */
   rollbackMaxRows?: number;
   rollbackScope?: "strict" | "rows_only";
+  /** When true, an allow verdict may execute the approved DML. */
+  executeOnAllow?: boolean;
 };
 
 export type Violation = {

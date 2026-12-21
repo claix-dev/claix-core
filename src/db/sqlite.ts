@@ -111,6 +111,43 @@ export function openSqliteFile(filePath: string): SqliteConnection {
   };
 }
 
+export type SqliteWriteConnection = {
+  exec: (sql: string) => void;
+  run: (sql: string, params?: unknown[]) => { changes: number };
+  destroy: () => void;
+};
+
+/** Writable SQLite handle used only by execute_on_allow and rollback apply. */
+export function openSqliteWriteFile(filePath: string): SqliteWriteConnection {
+  if (!isSqliteFile(filePath)) throw withCode(new Error("header"), "NOT_SQLITE");
+  const db = DatabaseSync(filePath, { timeout: 2_000 });
+  db.exec("PRAGMA busy_timeout = 2000");
+  let closed = false;
+  return {
+    exec(sql: string) {
+      db.exec(sql);
+    },
+    run(sql: string, params: unknown[] = []) {
+      const text = sql.trim().replace(/;+\s*$/u, "");
+      const result = db.prepare(text).run(...params.map(sqliteBind)) as { changes?: number | bigint };
+      return { changes: Number(result.changes ?? 0) };
+    },
+    destroy() {
+      if (closed) return;
+      closed = true;
+      try {
+        db.close();
+      } catch {
+        // The peer may already have closed it.
+      }
+    },
+  };
+}
+
 export function closeSqlite(conn: SqliteConnection | null) {
+  conn?.destroy();
+}
+
+export function closeSqliteWrite(conn: SqliteWriteConnection | null) {
   conn?.destroy();
 }

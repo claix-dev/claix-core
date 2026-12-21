@@ -3,6 +3,7 @@
 // the same JSON-RPC over stdio for clients that launch a local process.
 import type { CoreContext } from "./context.ts";
 import { checkSql, parseCheckRequest } from "./guard/handler.ts";
+import { applyRollback } from "./guard/rollback/apply.ts";
 import { errorBody, HttpError } from "./http.ts";
 import { findAgent, parseRetrieveRequest, retrieve, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
@@ -16,6 +17,7 @@ export type JsonRpcResponse = { jsonrpc: "2.0"; id: JsonRpcId; result?: unknown;
 
 const RETRIEVE_TOOL = "claix_retrieve_ask";
 const GUARD_TOOL = "claix_guard_check";
+const APPLY_TOOL = "claix_rollback_apply";
 
 function tools(ctx: CoreContext) {
   const agents = ctx.config.agents.filter((agent) => agent.active);
@@ -53,18 +55,38 @@ function tools(ctx: CoreContext) {
     {
       name: GUARD_TOOL,
       title: "Check a write before running it",
-      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. Run the statement only when allowed is true; when needs_approval is true, ask a person first. Claix never runs the statement.",
+      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. When a covering guard sets execute_on_allow, an allow verdict also runs the approved DML and returns executed: true. Otherwise run the statement only when allowed is true; when needs_approval is true, ask a person first.",
       inputSchema: {
         type: "object",
         properties: {
           sql: { type: "string", description: "The exact statement you intend to run." },
           params: { type: "array", description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
+          decision_id: { type: "string", description: "Redeem a previous needs_approval decision_id." },
         },
         required: ["sql"],
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: {
+        readOnlyHint: !ctx.config.guards.some((guard) => guard.enabled && guard.executeOnAllow),
+        openWorldHint: false,
+      },
     },
+    ...(ctx.config.rollback.allowApply
+      ? [{
+        name: APPLY_TOOL,
+        title: "Apply a stored rollback",
+        description: "Verify a stored DML rollback in a READ ONLY session, then apply the inverse SQL in a write transaction when the rows are ready_to_revert. Requires allow_apply: true in rollback.yaml. The Claix database role needs the inverse privileges (for example DELETE to undo an INSERT).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "Full decision_id, 8-character short id, or unique prefix." },
+          },
+          required: ["id"],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false, openWorldHint: false },
+      }]
+      : []),
   ];
 }
 
@@ -119,6 +141,14 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
         );
       }
       result = await checkSql(ctx, parseCheckRequest(input), { tenant: tenantHeaders }) as Record<string, unknown>;
+    } else if (name === APPLY_TOOL) {
+      if (!ctx.config.rollback.allowApply) {
+        throw new HttpError(403, "rollback_apply_disabled", "Rollback apply is disabled. Set allow_apply: true in claix/rollback.yaml.");
+      }
+      if (typeof input.id !== "string" || !input.id.trim()) throw new HttpError(400, "missing_id", "Send \"id\": the rollback decision_id, short id, or unique prefix.");
+      const applied = await applyRollback(ctx, input.id.trim());
+      if (!applied.ok) throw new HttpError(applied.status, applied.code, applied.message, applied.drifted ? { drifted: applied.drifted } : undefined);
+      result = applied as unknown as Record<string, unknown>;
     } else {
       return null;
     }
@@ -148,7 +178,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message, tenan
             protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "claix-core", title: "Claix Core", version: VERSION },
-            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
+            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. If the check returns executed: true, the write already ran. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
           },
         };
       }
@@ -158,7 +188,8 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message, tenan
         return { jsonrpc: "2.0", id, result: { tools: tools(ctx) } };
       case "tools/call": {
         const result = await callTool(ctx, params.name, params.arguments, tenantHeaders);
-        return result ? { jsonrpc: "2.0", id, result } : fail(-32602, `Unknown tool: ${String(params.name)}. Tools: ${RETRIEVE_TOOL}, ${GUARD_TOOL}.`);
+        const listed = tools(ctx).map((tool) => tool.name).join(", ");
+        return result ? { jsonrpc: "2.0", id, result } : fail(-32602, `Unknown tool: ${String(params.name)}. Tools: ${listed}.`);
       }
       default:
         return fail(-32601, `Method not found: ${message.method}.`);

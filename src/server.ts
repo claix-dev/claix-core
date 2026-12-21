@@ -5,6 +5,7 @@ import { loadDataMap } from "./datamap/document.ts";
 import { DATA_MAP_MAX_BODY_BYTES, generateDataMap, parseDataMapRequest } from "./datamap/generate.ts";
 import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/author/handler.ts";
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
+import { applyRollback } from "./guard/rollback/apply.ts";
 import { parseActorId } from "./guard/tenant.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readJsonObject } from "./http.ts";
@@ -107,7 +108,7 @@ export function createApp(ctx: CoreContext) {
         scope_mode: agent.scopeMode,
         scoped: agent.scopeMode === "static" ? agent.scope !== null : agent.scopeMode === "dynamic",
       })),
-      guards: ctx.config.guards.map((guard) => ({ name: guard.name, operation: guard.operation, enabled: guard.enabled, rules: guard.rules.length })),
+      guards: ctx.config.guards.map((guard) => ({ name: guard.name, operation: guard.operation, enabled: guard.enabled, rules: guard.rules.length, execute_on_allow: guard.executeOnAllow })),
       data_map: dataMapStatus(ctx.config.dir),
     },
     traces: ctx.env.traces,
@@ -122,6 +123,18 @@ export function createApp(ctx: CoreContext) {
       tenant: tenantFromHeaders((name) => c.req.header(name)),
       actorId: actor,
     }));
+  });
+
+  app.post("/rollback/:id/apply", async (c) => {
+    const result = await applyRollback(ctx, c.req.param("id"));
+    if (!result.ok) {
+      return c.json({
+        error: result.code,
+        message: result.message,
+        ...(result.drifted ? { drifted: result.drifted } : {}),
+      }, result.status as 400);
+    }
+    return c.json(result);
   });
 
   app.post("/retrieve/:agent", async (c) => {

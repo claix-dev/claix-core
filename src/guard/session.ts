@@ -279,7 +279,7 @@ function sqlLiteral(value: unknown, national: boolean): string {
 }
 
 /** Replaces ? outside quotes. The SQL Server and SQLite clients do not bind parameters. */
-function inlineParams(sql: string, params: unknown[], national: boolean): string {
+export function inlineParams(sql: string, params: unknown[], national: boolean): string {
   let index = 0;
   let out = "";
   let quote: "'" | '"' | null = null;

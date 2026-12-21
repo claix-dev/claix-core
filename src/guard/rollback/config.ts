@@ -15,6 +15,7 @@ export const DEFAULT_ROLLBACK: RollbackDefaults = {
   retentionDays: 7,
   maxStorageMb: 100,
   webhook: { ...DEFAULT_WEBHOOK },
+  allowApply: false,
 };
 
 const webhookSchema = z.object({
@@ -31,6 +32,7 @@ const schema = z.object({
   retention_days: z.number().int().min(1).max(365).optional(),
   max_storage_mb: z.number().int().min(1).max(100_000).optional(),
   webhook: webhookSchema.optional(),
+  allow_apply: z.boolean().optional(),
 }).strict();
 
 function loadWebhook(raw: z.infer<typeof webhookSchema> | undefined, file: string, issues: ConfigIssue[]): RollbackWebhookConfig {
@@ -60,7 +62,7 @@ function loadWebhook(raw: z.infer<typeof webhookSchema> | undefined, file: strin
 /** Optional claix/rollback.yaml. Missing file keeps the built-in defaults. */
 export function loadRollbackDefaults(configDir: string, issues: ConfigIssue[]): RollbackDefaults {
   const doc = readRootDocument(configDir, "rollback", issues);
-  if (!doc) return { ...DEFAULT_ROLLBACK, webhook: { ...DEFAULT_WEBHOOK } };
+  if (!doc) return { ...DEFAULT_ROLLBACK, webhook: { ...DEFAULT_WEBHOOK }, allowApply: false };
   const body = isRecord(doc.data) && isRecord(doc.data.rollback) ? doc.data.rollback : doc.data;
   const parsed = schema.safeParse(body);
   if (!parsed.success) {
@@ -68,7 +70,7 @@ export function loadRollbackDefaults(configDir: string, issues: ConfigIssue[]): 
       file: doc.file,
       message: parsed.error.issues.slice(0, 4).map((item) => `${item.path.join(".") || "document"}: ${item.message}`).join("; "),
     });
-    return { ...DEFAULT_ROLLBACK, webhook: { ...DEFAULT_WEBHOOK } };
+    return { ...DEFAULT_ROLLBACK, webhook: { ...DEFAULT_WEBHOOK }, allowApply: false };
   }
   return {
     enabled: parsed.data.enabled ?? DEFAULT_ROLLBACK.enabled,
@@ -77,5 +79,6 @@ export function loadRollbackDefaults(configDir: string, issues: ConfigIssue[]): 
     retentionDays: parsed.data.retention_days ?? DEFAULT_ROLLBACK.retentionDays,
     maxStorageMb: parsed.data.max_storage_mb ?? DEFAULT_ROLLBACK.maxStorageMb,
     webhook: loadWebhook(parsed.data.webhook, doc.file, issues),
+    allowApply: parsed.data.allow_apply === true,
   };
 }

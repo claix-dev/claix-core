@@ -35,6 +35,8 @@ export type RollbackDefaults = {
   retentionDays: number;
   maxStorageMb: number;
   webhook: RollbackWebhookConfig;
+  /** When true, HTTP/MCP may apply a stored rollback. CLI still requires --yes. */
+  allowApply: boolean;
 };
 
 export { DEFAULT_WEBHOOK };
@@ -57,6 +59,8 @@ export type RollbackRecord = {
   tenant: string | null;
   actor: string | null;
   probes: RollbackVerifyPlan | null;
+  appliedAt: string | null;
+  executionStatus: string | null;
 };
 
 export class AmbiguousRollbackId extends Error {
@@ -83,7 +87,10 @@ create table if not exists rollbacks (
   pks_hash text,
   tenant text,
   actor text,
-  probes_json text
+  probes_json text,
+  applied_at text,
+  execution_status text,
+  applying_at text
 );
 create index if not exists rollbacks_created_at on rollbacks (created_at);
 create index if not exists rollbacks_table on rollbacks (table_name);
@@ -129,6 +136,30 @@ function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
   return db.prepare("pragma table_info(rollbacks)").all() as { name: string; pk: number }[];
 }
 
+function ensureApplyColumns(db: DatabaseSync) {
+  const names = new Set(tableColumns(db).map((column) => column.name));
+  if (names.size === 0) return;
+  if (!names.has("applied_at")) db.exec("alter table rollbacks add column applied_at text");
+  if (!names.has("execution_status")) db.exec("alter table rollbacks add column execution_status text");
+  if (!names.has("applying_at")) db.exec("alter table rollbacks add column applying_at text");
+}
+
+const APPLYING_STALE_MS = 60_000;
+
+function staleApplyingBefore(): string {
+  return new Date(Date.now() - APPLYING_STALE_MS).toISOString();
+}
+
+function recoverStaleApplying(db: DatabaseSync) {
+  db.prepare(`
+    update rollbacks
+    set execution_status = 'executed', applying_at = null
+    where execution_status = 'applying'
+      and applied_at is null
+      and (applying_at is null or applying_at <= ?)
+  `).run(staleApplyingBefore());
+}
+
 function migrateIndex(db: DatabaseSync) {
   const columns = tableColumns(db);
   if (columns.length === 0) {
@@ -139,6 +170,7 @@ function migrateIndex(db: DatabaseSync) {
   const decisionPk = columns.some((column) => column.name === "decision_id" && Number(column.pk) === 1);
   if (decisionPk && names.has("probes_json") && names.has("statement_hash")) {
     db.exec(SCHEMA);
+    ensureApplyColumns(db);
     return;
   }
   db.exec(`
@@ -159,7 +191,10 @@ function migrateIndex(db: DatabaseSync) {
       pks_hash text,
       tenant text,
       actor text,
-      probes_json text
+      probes_json text,
+      applied_at text,
+      execution_status text,
+      applying_at text
     );
   `);
   const short = names.has("id") ? "id" : "substr(replace(decision_id, '-', ''), 1, 8)";
@@ -175,6 +210,7 @@ function migrateIndex(db: DatabaseSync) {
     alter table rollbacks_v2 rename to rollbacks;
   `);
   db.exec(SCHEMA);
+  ensureApplyColumns(db);
 }
 
 function openIndex(root: string): DatabaseSync {
@@ -186,7 +222,9 @@ function openIndex(root: string): DatabaseSync {
   } catch {
     // Windows ignores POSIX modes.
   }
+  db.exec("PRAGMA busy_timeout = 5000");
   migrateIndex(db);
+  recoverStaleApplying(db);
   return db;
 }
 
@@ -238,6 +276,8 @@ function rowOf(raw: Record<string, unknown>): RollbackRecord {
     tenant: raw.tenant == null ? null : String(raw.tenant),
     actor: raw.actor == null ? null : String(raw.actor),
     probes: parseProbes(raw.probes_json),
+    appliedAt: raw.applied_at == null ? null : String(raw.applied_at),
+    executionStatus: raw.execution_status == null ? null : String(raw.execution_status),
   };
 }
 
@@ -292,6 +332,8 @@ export function saveRollback(input: {
     tenant: input.tenant ?? null,
     actor: input.actor ?? null,
     probes: input.artifact.probes ?? null,
+    appliedAt: null,
+    executionStatus: null,
   };
 
   let db: DatabaseSync | undefined;
@@ -389,6 +431,63 @@ export function findRollback(root: string, idOrDecision: string): RollbackRecord
     if (prefix.length === 0) return null;
     if (prefix.length > 1) throw new AmbiguousRollbackId(idOrDecision, prefix.map((row) => String(row.decision_id)));
     return rowOf(prefix[0]);
+  } finally {
+    db.close();
+  }
+}
+
+/** Atomically marks a rollback as applying. Returns false when it was already applied. */
+export function claimRollbackApply(root: string, decisionId: string): boolean {
+  const db = openIndex(root);
+  try {
+    const now = new Date().toISOString();
+    const result = db.prepare(`
+      update rollbacks
+      set execution_status = 'applying', applying_at = ?
+      where decision_id = ? and applied_at is null
+        and (
+          ifnull(execution_status, '') != 'applying'
+          or applying_at is null
+          or applying_at <= ?
+        )
+    `).run(now, decisionId, staleApplyingBefore()) as { changes?: number };
+    return Number(result.changes ?? 0) === 1;
+  } finally {
+    db.close();
+  }
+}
+
+export function unclaimRollbackApply(root: string, decisionId: string) {
+  const db = openIndex(root);
+  try {
+    db.prepare(`
+      update rollbacks
+      set applied_at = null, execution_status = 'executed', applying_at = null
+      where decision_id = ? and execution_status = 'applying'
+    `).run(decisionId);
+  } finally {
+    db.close();
+  }
+}
+
+export function markRollbackApplied(root: string, decisionId: string, appliedAt: string) {
+  const db = openIndex(root);
+  try {
+    db.prepare(`
+      update rollbacks
+      set applied_at = ?, execution_status = 'applied', applying_at = null
+      where decision_id = ?
+    `).run(appliedAt, decisionId);
+  } finally {
+    db.close();
+  }
+}
+
+export function markRollbackExecution(root: string, decisionId: string, status: "executed" | "not_applied") {
+  if (!existsSync(path.join(root, "index.sqlite"))) return;
+  const db = openIndex(root);
+  try {
+    db.prepare(`update rollbacks set execution_status = ? where decision_id = ?`).run(status, decisionId);
   } finally {
     db.close();
   }
@@ -502,7 +601,7 @@ export function maybeAutoPrune(root: string, defaults: Pick<RollbackDefaults, "r
 
 export function formatRollbackTable(records: RollbackRecord[]): string {
   if (records.length === 0) return "(no rollbacks)";
-  const header = ["ID", "TIME", "OP", "TABLE", "SCOPE", "ROWS", "SIZE"];
+  const header = ["ID", "TIME", "OP", "TABLE", "SCOPE", "ROWS", "SIZE", "STATE"];
   const rows = records.map((r) => [
     r.id,
     r.createdAt.replace("T", " ").replace(/\.\d+Z$/, "Z"),
@@ -511,6 +610,7 @@ export function formatRollbackTable(records: RollbackRecord[]): string {
     r.scope,
     String(r.rowCount),
     r.bytes < 1024 ? `${r.bytes} B` : `${(r.bytes / 1024).toFixed(1)} KB`,
+    r.appliedAt ? "applied" : (r.executionStatus ?? "captured"),
   ]);
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
   const line = (cols: string[]) => cols.map((c, i) => c.padEnd(widths[i])).join("  ");

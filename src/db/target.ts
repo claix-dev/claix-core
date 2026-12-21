@@ -207,3 +207,161 @@ export async function withSqlite<T>(target: Target, work: (conn: SqliteConnectio
     sqlite.closeSqlite(conn);
   }
 }
+
+const WRITE_LOCK_TIMEOUT_MS = 2_000;
+const WRITE_STATEMENT_TIMEOUT_MS = 5_000;
+const WRITE_BUDGET_MS = 15_000;
+const WRITE_POOL_MAX = 4;
+
+export type PgWrite = (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; count: number }>;
+
+type PgClient = {
+  unsafe: (sql: string, params?: unknown[]) => Promise<unknown> & { simple?: () => Promise<unknown> };
+  begin: <T>(work: (tx: PgClient) => Promise<T>) => Promise<T>;
+  end: (options?: { timeout?: number }) => Promise<void>;
+};
+
+const postgresWritePools = new Map<string, PgClient>();
+
+function postgresOptions(target: Target, address: string, application: string, max: number, idleTimeout: number) {
+  const settings = target.settings;
+  if (settings.engine !== "postgres") fail("host_not_allowed");
+  return {
+    host: address,
+    port: settings.port,
+    database: settings.database,
+    username: settings.user,
+    password: settings.password,
+    ssl: pgSsl(settings),
+    prepare: false,
+    fetch_types: false,
+    max,
+    connect_timeout: CONNECT_TIMEOUT_S,
+    idle_timeout: idleTimeout,
+    max_lifetime: 60 * 30,
+    connection: { application_name: application },
+    onnotice: () => {},
+  };
+}
+
+async function postgresWritePool(target: Target): Promise<PgClient> {
+  if (target.settings.engine !== "postgres") fail("host_not_allowed");
+  const address = await resolveAddress(target);
+  const settings = target.settings;
+  if (settings.engine !== "postgres") fail("host_not_allowed");
+  const key = [address, settings.port, settings.database, settings.user, settings.ssl, settings.password ?? ""].join("\0");
+  const existing = postgresWritePools.get(key);
+  if (existing) return existing;
+  const postgres = (await import("postgres")).default;
+  const pool = postgres(postgresOptions(target, address, "claix-guard-write", WRITE_POOL_MAX, 5)) as unknown as PgClient;
+  postgresWritePools.set(key, pool);
+  return pool;
+}
+
+function pgResult(result: unknown): { rows: Record<string, unknown>[]; count: number } {
+  const rows = Array.isArray(result) ? result as Record<string, unknown>[] : [];
+  const count = Number((result as { count?: number } | undefined)?.count ?? rows.length ?? 0);
+  return { rows: [...rows], count };
+}
+
+/** Reused PostgreSQL pool. `begin` pins one connection for SET LOCAL + DML and rolls back on throw. */
+export async function withPostgresWrite<T>(target: Target, work: (run: PgWrite) => Promise<T>): Promise<T> {
+  const pool = await postgresWritePool(target);
+  return await withBudget(pool.begin(async (tx) => work(async (sql, params = []) => pgResult(await tx.unsafe(sql, params)))), WRITE_BUDGET_MS);
+}
+
+/** Dedicated simple-protocol connection for a stored multi-statement rollback script. */
+export async function withPostgresApply<T>(target: Target, work: (client: { unsafe: (sql: string) => Promise<unknown> }) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "postgres") fail("host_not_allowed");
+  const address = await resolveAddress(target);
+  const postgres = (await import("postgres")).default;
+  const client = postgres(postgresOptions(target, address, "claix-guard-apply", 1, 1)) as unknown as PgClient;
+  try {
+    return await withBudget(work({
+      unsafe: (sql) => {
+        const query = client.unsafe(sql) as Promise<unknown> & { simple: () => Promise<unknown> };
+        return query.simple();
+      },
+    }), WRITE_BUDGET_MS);
+  } catch (error) {
+    await client.unsafe("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    await client.end({ timeout: 1 }).catch(() => {});
+  }
+}
+
+/** Dedicated MySQL/MariaDB connection for writes. multipleStatements stays off. */
+export async function withMysqlWrite<T>(target: Target, work: (conn: MysqlConnection) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "mysql" && target.settings.engine !== "mariadb") fail("host_not_allowed");
+  const address = await resolveAddress(target);
+  const settings = target.settings;
+  let conn: MysqlConnection | null = null;
+  try {
+    return await withBudget((async () => {
+      const mysql = await import("./mysql.ts");
+      conn = await mysql.openMysql({
+        host: settings.host,
+        address,
+        port: settings.port,
+        database: settings.database,
+        username: settings.user,
+        password: settings.password,
+        ssl: settings.ssl,
+        ca: settings.ca,
+      });
+      await mysql.limitStatementTime(conn, WRITE_STATEMENT_TIMEOUT_MS);
+      await conn.query(`set session innodb_lock_wait_timeout = ${Math.trunc(WRITE_LOCK_TIMEOUT_MS / 1000)}`);
+      return await work(conn);
+    })(), WRITE_BUDGET_MS);
+  } finally {
+    if (conn) (await import("./mysql.ts")).closeMysql(conn);
+  }
+}
+
+/** Dedicated SQL Server session without read-only intent. */
+export async function withSqlServerWrite<T>(target: Target, work: (conn: SqlServerConnection) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "sqlserver") fail("host_not_allowed");
+  const address = await resolveAddress(target);
+  const settings = target.settings;
+  if (settings.ssl === "disable") fail("ssl_required");
+  const ssl = settings.ssl === "verify-full" ? "verify-full" : "require";
+  let conn: SqlServerConnection | null = null;
+  try {
+    return await withBudget((async () => {
+      const sqlserver = await import("./sqlserver.ts");
+      conn = await sqlserver.openSqlServer({
+        host: settings.host,
+        address,
+        port: settings.port,
+        database: settings.database,
+        username: settings.user,
+        password: settings.password,
+        ssl,
+        ca: settings.ca,
+        readOnlyIntent: false,
+        resolveHost: (host) => resolveAddress({ ...target, settings: { ...settings, host } }),
+      });
+      await conn.query(`SET LOCK_TIMEOUT ${WRITE_LOCK_TIMEOUT_MS}`);
+      return await work(conn);
+    })(), WRITE_BUDGET_MS);
+  } catch (error) {
+    const mapped = sqlServerCode(error);
+    if (mapped) fail(mapped);
+    throw error;
+  } finally {
+    if (conn) (await import("./sqlserver.ts")).closeSqlServer(conn);
+  }
+}
+
+/** Writable SQLite handle. Retrieve, preflight and verify keep using withSqlite. */
+export async function withSqliteWrite<T>(target: Target, work: (conn: import("./sqlite.ts").SqliteWriteConnection) => Promise<T>): Promise<T> {
+  if (target.settings.engine !== "sqlite") fail("host_not_allowed");
+  const sqlite = await import("./sqlite.ts");
+  const conn = sqlite.openSqliteWriteFile(target.settings.path);
+  try {
+    return await work(conn);
+  } finally {
+    sqlite.closeSqliteWrite(conn);
+  }
+}

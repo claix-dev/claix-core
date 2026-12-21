@@ -51,6 +51,7 @@ for (const [name, sql, expect, params] of cases) {
     const got = rule ? `${res.body.code}:${rule}` : res.body.code;
     assert.equal(got, expect, res.body.reason);
     assert.equal(res.body.needs_approval, expect.startsWith("needs_approval"));
+    assert.equal(res.body.executed, false);
   });
 }
 

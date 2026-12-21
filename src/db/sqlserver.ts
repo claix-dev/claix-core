@@ -30,10 +30,14 @@ export type SqlServerDial = {
   ssl: "require" | "verify-full";
   ca: string | null;
   resolveHost: (host: string) => Promise<string>;
+  /** Default true. Write sessions pass false so LOGIN7 is not read-only intent. */
+  readOnlyIntent?: boolean;
 };
 
 export type SqlServerConnection = {
   query: (sql: string) => Promise<[Record<string, unknown>[]]>;
+  write: (sql: string) => Promise<number>;
+  exec: (sql: string) => Promise<void>;
   destroy: () => void;
 };
 
@@ -234,6 +238,7 @@ async function handshake(dial: SqlServerDial, host: string, address: string, por
       password: dial.password,
       server: host,
       database: dial.database,
+      readOnlyIntent: dial.readOnlyIntent !== false,
     }));
     const logged = await readMessage(secure);
     const route = loginFailed(logged.payload);
@@ -259,6 +264,20 @@ async function readRows(conn: ByteConn, sql: string): Promise<Record<string, unk
   if (parsed.error) throw withCode(new Error(parsed.error.message.slice(0, 280)), `SQL_${parsed.error.number}`);
   if (parsed.doneError) throw withCode(new Error("batch"), "SQL_ERROR");
   return parsed.rows;
+}
+
+async function readBatch(conn: ByteConn, sql: string): Promise<{ rows: Record<string, unknown>[]; rowCount: number }> {
+  await send(conn, SQL_BATCH, buildSqlBatch(sql));
+  const message = await readMessage(conn);
+  let parsed;
+  try {
+    parsed = parseTokens(message.payload);
+  } catch (error) {
+    throw withCode(error, "PROTOCOL");
+  }
+  if (parsed.error) throw withCode(new Error(parsed.error.message.slice(0, 280)), `SQL_${parsed.error.number}`);
+  if (parsed.doneError) throw withCode(new Error("batch"), "SQL_ERROR");
+  return { rows: parsed.rows, rowCount: parsed.rowCount };
 }
 
 export async function openSqlServer(dial: SqlServerDial): Promise<SqlServerConnection> {
@@ -293,6 +312,10 @@ export async function openSqlServer(dial: SqlServerDial): Promise<SqlServerConne
     }
     return {
       query: async (sql: string) => [await readRows(conn, sql)],
+      write: async (sql: string) => (await readBatch(conn, sql)).rowCount,
+      exec: async (sql: string) => {
+        await readBatch(conn, sql);
+      },
       destroy: () => {
         try { conn.close(); } catch { /* The peer may already have closed it. */ }
       },

@@ -77,6 +77,21 @@ test("disabled guards may be empty, disabled rules are skipped", () => {
   assert.deepEqual(config.guards.find((guard) => guard.name === "partial")?.rules.map((rule) => rule.id), ["partial#1"]);
 });
 
+test("execute_on_allow is rejected on structural guards", () => {
+  const denied = configWith({
+    "guards/orders-drop.yaml": `
+operation: drop
+execute_on_allow: true
+rules:
+  - title: Drop orders
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.match(issuesOf(denied).join("\n"), /execute_on_allow_unsupported_operation/);
+});
+
 test("rollback plus cascade or triggers is rejected unless rollback_scope is rows_only", () => {
   const denied = configWith({
     "guards/orders-delete.yaml": `

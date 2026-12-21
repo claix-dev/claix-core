@@ -113,9 +113,11 @@ export type LoginInput = {
   password: string;
   server: string;
   database: string;
+  /** Default true: Guard and Retrieve log in with read-only intent. */
+  readOnlyIntent?: boolean;
 };
 
-/** LOGIN7 for SQL authentication, read-only intent, TDS 7.4, no feature extensions beyond the terminator. */
+/** LOGIN7 for SQL authentication, TDS 7.4, no feature extensions beyond the terminator. */
 export function buildLogin7(input: LoginInput): Uint8Array {
   const fixed = new Uint8Array(94);
   putU32le(fixed, 4, TDS_74);
@@ -127,7 +129,8 @@ export function buildLogin7(input: LoginInput): Uint8Array {
   // fatal if the requested database is missing, warn on language.
   fixed[24] = 0x10 | 0x20 | 0x40 | 0x80;
   fixed[25] = 0;
-  fixed[26] = 0x20;
+  // TypeFlags bit 5 is fReadOnlyIntent. Write sessions clear it.
+  fixed[26] = input.readOnlyIntent === false ? 0 : 0x20;
   fixed[27] = 0x08 | 0x10;
 
   const parts: Uint8Array[] = [];
@@ -212,6 +215,7 @@ export type ParsedTokens = {
   error: SqlError | null;
   doneError: boolean;
   route: SqlRoute | null;
+  rowCount: number;
 };
 
 type Col = {
@@ -460,6 +464,7 @@ export function parseTokens(payload: Uint8Array): ParsedTokens {
   let error: SqlError | null = null;
   let doneError = false;
   let route: SqlRoute | null = null;
+  let rowCount = 0;
 
   while (cur.rest() > 0) {
     const token = cur.u8();
@@ -482,7 +487,9 @@ export function parseTokens(payload: Uint8Array): ParsedTokens {
     if (token === 0xfd || token === 0xfe || token === 0xff) {
       const status = cur.u16();
       cur.u16();
-      cur.skip(8);
+      const low = cur.u32();
+      const high = cur.u32();
+      if ((status & 0x10) !== 0) rowCount = high === 0 ? low : Number((BigInt(high) << 32n) + BigInt(low));
       if ((status & 0x02) !== 0) doneError = true;
       continue;
     }
@@ -514,5 +521,5 @@ export function parseTokens(payload: Uint8Array): ParsedTokens {
     throw Object.assign(new Error("token"), { code: "PROTOCOL", token });
   }
 
-  return { rows, loginAck, error, doneError, route };
+  return { rows, loginAck, error, doneError, route, rowCount };
 }

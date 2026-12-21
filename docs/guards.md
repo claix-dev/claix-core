@@ -33,10 +33,11 @@ rules:
 | `row_count`, `batch`, `recent_actions` | Batch size and rate. `recent_actions` accepts optional `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. |
 | `allow_cascade`, `allow_triggers` | Opt in to inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers. Default is deny. |
 | `rollback`, `rollback_scope` | Guard-level. `rollback: true` captures reverse SQL on allow, including after a `needs_approval` redeem. `rollback_scope` is `strict` (default) or `rows_only`. `strict` rejects `allow_cascade` / `allow_triggers` on the same guard. |
+| `execute_on_allow` | Guard-level, DML only. Default `false`. When true, an `allow` verdict runs the approved INSERT/UPDATE/DELETE in a write transaction after rollback capture. The response then includes `executed: true` and `affected_row_count`. If the live row count differs, Core rolls back and returns `execution_row_count_mismatch`. A missing write privilege returns `db_permission_denied`. The stored rollback stays on disk and is marked `not_applied`. `needs_approval` still pauses; the write runs only after a successful redeem. |
 
 Unqualified tables resolve to `public` (Postgres), `dbo` (SQL Server), `main` (SQLite), or `CLAIX_DB_NAME` (MySQL/MariaDB). Set `CLAIX_DB_SCHEMA` to use another schema, such as `sales` or `app`. `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.
 
-SQL Server and SQLite use the same checker as PostgreSQL and MySQL. A permission for `delete` or `update` opens a read-only session, builds the rows the statement would change, and evaluates the rules. The write itself is never executed. On SQLite, `CLAIX_DB_SCHEMA` is the name in your YAML; the file is always queried as `main`.
+SQL Server and SQLite use the same checker as PostgreSQL and MySQL. A permission for `delete` or `update` opens a read-only session, builds the rows the statement would change, and evaluates the rules. The write itself runs only when a covering guard sets `execute_on_allow: true`. On SQLite, `CLAIX_DB_SCHEMA` is the name in your YAML; the file is always queried as `main`. Preflight and verify stay read-only; execution uses a separate write handle.
 
 ## Structural statements
 
@@ -86,9 +87,10 @@ Every action on every target must be covered. `TRUNCATE` on a table that has a `
 
 | `verdict` | Meaning |
 | --- | --- |
-| `allow` | A permission covers the statement. Your code may run it. |
-| `deny` | It does not. `code` is `not_permitted`, `no_guards`, `rule_denied`, or a parse/shape code. |
+| `allow` | A permission covers the statement. If `execute_on_allow` is off, your code may run it. If it is on, Core already ran it and `executed` is true. |
+| `deny` | It does not. `code` is `not_permitted`, `no_guards`, `rule_denied`, or a parse/shape code. After a failed `execute_on_allow`, `code` is `execution_row_count_mismatch`, `db_permission_denied`, or `execution_failed`. |
 | `needs_approval` | A permission covers it and asks for a person. `allowed` is false until that person acts. Re-check with the same `decision_id` before running it. If the affected rows changed, the verdict is `approval_state_drift`. |
-| `expected_row_count` | On `allow`, the row count the write must affect. Your executor can `ROLLBACK` when the live count differs. |
+| `expected_row_count` | On `allow`, the row count the write must affect. Core enforces it when `execute_on_allow` is on. Otherwise your executor can `ROLLBACK` when the live count differs. |
+| `executed` | True only when Core ran the approved DML. Client helpers must not run that statement again. |
 
-Claix does not execute the statement and does not approve it for you. The caller does. Tenant headers `x-claix-tenant-conf` / `x-claix-tenant-vars` (and optional `claix/tenant.yaml`) bind Guard DML to the same out-of-band tenant as Retrieve. `x-claix-actor-id` scopes `recent_actions` when a rule asks for `scope: actor`.
+Default remains preflight only: Core does not execute the statement and does not approve it for you. The caller does, unless a covering guard sets `execute_on_allow: true`. Rollback apply is a separate opt-in in `rollback.yaml` (`allow_apply`) and is documented in [configuration.md](configuration.md). Tenant headers `x-claix-tenant-conf` / `x-claix-tenant-vars` (and optional `claix/tenant.yaml`) bind Guard DML to the same out-of-band tenant as Retrieve. `x-claix-actor-id` scopes `recent_actions` when a rule asks for `scope: actor`.

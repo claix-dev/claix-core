@@ -45,6 +45,9 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
       const issues = guard.operation === "create" ? all.filter((issue) => !issue.code.startsWith("unknown_table:")) : all;
       const sideEffects = rollbackSideEffectIssue(guard.rollbackEnabled, guard.rollbackScope, stored.rule);
       if (sideEffects) issues.push({ path: "rollback_scope", code: sideEffects });
+      if (guard.executeOnAllow && guard.operation !== "insert" && guard.operation !== "update" && guard.operation !== "delete") {
+        issues.push({ path: "execute_on_allow", code: "execute_on_allow_unsupported_operation" });
+      }
       reports.push({ guard: guard.name, rule: stored.id, ok: issues.length === 0, issues: issues.map((issue) => `${issue.path}: ${issue.code}`) });
     }
   }
