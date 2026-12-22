@@ -28,6 +28,8 @@ Usage:
                           Audit the database role's real privileges against the routes, guards and rollback settings
   claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
                           Run declarative Retrieve and Guard policy tests (no model calls)
+  claix demo [--keep <dir>] [--force] [--serve] [--port <number>] [--mcp] [--json]
+                          Zero-config SQLite sandbox that runs Retrieve, Guard and Rollback live
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
   claix rollback verify <id>
@@ -733,6 +735,10 @@ async function main(argv: string[]) {
   if (command === "help" || command === "--help" || command === "-h") return void process.stdout.write(HELP + "\n");
   if (command === "version" || command === "--version" || command === "-v") return void process.stdout.write(VERSION + "\n");
   if (command === "init") return init(cwd, argv.slice(1));
+  if (command === "demo") {
+    const { demoCommand } = await import("./demo/run.ts");
+    return await demoCommand(argv.slice(1));
+  }
   loadDotEnv(cwd);
   if (command === "serve") return start();
   if (command === "mcp") {

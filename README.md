@@ -31,6 +31,16 @@ Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.cl
 
 ## 60 seconds
 
+Try the live sandbox first. It needs Node 22.13+, no Docker and no model key:
+
+```sh
+npx @claix-dev/core demo
+```
+
+`claix demo` builds a temporary SQLite project and runs Retrieve, Guard, `execute_on_allow` and Rollback against the real engines. `--keep <dir>` leaves the project so you can run `claix validate`, `claix doctor` and `claix test`. `--serve` and `--mcp` keep that workspace on HTTP or MCP stdio.
+
+Or start the Docker quickstart:
+
 ```sh
 git clone https://github.com/claix-dev/claix-core && cd claix-core
 docker compose up -d --build --wait
@@ -90,7 +100,7 @@ curl -s localhost:8787/retrieve/acme-portal \
 { "rows": [] }
 ```
 
-Without Docker: `npx -y @claix-dev/core` gives the CLI (`init`, `serve`, `mcp`, `validate`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
+Without Docker: `npx -y @claix-dev/core` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
 
 ## Architecture
 
@@ -314,7 +324,7 @@ For a host-visible rollback tree instead of a named volume:
       - claix-data:/data
 ```
 
-`claix init --introspect` drafts routes, guards and `rollback.yaml` from the live catalog. `claix validate` checks every guard and route against that catalog before an agent arrives. `claix doctor [--json] [--strict]` audits the connected role's real privileges against those policies. `claix test` runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml` with no model calls.
+`claix demo` is the zero-config sandbox: a real SQLite project, four live scenes, and optional `--keep`, `--serve` or `--mcp`. `claix init --introspect` drafts routes, guards and `rollback.yaml` from the live catalog. `claix validate` checks every guard and route against that catalog before an agent arrives. `claix doctor [--json] [--strict]` audits the connected role's real privileges against those policies. `claix test` runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml` with no model calls.
 
 Apache-2.0.
 

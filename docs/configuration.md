@@ -29,6 +29,8 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 Use a read-only database role unless a guard sets `execute_on_allow: true` or `rollback.yaml` sets `allow_apply: true`. In those cases `claix_agent` needs the matching `INSERT` / `UPDATE` / `DELETE` privileges, plus the inverse privileges for apply (for example `DELETE` to undo an `INSERT`). MySQL and MariaDB apply runs the stored CAS `INSERT` / `UPDATE` / `DELETE` in one transaction and does not need `CREATE ROUTINE` or `ALTER ROUTINE`. Capture on those engines still needs `PROCESS` and `TRIGGER` so rollback can read InnoDB metadata. Preflight stays READ ONLY. SQL Server and SQLite go through the same row checker as PostgreSQL and MySQL. SQL Server needs TLS. SQLite is `CLAIX_DB_PATH` to a file on this machine. `CLAIX_DB_SCHEMA` chooses the schema name in guards and routes.
 
 ```text
+claix demo [--keep <dir>] [--force] [--serve] [--port <n>] [--mcp] [--json]
+                          zero-config SQLite sandbox: Retrieve, Guard, execute_on_allow, Rollback
 claix init              .env and a claix/ skeleton
 claix init --introspect  draft routes, guards and rollback.yaml from the live catalog
 claix serve             HTTP server (the CLI default; the image default is mcp)
@@ -129,3 +131,9 @@ By default each suite opens its own SQLite `:memory:` database, attaches any pol
 Open Retrieve cases send `sql` (tables qualified as `schema.table`, `database.table` or `main.table`). Fixed routes send `variables`. Dynamic agents send `tenant` as `tenant_vars`. On a live database, Guard placeholders follow the dialect: `$1` on PostgreSQL, `?` on MySQL and SQLite, `@name` on SQL Server.
 
 `--json` prints one `PolicyTestReport`. Exit code `0` means `ok: true`. Missing tests fail with `no_test_files_found` unless `--pass-with-no-tests` is set. The portable engine in `src/policy-test/` takes loaded policies, parsed suites and a session host, so Claix Cloud can run Saved Policy Tests unchanged.
+
+## `claix demo`
+
+`claix demo` needs no `.env`, no Docker and no model key. It creates `os.tmpdir()/claix-demo-<random>` (or `--keep <dir>`), seeds `demo.sqlite` in WAL mode, and writes a complete `claix/` project: a tenant-scoped `orders` route that omits `customer_email`, Guard rules that allow one pending update and deny paid or mass writes, `rollback.yaml` with `allow_apply: true`, and `claix/tests/orders.test.yaml`.
+
+The command then runs four live scenes against the real engines: Retrieve isolation, Guard deny in READ ONLY, `execute_on_allow` with rollback capture, and Rollback verify/apply including human drift. `--keep <dir>` refuses a non-empty directory unless `--force` is set. Without `--keep`, the temporary directory is removed when the command ends. `--serve` starts the same HTTP server as `claix serve` (`--port 0` picks a free port). `--mcp` starts the same stdio MCP server as `claix mcp` and writes no banners to stdout. `--json` prints one `DemoReport` and cannot be combined with `--serve` or `--mcp`.
