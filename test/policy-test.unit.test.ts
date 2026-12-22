@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "../src/config/index.ts";
 import { runPolicyTests } from "../src/policy-test/engine.ts";
 import { parsePolicyTestYaml, PolicyTestSchemaError } from "../src/policy-test/schema.ts";
-import { createPolicyTestHost } from "../src/policy-test-run.ts";
+import { createPolicyTestHost, PlaceholderRewriteError, rewritePgPlaceholders } from "../src/policy-test-run.ts";
 
 const KEY = "policy-test-key-012345";
 
@@ -134,6 +134,60 @@ INSERT INTO orders VALUES
   (3, 10, 'paid', 500, 'c@t10.com', 'tok_3'),
   (4, 20, 'pending', 25, 'd@t20.com', 'tok_4');
 `;
+
+test("Postgres $N placeholders remap params by appearance index and reject out-of-range indices", async () => {
+  const swapped = rewritePgPlaceholders("UPDATE orders SET status = $2 WHERE id = $1", [1, "cancelled"]);
+  assert.equal(swapped.sql, "UPDATE orders SET status = ? WHERE id = ?");
+  assert.deepEqual(swapped.params, ["cancelled", 1]);
+
+  const repeated = rewritePgPlaceholders("SELECT id FROM orders WHERE a = $1 OR b = $1", [10]);
+  assert.equal(repeated.sql, "SELECT id FROM orders WHERE a = ? OR b = ?");
+  assert.deepEqual(repeated.params, [10, 10]);
+
+  const literal = rewritePgPlaceholders("SELECT '$1' AS label, id FROM orders WHERE id = $1 -- $2", [7]);
+  assert.equal(literal.sql, "SELECT '$1' AS label, id FROM orders WHERE id = ? -- $2");
+  assert.deepEqual(literal.params, [7]);
+
+  const native = rewritePgPlaceholders("UPDATE orders SET status = ? WHERE id = ?", ["paid", 3]);
+  assert.equal(native.rewritten, false);
+  assert.deepEqual(native.params, ["paid", 3]);
+
+  assert.throws(
+    () => rewritePgPlaceholders("UPDATE orders SET status = $2 WHERE id = $1", ["only-one"]),
+    (error: unknown) => error instanceof PlaceholderRewriteError && error.code === "placeholder_out_of_range" && /\$2/.test(error.message),
+  );
+
+  const dir = writeProject();
+  const report = await runSuite(dir, `
+suite: postgres placeholders
+fixtures:
+  sql: |
+${FIXTURES.split("\n").map((line) => `    ${line}`).join("\n")}
+cases:
+  - name: $2 before $1 binds by index not appearance
+    kind: guard
+    sql: UPDATE orders SET amount = $2 WHERE id = $1
+    params: [1, 41]
+    expect:
+      decision: allow
+      expected_row_count: 1
+  - name: repeated $1 expands the params array
+    kind: guard
+    sql: UPDATE orders SET amount = 41 WHERE id = $1 OR id = $1
+    params: [1]
+    expect:
+      decision: allow
+      expected_row_count: 1
+  - name: out of range $N is denied
+    kind: guard
+    sql: UPDATE orders SET amount = $2 WHERE id = $1
+    params: [1]
+    expect:
+      decision: deny
+      code: placeholder_out_of_range
+`);
+  assert.equal(report.ok, true, JSON.stringify(report, null, 2));
+});
 
 test("the portable policy-test core never imports node: or the filesystem", () => {
   const dir = path.resolve("src/policy-test");

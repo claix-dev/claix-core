@@ -213,9 +213,34 @@ function rewriteOutsideLiterals(sql: string, rewrite: (chunk: string) => string)
   return out;
 }
 
-/** Postgres `$1` placeholders become SQLite `?` outside strings and comments. */
-export function rewritePgPlaceholders(sql: string): string {
-  return rewriteOutsideLiterals(sql, (chunk) => chunk.replace(/\$[1-9][0-9]*/g, "?"));
+export class PlaceholderRewriteError extends Error {
+  readonly code = "placeholder_out_of_range";
+  constructor(message: string) {
+    super(message);
+    this.name = "PlaceholderRewriteError";
+  }
+}
+
+export type BoundPlaceholders = { sql: string; params: unknown[]; rewritten: boolean };
+
+/** Postgres `$N` placeholders become SQLite `?` outside strings and comments.
+ * `params` is remapped by appearance: `$2` before `$1` binds `params[1]` then `params[0]`,
+ * and a repeated `$1` duplicates `params[0]`. */
+export function rewritePgPlaceholders(sql: string, params: unknown[] = []): BoundPlaceholders {
+  const bound: unknown[] = [];
+  let rewritten = false;
+  const next = rewriteOutsideLiterals(sql, (chunk) => chunk.replace(/\$([1-9][0-9]*)/g, (_, digits: string) => {
+    rewritten = true;
+    const index = Number(digits) - 1;
+    if (index >= params.length) {
+      throw new PlaceholderRewriteError(
+        `Postgres placeholder $${digits} is out of range for ${params.length} parameter(s).`,
+      );
+    }
+    bound.push(params[index]);
+    return "?";
+  }));
+  return { sql: next, params: rewritten ? bound : params, rewritten };
 }
 
 function rewriteSchemaSql(sql: string, schemas: string[]): string {
@@ -466,13 +491,31 @@ async function evaluateGuardCase(
     });
   }
   const rules = rewriteRulesForMain(activeRules(config.guards), ephemeralSchemas);
-  const sql = dialect === "sqlite"
-    ? rewriteSchemaSql(rewritePgPlaceholders(testCase.sql), ephemeralSchemas)
-    : testCase.sql;
+  let sql = testCase.sql;
+  let params = testCase.params ?? [];
+  if (dialect === "sqlite") {
+    try {
+      const bound = rewritePgPlaceholders(testCase.sql, params);
+      sql = rewriteSchemaSql(bound.sql, ephemeralSchemas);
+      params = bound.params;
+    } catch (error) {
+      if (error instanceof PlaceholderRewriteError) {
+        return {
+          decision: "deny",
+          code: error.code,
+          reason: error.message,
+          expected_row_count: null,
+          would_execute: false,
+          rollback_capturable: false,
+        };
+      }
+      throw error;
+    }
+  }
   const result = await check({
     dialect,
     sql,
-    params: testCase.params ?? [],
+    params,
     rules,
     unmatched: "deny",
     sessionSchema,
