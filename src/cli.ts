@@ -22,6 +22,8 @@ Usage:
   claix serve             Start the HTTP server
   claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
   claix validate          Check config files, then every route and guard rule against the live database
+  claix doctor [--json] [--strict]
+                          Audit the database role's real privileges against the routes, guards and rollback settings
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
   claix rollback verify <id>
@@ -178,6 +180,58 @@ async function validate() {
   }
   const where = env.db.engine === "sqlite" ? env.db.path : `${env.db.host}/${env.db.database}`;
   process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${where}\n`);
+}
+
+async function doctor(argv: string[]) {
+  const json = argv.includes("--json");
+  const strict = argv.includes("--strict");
+  const unknown = argv.filter((arg) => arg !== "--json" && arg !== "--strict");
+  // Failures before a report exists still print a JSON document with --json, so CI can
+  // always parse stdout. Messages are masked: no password, no DSN, no raw driver text.
+  const { maskSecrets } = await import("./guard/session.ts");
+  const fail = (code: string, message: string, details: string[] = []): never => {
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+    const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
+      .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
+      .slice(0, 500);
+    if (json) {
+      process.stdout.write(`${JSON.stringify({
+        ok: false,
+        error: { code, message: clean(message), details: details.map(clean) },
+        connection: null,
+        summary: { errors: 1, warnings: 0, infos: 0, checked_routes: 0, checked_guards: 0 },
+        findings: [{ code, severity: "error", category: "connection", message: clean(message) }],
+        remediation_sql: [],
+      }, null, 2)}\n`);
+      process.exit(1);
+    }
+    fatal(message, details);
+  };
+  if (unknown.length) return fail("unknown_option", "unknown option", [`claix doctor takes --json and --strict, not ${unknown.join(" ")}.`]);
+  let env, config;
+  try {
+    env = readEnv();
+    config = loadConfig(env.configDir, defaultSchemaFor(env.db));
+  } catch (error) {
+    if (error instanceof EnvError) return fail("invalid_environment", "invalid environment", error.issues);
+    if (error instanceof ConfigError) return fail("invalid_config", "invalid config", error.issues.map((issue) => `${issue.file}: ${issue.message}`));
+    throw error;
+  }
+  if (!env.db) return fail("database_not_configured", "database not configured", env.dbIssues);
+  const { doctorPolicies } = await import("./doctor/policies.ts");
+  const { runDoctorOnTarget } = await import("./doctor/adapter.ts");
+  const { formatDoctorReport } = await import("./doctor/format.ts");
+  const { doctorExitCode } = await import("./doctor/engine.ts");
+  const { describeDbError } = await import("./guard/session.ts");
+  let report;
+  try {
+    report = await runDoctorOnTarget({ settings: env.db, policy: env.ssrf }, doctorPolicies(config), { strict });
+  } catch (error) {
+    const info = describeDbError(error);
+    return fail("connection_failed", `doctor could not inspect the database (${info.code}): ${info.message}`);
+  }
+  process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorReport(report));
+  process.exitCode = doctorExitCode(report, strict);
 }
 
 async function rollbackRootFromConfig() {
@@ -484,6 +538,7 @@ async function main(argv: string[]) {
     return startMcp();
   }
   if (command === "validate") return await validate();
+  if (command === "doctor") return await doctor(argv.slice(1));
   if (command === "rollback") return await rollbackCommand(cwd, argv.slice(1));
   if (command === "approvals") return await approvalsCommand(argv.slice(1));
   process.stderr.write(`Unknown command "${command}".\n\n${HELP}\n`);

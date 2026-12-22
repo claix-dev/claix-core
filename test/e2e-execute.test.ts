@@ -2,10 +2,11 @@
 // Runs only with CLAIX_E2E=1. Write cases also need CLAIX_E2E_WRITE=1 after
 // GRANT INSERT/UPDATE/DELETE (the default claix_agent role is read-only).
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { executeApprovedWrite } from "../src/guard/execute.ts";
 import { findRollback, resolveRollbackRoot } from "../src/guard/rollback/store.ts";
 import { dialectOf } from "../src/guard/session.ts";
@@ -138,4 +139,67 @@ test("e2e apply: write_not_applied when the original write never ran", { skip: !
   const applied = await callAdmin("POST", `/rollback/${checked.body.decision_id}/apply`);
   assert.equal(applied.status, 409, JSON.stringify(applied.body));
   assert.equal(applied.body.error, "rollback_write_not_applied");
+});
+
+const SEED_ORDERS = `
+delete from orders;
+insert into orders (id, customer_id, amount, status) values
+  (1, 1, 120.00, 'paid'),
+  (2, 1, 890.50, 'open'),
+  (3, 3, 15400.00, 'paid'),
+  (4, 3, 75.25, 'open');
+`;
+
+function adminSql(sql: string) {
+  const engine = process.env.CLAIX_DB_ENGINE ?? "postgres";
+  const host = process.env.CLAIX_DB_HOST ?? "127.0.0.1";
+  const port = process.env.CLAIX_DB_PORT ?? (engine === "postgres" ? "5432" : "3306");
+  const attempts: { cmd: string; args: string[]; env?: NodeJS.ProcessEnv }[] = [];
+  if (engine === "postgres") {
+    attempts.push({
+      cmd: "psql",
+      args: ["-h", host, "-p", port, "-U", "shop_owner", "-d", "shop", "-v", "ON_ERROR_STOP=1", "-q", "-c", sql],
+      env: { ...process.env, PGPASSWORD: process.env.CLAIX_E2E_PG_ADMIN_PASSWORD ?? "shop_owner_dev" },
+    });
+    attempts.push({
+      cmd: "docker",
+      args: ["exec", "-e", `PGPASSWORD=${process.env.CLAIX_E2E_PG_ADMIN_PASSWORD ?? "shop_owner_dev"}`, "claix-e2e-pg", "psql", "-U", "shop_owner", "-d", "shop", "-v", "ON_ERROR_STOP=1", "-q", "-c", sql],
+    });
+  } else {
+    const client = engine === "mariadb" ? "mariadb" : "mysql";
+    const password = process.env.CLAIX_E2E_MYSQL_ADMIN_PASSWORD ?? "root_dev";
+    attempts.push({ cmd: client, args: ["-h", host, "-P", port, "-uroot", `-p${password}`, "shop", "-e", sql] });
+    attempts.push({ cmd: "mysql", args: ["-h", host, "-P", port, "-uroot", `-p${password}`, "shop", "-e", sql] });
+    const container = engine === "mariadb" ? "claix-e2e-maria" : "claix-e2e-mysql";
+    const dockerClient = engine === "mariadb" ? "mariadb" : "mysql";
+    attempts.push({ cmd: "docker", args: ["exec", container, dockerClient, "-uroot", `-p${password}`, "shop", "-e", sql] });
+  }
+  const errors: string[] = [];
+  for (const attempt of attempts) {
+    try {
+      execFileSync(attempt.cmd, attempt.args, { env: attempt.env, stdio: ["ignore", "pipe", "pipe"] });
+      return;
+    } catch (error) {
+      errors.push(`${attempt.cmd}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  throw new Error(`e2e cleanup could not reach the shop admin account:\n${errors.join("\n")}`);
+}
+
+/** Write e2e mutates orders 2 and 4 and needs INSERT/UPDATE/DELETE. Leave shop as the seed, read-only. */
+function restoreShop() {
+  const engine = process.env.CLAIX_DB_ENGINE ?? "postgres";
+  if (engine === "postgres") {
+    adminSql("revoke insert, update, delete on all tables in schema public from claix_agent;");
+    adminSql("revoke usage, select on all sequences in schema public from claix_agent;");
+    adminSql(SEED_ORDERS);
+    adminSql("select setval(pg_get_serial_sequence('orders', 'id'), 4);");
+    return;
+  }
+  adminSql("revoke insert, update, delete on shop.* from 'claix_agent'@'%';");
+  adminSql(SEED_ORDERS);
+}
+
+after(() => {
+  if (enabled && writeEnabled) restoreShop();
 });

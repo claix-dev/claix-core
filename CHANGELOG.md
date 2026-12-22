@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `claix doctor [--json] [--strict]`: read-only audit of the database role's real privileges, least-privilege hygiene and catalog/policy consistency on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, with exact `GRANT` remediation. Column-level `UPDATE` on the write columns a rule names is accepted. `--json` stays parseable when the config or the connection fails, and never prints the database password.
+
 ## 0.2.1
 
 - Rollback archive file names carry the full decision id, so two captures in the same second that share a short id no longer share a file.

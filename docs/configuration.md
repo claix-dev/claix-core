@@ -33,6 +33,7 @@ claix init              .env and a claix/ skeleton
 claix serve             HTTP server (the CLI default; the image default is mcp)
 claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
+claix doctor [--json] [--strict]   audit the database role's real privileges against routes, guards and rollback
 claix rollback list     saved rollback scripts
 claix rollback show <id>
 claix rollback verify <id>
@@ -103,3 +104,13 @@ A key on the other scope gets `403 insufficient_scope`. Request bodies are read 
 
 Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`.
 
+## `claix doctor`
+
+`claix doctor` is a deterministic, read-only audit: no model is called, and every query runs in a READ ONLY session with a 5 s statement timeout. It connects as the configured role and compares its real privileges with the routes, guards and `rollback.yaml`:
+
+- **Errors** break at runtime: a missing table or column, missing `SELECT` for a route or a guard preflight, missing `INSERT` / `UPDATE` / `DELETE` for `execute_on_allow`, a missing sequence `USAGE` on PostgreSQL, a rollback table without a primary key, missing inverse privileges for `allow_apply` (undoing an `INSERT` needs `DELETE`; undoing a `DELETE` needs table-level `INSERT`, including on tables with generated columns), `ALTER` for SQL Server `IDENTITY_INSERT`, a read-only server while writes are enabled, and an unwritable SQLite file or directory.
+- An `UPDATE` guard with `execute_on_allow: true` accepts table-level `UPDATE` or column-level `UPDATE` on the write columns the rules name (`written` and `new.col`). Columns that only appear in predicates (`old.col`, `changed`, filters) need `SELECT` only. If those write columns already have `UPDATE`, doctor reports `0` errors and an info `column_scoped_update_privilege`. It errors only when the role has `UPDATE` on no column, or lacks `UPDATE` on a named write column; remediation then suggests `GRANT UPDATE (col, ...)`.
+- **Warnings** are excess privilege: superuser or admin roles, RLS bypass, DDL rights, write grants no policy needs, and `SELECT` on sensitive-looking tables outside every route and guard.
+- **Info**: row-level security on a target table, a read-only server in check-only mode, column-level `UPDATE` (`column_scoped_update_privilege`), and a broad table-level `UPDATE` grant when the rules only name a few write columns.
+
+The report ends with the exact `GRANT` statements that clear the errors. `REVOKE` suggestions are printed only as `-- Optional hardening:` comments. Passwords never appear in the output. `--json` always prints one JSON document on stdout, including when the config is invalid or the database cannot be reached (`ok: false` and a structured `error`). Connection and config messages are masked: no password and no secret DSN query string. Exit code: `0` no errors, `1` errors or no connection, `2` only warnings with `--strict`. The engine in `src/doctor` (`engine.ts`, `dialects/`) takes a query function and the loaded policies, so Claix Cloud can run it unchanged.

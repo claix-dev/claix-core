@@ -314,7 +314,7 @@ For a host-visible rollback tree instead of a named volume:
       - claix-data:/data
 ```
 
-`claix validate` checks every guard and route against that catalog before an agent arrives.
+`claix validate` checks every guard and route against that catalog before an agent arrives. `claix doctor [--json] [--strict]` audits the connected role's real privileges against those policies.
 
 Apache-2.0.
 
