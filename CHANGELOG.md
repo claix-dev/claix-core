@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `claix init --introspect`: deterministic, read-only catalog scan that drafts Retrieve routes, Guard policies and `rollback.yaml` without writing secrets. `--dry-run` and `--json` are supported; existing files are kept unless `--force`.
 - `claix doctor [--json] [--strict]`: read-only audit of the database role's real privileges, least-privilege hygiene and catalog/policy consistency on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, with exact `GRANT` remediation. Column-level `UPDATE` on the write columns a rule names is accepted. `--json` stays parseable when the config or the connection fails, and never prints the database password.
 
 ## 0.2.1

@@ -19,6 +19,8 @@ const HELP = `claix ${VERSION}: controlled database access for AI agents
 
 Usage:
   claix init              Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
+  claix init --introspect [--database-url <url>] [--tables a,b] [--schema s] [--dry-run] [--force] [--json]
+                          Read the live catalog and draft Retrieve routes, Guard policies and rollback.yaml
   claix serve             Start the HTTP server
   claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
   claix validate          Check config files, then every route and guard rule against the live database
@@ -122,7 +124,77 @@ function ensureGitignore(cwd: string, created: string[]) {
   appendFileSync(file, text.endsWith("\n") || text.length === 0 ? `${line}\n` : `\n${line}\n`);
 }
 
-function init(cwd: string) {
+function applyDatabaseUrl(raw: string) {
+  const url = new URL(raw);
+  const engine = url.protocol.replace(":", "").replace("postgresql", "postgres");
+  if (!["postgres", "mysql", "mariadb", "sqlserver"].includes(engine)) {
+    throw new Error("database URL must start with postgres://, mysql://, mariadb:// or sqlserver://");
+  }
+  process.env.CLAIX_DB_ENGINE = engine;
+  process.env.CLAIX_DB_HOST = url.hostname;
+  if (url.port) process.env.CLAIX_DB_PORT = url.port;
+  process.env.CLAIX_DB_NAME = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  process.env.CLAIX_DB_USER = decodeURIComponent(url.username);
+  process.env.CLAIX_DB_PASSWORD = decodeURIComponent(url.password);
+  if (!process.env.CLAIX_DB_SSL) process.env.CLAIX_DB_SSL = "disable";
+}
+
+async function introspectInit(cwd: string, argv: string[]) {
+  loadDotEnv(cwd);
+  const json = argv.includes("--json");
+  const dryRun = argv.includes("--dry-run") || json && argv.includes("--dry-run");
+  const force = argv.includes("--force");
+  const { maskSecrets } = await import("./guard/session.ts");
+  const fail = (code: string, message: string, details: string[] = []): never => {
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+    const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
+      .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
+      .slice(0, 500);
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message: clean(message), details: details.map(clean) }, files: [], warnings: [], tables: [] }, null, 2)}\n`);
+      process.exit(1);
+    }
+    fatal(message, details);
+  };
+  const valueOf = (flag: string) => {
+    const index = argv.indexOf(flag);
+    return index >= 0 ? argv[index + 1] : undefined;
+  };
+  const databaseUrl = valueOf("--database-url");
+  try {
+    if (databaseUrl) applyDatabaseUrl(databaseUrl);
+  } catch (error) {
+    return fail("invalid_database_url", error instanceof Error ? error.message : "invalid database URL");
+  }
+  let env;
+  try {
+    env = readEnv();
+  } catch (error) {
+    if (error instanceof EnvError) return fail("invalid_environment", "invalid environment", error.issues);
+    throw error;
+  }
+  if (!env.db) return fail("database_not_configured", "database not configured", env.dbIssues);
+  const tables = valueOf("--tables")?.split(",").map((item) => item.trim()).filter(Boolean);
+  const schemas = valueOf("--schema")?.split(",").map((item) => item.trim()).filter(Boolean);
+  const { runIntrospectOnTarget, writeIntrospectFiles, formatIntrospectReport } = await import("./introspect-run.ts");
+  const { describeDbError } = await import("./guard/session.ts");
+  let report;
+  try {
+    report = await runIntrospectOnTarget({ settings: env.db, policy: env.ssrf }, { tables, schemas });
+  } catch (error) {
+    const info = describeDbError(error);
+    return fail("connection_failed", `introspect could not read the database (${info.code}): ${info.message}`);
+  }
+  const write = dryRun || json && argv.includes("--dry-run") ? undefined : writeIntrospectFiles(cwd, report, force);
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ ...report, dry_run: dryRun || !write, written_files: write?.written ?? [], skipped_files: write?.skipped ?? [] }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(formatIntrospectReport(report, write, dryRun));
+}
+
+function init(cwd: string, argv: string[] = []) {
+  if (argv.includes("--introspect")) return introspectInit(cwd, argv);
   const envFile = path.join(cwd, ".env");
   const created: string[] = [];
   if (existsSync(envFile)) {
@@ -530,7 +602,7 @@ async function main(argv: string[]) {
   const cwd = process.cwd();
   if (command === "help" || command === "--help" || command === "-h") return void process.stdout.write(HELP + "\n");
   if (command === "version" || command === "--version" || command === "-v") return void process.stdout.write(VERSION + "\n");
-  if (command === "init") return init(cwd);
+  if (command === "init") return init(cwd, argv.slice(1));
   loadDotEnv(cwd);
   if (command === "serve") return start();
   if (command === "mcp") {

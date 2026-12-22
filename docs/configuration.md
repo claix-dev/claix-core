@@ -30,6 +30,7 @@ Use a read-only database role unless a guard sets `execute_on_allow: true` or `r
 
 ```text
 claix init              .env and a claix/ skeleton
+claix init --introspect  draft routes, guards and rollback.yaml from the live catalog
 claix serve             HTTP server (the CLI default; the image default is mcp)
 claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
