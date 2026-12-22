@@ -1,6 +1,6 @@
 # Agents, routes, and scope
 
-Retrieve answers reads. An agent is one file, `claix/agents/<name>.yaml`, and callers use `POST /retrieve/<name>`.
+Retrieve answers reads. An agent is one file, `claix/agents/<name>.yaml`, and callers use `POST /retrieve/<name>`. `claix init --introspect` can draft those files from the live catalog: safe columns only, and a dynamic `scope` when a tenant column is shared. Review the draft before a caller uses it. See [cli.md](cli.md#claix-init---introspect).
 
 `response_mode` is `raw` (return rows) or `reasoned` (type the answer with your model). Legacy YAML values `bruto` / `razonada` still load as aliases.
 

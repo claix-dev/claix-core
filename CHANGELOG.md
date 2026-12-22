@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- `claix demo [--keep <dir>] [--force] [--serve] [--port <number>] [--mcp] [--json]`: zero-config SQLite sandbox with no model calls and no Docker. It writes a real project, runs Retrieve, Guard, `execute_on_allow` and Rollback against the live engines, and can keep the workspace or serve it over HTTP or MCP stdio. `--json` prints one `DemoReport`. `--mcp` keeps stdout for JSON-RPC only.
+- `claix demo [--keep <dir>] [--force] [--serve] [--port <number>] [--mcp] [--json]`: zero-config SQLite sandbox with no model calls and no Docker. It writes a real project, runs Retrieve, Guard, `execute_on_allow` and Rollback against the live engines, and can keep the workspace or serve it over HTTP or MCP stdio. Scene 2 shows the blast-radius deny (`matched=4`) on tenant-scoped pending rows. Scene 4 prints the real short rollback ids. `--json` prints one `DemoReport`. `--mcp` keeps stdout for JSON-RPC only.
 - `claix test` remaps Postgres `$N` placeholders by appearance index when it rewrites them to SQLite `?`, including `$2` before `$1` and a repeated `$1`. An out-of-range `$N` fails the case with `placeholder_out_of_range`.
 - `claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]`: deterministic Retrieve and Guard policy tests with no model calls. Default runs use ephemeral SQLite `:memory:` fixtures and attach policy schemas such as `public` so Postgres/MySQL YAML can run without rewriting table names. `--database-url` opens a READ ONLY session and skips suites that carry `fixtures.sql`. A suite cannot combine `fixtures` with `live: true`. `--json` stays parseable on schema, connection and empty-suite failures, and never prints the database password.
 - `claix init --introspect`: deterministic, read-only catalog scan that drafts Retrieve routes, Guard policies and `rollback.yaml` without writing secrets. `--dry-run` and `--json` are supported; existing files are kept unless `--force`.
 - `claix doctor [--json] [--strict]`: read-only audit of the database role's real privileges, least-privilege hygiene and catalog/policy consistency on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, with exact `GRANT` remediation. Column-level `UPDATE` on the write columns a rule names is accepted. `--json` stays parseable when the config or the connection fails, and never prints the database password.
+- Operator docs for those four commands: [docs/cli.md](docs/cli.md).
 
 ## 0.2.1
 

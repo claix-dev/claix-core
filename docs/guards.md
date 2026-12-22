@@ -1,6 +1,6 @@
 # Guard rules
 
-Guards are YAML files under `claix/guards/<name>.yaml`. You write them by hand (or have a coding agent write them from this page), or you draft them with `POST /guards/author`. Both produce the same files. Enforcement reads the files. The checker never calls a model.
+Guards are YAML files under `claix/guards/<name>.yaml`. You write them by hand (or have a coding agent write them from this page), draft them with `claix init --introspect`, or draft them with `POST /guards/author`. All three produce the same files. Enforcement reads the files. The checker never calls a model. Introspect writes conservative insert/update/delete guards with `execute_on_allow: false`; review them before an agent arrives. See [cli.md](cli.md#claix-init---introspect).
 
 A statement passes only when an active permission covers it. Anything else is denied, in Claix Core and in Claix Cloud. One `delete` guard does not let a `DROP` through: there is no `drop` permission, so the verdict is deny. The same holds for an `INSERT` or an `UPDATE` on a table that guard does not permit. With zero guards, writes and schema changes are denied too.
 

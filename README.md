@@ -102,6 +102,25 @@ curl -s localhost:8787/retrieve/acme-portal \
 
 Without Docker: `npx -y @claix-dev/core` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
 
+## Operator commands
+
+Four CLI commands sit on top of Guard, Rollback and Retrieve. They call no model. Full flags, YAML and exit codes: [docs/cli.md](docs/cli.md).
+
+**`claix demo`** builds a temporary SQLite shop and runs the real engines. Scene 1 keeps tenant-10 rows and denies hidden columns. Scene 2 denies a four-row pending cancel (`matched=4`) in READ ONLY, then denies a paid-order write and a cross-tenant `UPDATE`. Scene 3 cancels orders `101` and `102` with `execute_on_allow` and prints the short rollback ids. Scene 4 shows human drift blocking apply on `101`, then reverts `102`. `--keep <dir>` leaves the project for `validate`, `doctor` and `test`. `--serve` and `--mcp` keep that workspace on HTTP or MCP stdio.
+
+**`claix init --introspect`** scans the live catalog in a READ ONLY session and drafts fail-closed YAML: Retrieve routes that omit secret and PII columns, conservative insert/update/delete guards with `execute_on_allow: false`, and `rollback.yaml` with `allow_apply: false`. Existing files stay unless `--force`. `--dry-run` and `--json` print the plan. Review the draft, then run `claix validate` and `claix doctor`.
+
+**`claix doctor [--json] [--strict]`** connects as the configured role and compares its real privileges with the routes, guards and rollback settings. Errors are missing grants that would break at runtime; warnings are excess privilege. The report ends with the exact `GRANT` SQL that clears the errors. `--json` stays parseable when the config or the connection fails, and never prints the database password. `--strict` exits `2` when the only findings are warnings.
+
+**`claix test`** runs Retrieve and Guard cases from `claix/tests/*.test.yaml`. Default runs use ephemeral SQLite fixtures, so Postgres/MySQL YAML can be tested without rewriting table names. Guard cases call the real preflight and never write. `--database-url` opens a READ ONLY session on a live database and skips suites that carry fixtures. `--json`, `--filter` and `--bail` are for CI.
+
+```sh
+npx @claix-dev/core demo --keep ./claix-demo-shop
+npx @claix-dev/core init --introspect
+npx @claix-dev/core doctor
+npx @claix-dev/core test
+```
+
 ## Architecture
 
 ```mermaid
@@ -259,6 +278,7 @@ A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE
 
 - [Guard rules](docs/guards.md)
 - [Configuration](docs/configuration.md) — env, HTTP, CLI, **rollback + webhook**
+- [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor`, `test`
 - [Agents and scope](docs/agents.md)
 
 | | Claix Core | [Claix Cloud](https://www.claix.dev) |
@@ -297,7 +317,7 @@ Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core:0.2.1
+    image: ghcr.io/claix-dev/claix-core:0.3.0
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}
@@ -324,7 +344,7 @@ For a host-visible rollback tree instead of a named volume:
       - claix-data:/data
 ```
 
-`claix demo` is the zero-config sandbox: a real SQLite project, four live scenes, and optional `--keep`, `--serve` or `--mcp`. `claix init --introspect` drafts routes, guards and `rollback.yaml` from the live catalog. `claix validate` checks every guard and route against that catalog before an agent arrives. `claix doctor [--json] [--strict]` audits the connected role's real privileges against those policies. `claix test` runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml` with no model calls.
+`claix validate` checks every guard and route against the live catalog before an agent arrives. The four operator commands above (`demo`, `init --introspect`, `doctor`, `test`) are documented in [docs/cli.md](docs/cli.md).
 
 Apache-2.0.
 

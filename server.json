@@ -8,13 +8,13 @@
     "url": "https://github.com/claix-dev/claix-core",
     "source": "github"
   },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@claix-dev/core",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -117,7 +117,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/claix-dev/claix-core:0.2.1",
+      "identifier": "ghcr.io/claix-dev/claix-core:0.3.0",
       "transport": {
         "type": "stdio"
       },

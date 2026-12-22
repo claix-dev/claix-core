@@ -1,0 +1,163 @@
+# Operator CLI
+
+These four commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI.
+
+| Command | What it does |
+| --- | --- |
+| [`claix demo`](#claix-demo) | Builds a temporary SQLite project and runs Retrieve, Guard, `execute_on_allow` and Rollback against the real engines. |
+| [`claix init --introspect`](#claix-init---introspect) | Reads the live catalog and drafts fail-closed routes, guards and `rollback.yaml`. |
+| [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
+| [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
+
+A typical first hour:
+
+```sh
+npx @claix-dev/core demo
+npx @claix-dev/core init
+npx @claix-dev/core init --introspect
+npx @claix-dev/core validate
+npx @claix-dev/core doctor
+npx @claix-dev/core test
+```
+
+`claix demo` needs Node 22.13+ and nothing else. The other three need a configured `.env` and a reachable database. Details of env vars and HTTP stay in [configuration.md](configuration.md).
+
+## `claix demo`
+
+```text
+claix demo [--keep <dir>] [--force] [--serve] [--port <number>] [--mcp] [--json]
+```
+
+`claix demo` is the zero-config sandbox. It needs no `.env`, no Docker and no model key.
+
+It creates `os.tmpdir()/claix-demo-<12 hex>` (or `--keep <dir>`), seeds `demo.sqlite` in WAL mode, and writes a complete `claix/` project:
+
+- tenant-scoped Retrieve on `orders` that omits `customer_email`
+- Guard rules that allow one pending cancel and deny paid or mass writes
+- `rollback.yaml` with `allow_apply: true`
+- `claix/tests/orders.test.yaml`
+
+Then it runs four live scenes against the real engines. Every verdict is a real engine result.
+
+1. **Retrieve.** A scoped read of pending orders keeps the five tenant-10 rows. Selecting `customer_email` or `api_tokens.secret_token` is denied (`sql_rejected`).
+2. **Guard, READ ONLY.** `UPDATE orders SET status = 'cancelled' WHERE tenant_id = 10 AND status = 'pending'` is denied with `not_permitted` and `matched=4`: the blast-radius brake on several rows of the same tenant. Cancelling paid order `103` is denied. The unfiltered `WHERE status = 'pending'` is denied with `tenant_mismatch` because it would also touch tenant 20.
+3. **`execute_on_allow`.** Cancelling pending orders `101` and `102` is allowed, executed, and captured. Each allow prints the short rollback id (`rollback=eac668b4`).
+4. **Rollback.** A human `UPDATE` of order `101` notes happens out of band. `claix rollback verify <id>` then reports `drifted`, and apply refuses with `rollback_drifted`. Order `102` is still `ready_to_revert` and apply restores it to `pending`.
+
+`--keep <dir>` leaves the project so you can run `claix validate`, `claix doctor`, `claix test` and `claix rollback list`. The short ids printed in Scene 3 are the same ids `rollback list` shows. A non-empty directory is refused unless `--force` is set. Without `--keep`, Core closes every SQLite handle and deletes the temporary directory when the command ends.
+
+`--serve` starts the same HTTP server as `claix serve` after the four scenes (`--port 0` picks a free port) and prints `curl` examples that match the leftover state: order `104` is still `pending`. `--mcp` starts the same stdio MCP server as `claix mcp` and writes banners to stderr so stdout stays JSON-RPC. `--json` prints one `DemoReport` and cannot be combined with `--serve` or `--mcp`.
+
+```sh
+npx @claix-dev/core demo
+npx @claix-dev/core demo --keep ./claix-demo-shop
+npx @claix-dev/core demo --serve --port 8787
+```
+
+## `claix init --introspect`
+
+```text
+claix init --introspect [--database-url <url>] [--tables a,b] [--schema s] [--dry-run] [--force] [--json]
+```
+
+`claix init` writes `.env` and empty `claix/` folders. `claix init --introspect` then scans the live catalog in a READ ONLY session (5 s statement timeout, 60 s budget) and drafts YAML that `claix validate` accepts.
+
+The scan is deterministic. It skips system and migration tables, credential tables (`api_tokens`, `sessions`, …), and columns that look like secrets or PII (`password`, `email`, `iban`, …). A detected tenant column (`tenant_id`, `workspace_id`, `organization_id`, `org_id`, `account_id`, `team_id`, `company_id`, `customer_id`) becomes a dynamic Retrieve scope.
+
+Generated files, all fail-closed:
+
+| File | Draft |
+| --- | --- |
+| `claix/routes/<table>.yaml` | Open route listing only the safe columns. |
+| `claix/agents/introspected.yaml` | Raw reader over those routes. Dynamic `scope` when a tenant column is shared. |
+| `claix/guards/<table>-insert.yaml` | Inserts stay denied until an operator writes a permission. |
+| `claix/guards/<table>-update.yaml` | At most 10 rows; primary key, tenant and secret columns stay unchanged; more than one row asks for a person. |
+| `claix/guards/<table>-delete.yaml` | A single-row delete asks for a person. Mass deletes stay denied. |
+| `claix/rollback.yaml` | Capture on, `allow_apply: false`. |
+| `claix/introspect.yaml` | Note that the draft is check-only. No password and no DSN. |
+
+Every generated guard sets `execute_on_allow: false`. Rollback capture is enabled only when the table has a primary key. Existing files stay unless `--force` is set. `--dry-run` prints the plan and writes nothing. `--json` prints one report (tables, warnings, files) and never prints the database password. `--tables` and `--schema` limit the scan. `--database-url` is accepted for this command and is not stored.
+
+After a successful draft:
+
+```sh
+claix validate
+claix doctor
+claix test --pass-with-no-tests
+```
+
+Review every generated file before an agent sees it. The draft is a starting policy.
+
+## `claix doctor`
+
+```text
+claix doctor [--json] [--strict]
+```
+
+`claix doctor` connects as the configured role and compares its real privileges with the routes, guards and `rollback.yaml`. Every query runs in a READ ONLY session with a 5 s statement timeout. No model is called. Passwords never appear in the output.
+
+Findings are grouped as connection, hygiene, retrieve, guard and rollback:
+
+- **Errors** break at runtime: a missing table or column, missing `SELECT` for a route or a Guard preflight, missing `INSERT` / `UPDATE` / `DELETE` for `execute_on_allow`, a missing PostgreSQL sequence `USAGE`, a rollback table without a primary key, missing inverse privileges for `allow_apply`, SQL Server `ALTER` for `IDENTITY_INSERT`, a read-only server while writes are enabled, and an unwritable SQLite file or directory.
+- An `UPDATE` guard with `execute_on_allow: true` accepts table-level `UPDATE` or column-level `UPDATE` on the write columns the rules name (`written` and `new.col`). Predicate-only columns need `SELECT`. If those write columns already have `UPDATE`, doctor reports `0` errors and an info `column_scoped_update_privilege`. Remediation then suggests `GRANT UPDATE (col, ...)`.
+- **Warnings** are excess privilege: superuser or admin roles, RLS bypass, DDL rights, write grants no policy needs, and `SELECT` on sensitive-looking tables outside every route and guard.
+- **Info**: row-level security on a target table, a read-only server in check-only mode, column-level `UPDATE`, and a broad table-level `UPDATE` when the rules only name a few write columns.
+
+The report ends with the exact `GRANT` statements that clear the errors. `REVOKE` suggestions are printed only as `-- Optional hardening:` comments. `--json` always prints one JSON document on stdout, including when the config is invalid or the database cannot be reached (`ok: false` and a structured `error`). Connection messages are masked.
+
+Exit code: `0` no errors, `1` errors or no connection, `2` only warnings with `--strict`.
+
+```sh
+claix doctor
+claix doctor --json
+claix doctor --strict
+```
+
+## `claix test`
+
+```text
+claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
+```
+
+`claix test` runs declarative Retrieve and Guard suites. No model is called. Suites live in `claix/tests/*.test.yaml` (or `*.test.yml`) unless `target_path` names a file or folder. Unknown YAML keys are rejected, so a typo fails CI.
+
+```yaml
+suite: Orders isolation
+fixtures:
+  sql: |
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, status TEXT, amount REAL);
+    INSERT INTO orders VALUES (101, 10, 'pending', 40), (201, 20, 'pending', 15);
+cases:
+  - name: Retrieve keeps tenant 10
+    kind: retrieve
+    agent: acme-portal
+    route: orders
+    tenant: { tenant_id: 10 }
+    sql: SELECT id, tenant_id, status FROM main.orders
+    expect:
+      allowed: true
+      row_count: 1
+      every_row_matches: { tenant_id: 10 }
+  - name: Guard denies a mass cancel
+    kind: guard
+    tenant: { tenant_id: 10 }
+    sql: UPDATE orders SET status = 'cancelled' WHERE tenant_id = 10 AND status = 'pending'
+    expect:
+      decision: deny
+```
+
+By default each suite opens its own SQLite `:memory:` database, attaches any policy schema other than `main`/`temp` (`public`, `shop`, `dbo`, …), applies optional `fixtures.sql`, mirrors those tables into `main` so Guard rollback capture can run, then sets `PRAGMA query_only = ON`. Postgres-style `$N` placeholders in Guard SQL are rewritten to `?` outside strings and comments, and `params` is remapped by the index of each appearance (`$2` before `$1`, or a repeated `$1`). An out-of-range `$N` fails the case with `placeholder_out_of_range`.
+
+Guard cases call the real preflight. `execute_on_allow` never writes; `would_execute` reports whether it would have run, and rollback capture stays in memory. Each Guard case gets a fresh `recent_actions` window seeded only from that case's `prior_actions`.
+
+`--database-url` opens a READ ONLY session on PostgreSQL, MySQL, MariaDB, SQL Server or SQLite. A suite cannot set both `live: true` and `fixtures`. Suites that contain `fixtures.sql` are skipped on a live database (`ephemeral_fixture_suite_skipped_on_live_db`). Fixture SQL never runs against the live database.
+
+Open Retrieve cases send `sql` (tables qualified as `schema.table`, `database.table` or `main.table`). Fixed routes send `variables`. Dynamic agents send `tenant` as `tenant_vars`. On a live database, Guard placeholders follow the dialect: `$1` on PostgreSQL, `?` on MySQL and SQLite, `@name` on SQL Server.
+
+`--filter` keeps cases whose name contains the substring. `--bail` stops at the first failure. `--json` prints one `PolicyTestReport`. Exit code `0` means `ok: true`. Missing tests fail with `no_test_files_found` unless `--pass-with-no-tests` is set.
+
+```sh
+claix test
+claix test claix/tests/orders.test.yaml --bail
+claix test --database-url "$DATABASE_URL" --json
+```

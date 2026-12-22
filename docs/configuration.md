@@ -48,6 +48,8 @@ claix approvals list|show|approve|reject   operator actions on needs_approval wr
 claix version
 ```
 
+Operator commands (`demo`, `init --introspect`, `doctor`, `test`) are explained in [cli.md](cli.md).
+
 Writes run at SERIALIZABLE isolation and re-run the check inside the transaction (`state_changed` if the rows, the verdict or the pre-image moved). Timeouts: PostgreSQL statement 5 s, lock 2 s, idle in transaction 5 s (rollback apply 12 s per statement). `write_timeout` means nothing was committed; `outcome_unknown` means COMMIT may have happened, so verify before retrying. The SQLite preflight runs in a child process limited to 5 s. SQL Server statements that Claix executes cannot contain comments or `;`. Database error text goes to the server log only.
 
 ## Rollback archive (`claix/rollback.yaml`)
@@ -109,6 +111,10 @@ A key on the other scope gets `403 insufficient_scope`. Request bodies are read 
 
 Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`.
 
+## `claix init --introspect`
+
+`claix init --introspect` scans the live catalog in a READ ONLY session and drafts fail-closed Retrieve routes, Guard policies and `rollback.yaml`. It skips system tables, credential tables and secret/PII columns, and it never writes a password or a DSN. Generated guards keep `execute_on_allow: false`; generated `rollback.yaml` keeps `allow_apply: false`. Existing files stay unless `--force`. `--dry-run` writes nothing. `--json` prints one report. Full draft rules: [cli.md](cli.md#claix-init---introspect).
+
 ## `claix doctor`
 
 `claix doctor` is a deterministic, read-only audit: no model is called, and every query runs in a READ ONLY session with a 5 s statement timeout. It connects as the configured role and compares its real privileges with the routes, guards and `rollback.yaml`:
@@ -118,7 +124,7 @@ Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`.
 - **Warnings** are excess privilege: superuser or admin roles, RLS bypass, DDL rights, write grants no policy needs, and `SELECT` on sensitive-looking tables outside every route and guard.
 - **Info**: row-level security on a target table, a read-only server in check-only mode, column-level `UPDATE` (`column_scoped_update_privilege`), and a broad table-level `UPDATE` grant when the rules only name a few write columns.
 
-The report ends with the exact `GRANT` statements that clear the errors. `REVOKE` suggestions are printed only as `-- Optional hardening:` comments. Passwords never appear in the output. `--json` always prints one JSON document on stdout, including when the config is invalid or the database cannot be reached (`ok: false` and a structured `error`). Connection and config messages are masked: no password and no secret DSN query string. Exit code: `0` no errors, `1` errors or no connection, `2` only warnings with `--strict`. The engine in `src/doctor` (`engine.ts`, `dialects/`) takes a query function and the loaded policies, so Claix Cloud can run it unchanged.
+The report ends with the exact `GRANT` statements that clear the errors. `REVOKE` suggestions are printed only as `-- Optional hardening:` comments. Passwords never appear in the output. `--json` always prints one JSON document on stdout, including when the config is invalid or the database cannot be reached (`ok: false` and a structured `error`). Connection and config messages are masked: no password and no secret DSN query string. Exit code: `0` no errors, `1` errors or no connection, `2` only warnings with `--strict`. The engine in `src/doctor` (`engine.ts`, `dialects/`) takes a query function and the loaded policies, so Claix Cloud can run it unchanged. Worked examples: [cli.md](cli.md#claix-doctor).
 
 ## `claix test`
 
@@ -130,10 +136,10 @@ By default each suite opens its own SQLite `:memory:` database, attaches any pol
 
 Open Retrieve cases send `sql` (tables qualified as `schema.table`, `database.table` or `main.table`). Fixed routes send `variables`. Dynamic agents send `tenant` as `tenant_vars`. On a live database, Guard placeholders follow the dialect: `$1` on PostgreSQL, `?` on MySQL and SQLite, `@name` on SQL Server.
 
-`--json` prints one `PolicyTestReport`. Exit code `0` means `ok: true`. Missing tests fail with `no_test_files_found` unless `--pass-with-no-tests` is set. The portable engine in `src/policy-test/` takes loaded policies, parsed suites and a session host, so Claix Cloud can run Saved Policy Tests unchanged.
+`--json` prints one `PolicyTestReport`. Exit code `0` means `ok: true`. Missing tests fail with `no_test_files_found` unless `--pass-with-no-tests` is set. The portable engine in `src/policy-test/` takes loaded policies, parsed suites and a session host, so Claix Cloud can run Saved Policy Tests unchanged. Suite YAML and flags: [cli.md](cli.md#claix-test).
 
 ## `claix demo`
 
 `claix demo` needs no `.env`, no Docker and no model key. It creates `os.tmpdir()/claix-demo-<random>` (or `--keep <dir>`), seeds `demo.sqlite` in WAL mode, and writes a complete `claix/` project: a tenant-scoped `orders` route that omits `customer_email`, Guard rules that allow one pending update and deny paid or mass writes, `rollback.yaml` with `allow_apply: true`, and `claix/tests/orders.test.yaml`.
 
-The command then runs four live scenes against the real engines: Retrieve isolation, Guard deny in READ ONLY, `execute_on_allow` with rollback capture, and Rollback verify/apply including human drift. `--keep <dir>` refuses a non-empty directory unless `--force` is set. Without `--keep`, the temporary directory is removed when the command ends. `--serve` starts the same HTTP server as `claix serve` (`--port 0` picks a free port). `--mcp` starts the same stdio MCP server as `claix mcp` and writes no banners to stdout. `--json` prints one `DemoReport` and cannot be combined with `--serve` or `--mcp`.
+The command then runs four live scenes against the real engines: Retrieve isolation, Guard deny in READ ONLY (including the tenant-scoped blast-radius brake, `matched=4`), `execute_on_allow` with rollback capture, and Rollback verify/apply including human drift. Scene 4 prints the same short rollback ids that `claix rollback list` shows after `--keep`. `--keep <dir>` refuses a non-empty directory unless `--force` is set. Without `--keep`, Core closes every SQLite handle and removes the temporary directory when the command ends. `--serve` starts the same HTTP server as `claix serve` (`--port 0` picks a free port) and prints `curl` examples against the leftover state, including pending order `104`. `--mcp` starts the same stdio MCP server as `claix mcp` and writes no banners to stdout. `--json` prints one `DemoReport` and cannot be combined with `--serve` or `--mcp`. Scene-by-scene notes: [cli.md](cli.md#claix-demo).
