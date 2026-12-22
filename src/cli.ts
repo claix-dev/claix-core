@@ -26,6 +26,8 @@ Usage:
   claix validate          Check config files, then every route and guard rule against the live database
   claix doctor [--json] [--strict]
                           Audit the database role's real privileges against the routes, guards and rollback settings
+  claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
+                          Run declarative Retrieve and Guard policy tests (no model calls)
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
   claix rollback verify <id>
@@ -597,6 +599,134 @@ async function startMcp() {
   serveMcpStdio(createContext(env, config, tracer, log));
 }
 
+function applyPolicyTestDatabaseUrl(raw: string) {
+  if (/^sqlite:/i.test(raw) || /^file:/i.test(raw)) {
+    let file = raw.replace(/^sqlite:/i, "").replace(/^file:/i, "");
+    if (file.startsWith("///")) file = file.slice(2);
+    else if (file.startsWith("//")) file = file.slice(2);
+    process.env.CLAIX_DB_ENGINE = "sqlite";
+    process.env.CLAIX_DB_PATH = decodeURIComponent(file);
+    return;
+  }
+  applyDatabaseUrl(raw);
+}
+
+async function policyTest(cwd: string, argv: string[]) {
+  const json = argv.includes("--json");
+  const bail = argv.includes("--bail");
+  const passWithNoTests = argv.includes("--pass-with-no-tests");
+  const { maskSecrets } = await import("./guard/session.ts");
+  const { emptyPolicyTestReport, formatPolicyTestJson, formatPolicyTestReport } = await import("./policy-test/format.ts");
+  const { policyTestExitCode, runPolicyTests } = await import("./policy-test/engine.ts");
+  const fail = (code: string, message: string, details: string[] = []): never => {
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+    const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
+      .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
+      .slice(0, 500);
+    const report = emptyPolicyTestReport({ code, message: clean(message), details: details.map(clean) });
+    process.stdout.write(json ? formatPolicyTestJson(report) : formatPolicyTestReport(report));
+    process.exit(1);
+  };
+  const valueOf = (flag: string) => {
+    const index = argv.indexOf(flag);
+    return index >= 0 ? argv[index + 1] : undefined;
+  };
+  const known = new Set(["--json", "--bail", "--pass-with-no-tests", "--database-url", "--filter"]);
+  const positional: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--database-url" || arg === "--filter") {
+      if (!argv[i + 1] || argv[i + 1].startsWith("--")) return fail("unknown_option", `${arg} needs a value.`);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      if (!known.has(arg)) return fail("unknown_option", `unknown option ${arg}`, ["claix test takes [target_path], --database-url, --filter, --bail, --pass-with-no-tests and --json."]);
+      continue;
+    }
+    positional.push(arg);
+  }
+  if (positional.length > 1) return fail("unknown_option", "claix test takes at most one target_path.");
+  const databaseUrl = valueOf("--database-url");
+  const filter = valueOf("--filter");
+  try {
+    if (databaseUrl) applyPolicyTestDatabaseUrl(databaseUrl);
+  } catch (error) {
+    return fail("invalid_database_url", error instanceof Error ? error.message : "invalid database URL");
+  }
+
+  const configDir = path.resolve(cwd, process.env.CLAIX_CONFIG_DIR ?? "./claix");
+  let env;
+  let config;
+  try {
+    env = readEnv();
+    const schema = env.db ? defaultSchemaFor(env.db) : "main";
+    config = loadConfig(env.configDir || configDir, schema);
+  } catch (error) {
+    if (error instanceof EnvError) return fail("invalid_environment", "invalid environment", error.issues);
+    if (error instanceof ConfigError) return fail("invalid_policy", "invalid config", error.issues.map((issue) => `${issue.file}: ${issue.message}`));
+    throw error;
+  }
+
+  const live = Boolean(databaseUrl);
+  if (live) {
+    if (!env.db) return fail("database_not_configured", "database not configured", env.dbIssues);
+    const target = { settings: env.db, policy: env.ssrf };
+    try {
+      const [{ validateRoutes }, { validateGuards }] = await Promise.all([
+        import("./retrieve/validate.ts"),
+        import("./guard/validate.ts"),
+      ]);
+      const lines = [
+        ...(await validateRoutes(target, config.routes)).map((report) => ({ label: `route ${report.route}`, ...report })),
+        ...(await validateGuards(target, config.guards)).map((report) => ({ label: `rule ${report.rule}`, ...report })),
+      ];
+      const failed = lines.filter((line) => !line.ok);
+      if (failed.length) {
+        return fail("invalid_policy", "project policies do not fit the live schema", failed.map((line) => `${line.label}: ${line.issues.join("; ")}`));
+      }
+    } catch (error) {
+      const { describeDbError } = await import("./guard/session.ts");
+      const info = describeDbError(error);
+      return fail("connection_failed", `claix test could not read the database (${info.code}): ${info.message}`);
+    }
+  }
+
+  const { discoverPolicyTests, loadPolicySuites, createPolicyTestHost } = await import("./policy-test-run.ts");
+  const discovered = discoverPolicyTests(cwd, positional[0], config.dir);
+  let suites;
+  try {
+    suites = loadPolicySuites(discovered.files, cwd);
+  } catch (error) {
+    const details = error instanceof Error ? error.message.split("\n") : [String(error)];
+    return fail("invalid_test_schema", "invalid policy test suite", details);
+  }
+
+  const host = createPolicyTestHost({
+    config,
+    mode: live ? "live" : "ephemeral",
+    target: live && env.db ? { settings: env.db, policy: env.ssrf } : undefined,
+  });
+  let report;
+  try {
+    report = await runPolicyTests({
+      suites,
+      host,
+      mode: live ? "live" : "ephemeral",
+      filter,
+      bail,
+      passWithNoTests,
+      searched: discovered.searched,
+    });
+  } catch (error) {
+    const { describeDbError } = await import("./guard/session.ts");
+    const info = describeDbError(error);
+    return fail("connection_failed", `claix test could not read the database (${info.code}): ${info.message}`);
+  }
+  process.stdout.write(json ? formatPolicyTestJson(report) : formatPolicyTestReport(report));
+  process.exitCode = policyTestExitCode(report);
+}
+
 async function main(argv: string[]) {
   const command = argv[0] ?? "serve";
   const cwd = process.cwd();
@@ -611,6 +741,7 @@ async function main(argv: string[]) {
   }
   if (command === "validate") return await validate();
   if (command === "doctor") return await doctor(argv.slice(1));
+  if (command === "test") return await policyTest(cwd, argv.slice(1));
   if (command === "rollback") return await rollbackCommand(cwd, argv.slice(1));
   if (command === "approvals") return await approvalsCommand(argv.slice(1));
   process.stderr.write(`Unknown command "${command}".\n\n${HELP}\n`);

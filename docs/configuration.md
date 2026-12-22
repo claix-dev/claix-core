@@ -35,6 +35,8 @@ claix serve             HTTP server (the CLI default; the image default is mcp)
 claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
 claix doctor [--json] [--strict]   audit the database role's real privileges against routes, guards and rollback
+claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
+                          run declarative Retrieve and Guard policy tests
 claix rollback list     saved rollback scripts
 claix rollback show <id>
 claix rollback verify <id>
@@ -115,3 +117,15 @@ Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`.
 - **Info**: row-level security on a target table, a read-only server in check-only mode, column-level `UPDATE` (`column_scoped_update_privilege`), and a broad table-level `UPDATE` grant when the rules only name a few write columns.
 
 The report ends with the exact `GRANT` statements that clear the errors. `REVOKE` suggestions are printed only as `-- Optional hardening:` comments. Passwords never appear in the output. `--json` always prints one JSON document on stdout, including when the config is invalid or the database cannot be reached (`ok: false` and a structured `error`). Connection and config messages are masked: no password and no secret DSN query string. Exit code: `0` no errors, `1` errors or no connection, `2` only warnings with `--strict`. The engine in `src/doctor` (`engine.ts`, `dialects/`) takes a query function and the loaded policies, so Claix Cloud can run it unchanged.
+
+## `claix test`
+
+`claix test` runs declarative Retrieve and Guard suites. No model is called. Suites live in `claix/tests/*.test.yaml` (or `*.test.yml`) unless `target_path` names a file or folder.
+
+By default each suite opens its own SQLite `:memory:` database, attaches any policy schema other than `main`/`temp` (`public`, `shop`, `dbo`, …) with `ATTACH DATABASE ':memory:' AS "<schema>"`, applies optional `fixtures.sql`, mirrors those tables into `main` so Guard rollback capture can run, then sets `PRAGMA query_only = ON`. Postgres-style `$1` placeholders in Guard SQL are rewritten to `?` outside strings and comments. Guard cases call the real preflight: `execute_on_allow` is never written, `would_execute` reports whether it would have run, and rollback capture stays in memory. Each Guard case gets a fresh `recent_actions` window seeded only from that case's `prior_actions`.
+
+`--database-url` opens a READ ONLY session on PostgreSQL, MySQL, MariaDB, SQL Server or SQLite. A suite cannot set both `live: true` and `fixtures`. Suites that contain `fixtures.sql` are skipped with `ephemeral_fixture_suite_skipped_on_live_db`. Fixture SQL is never executed against the live database.
+
+Open Retrieve cases send `sql` (tables qualified as `schema.table`, `database.table` or `main.table`). Fixed routes send `variables`. Dynamic agents send `tenant` as `tenant_vars`. On a live database, Guard placeholders follow the dialect: `$1` on PostgreSQL, `?` on MySQL and SQLite, `@name` on SQL Server.
+
+`--json` prints one `PolicyTestReport`. Exit code `0` means `ok: true`. Missing tests fail with `no_test_files_found` unless `--pass-with-no-tests` is set. The portable engine in `src/policy-test/` takes loaded policies, parsed suites and a session host, so Claix Cloud can run Saved Policy Tests unchanged.

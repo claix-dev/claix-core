@@ -314,7 +314,7 @@ For a host-visible rollback tree instead of a named volume:
       - claix-data:/data
 ```
 
-`claix init --introspect` drafts routes, guards and `rollback.yaml` from the live catalog. `claix validate` checks every guard and route against that catalog before an agent arrives. `claix doctor [--json] [--strict]` audits the connected role's real privileges against those policies.
+`claix init --introspect` drafts routes, guards and `rollback.yaml` from the live catalog. `claix validate` checks every guard and route against that catalog before an agent arrives. `claix doctor [--json] [--strict]` audits the connected role's real privileges against those policies. `claix test` runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml` with no model calls.
 
 Apache-2.0.
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]`: deterministic Retrieve and Guard policy tests with no model calls. Default runs use ephemeral SQLite `:memory:` fixtures and attach policy schemas such as `public` so Postgres/MySQL YAML can run without rewriting table names. `--database-url` opens a READ ONLY session and skips suites that carry `fixtures.sql`. A suite cannot combine `fixtures` with `live: true`. `--json` stays parseable on schema, connection and empty-suite failures, and never prints the database password.
 - `claix init --introspect`: deterministic, read-only catalog scan that drafts Retrieve routes, Guard policies and `rollback.yaml` without writing secrets. `--dry-run` and `--json` are supported; existing files are kept unless `--force`.
 - `claix doctor [--json] [--strict]`: read-only audit of the database role's real privileges, least-privilege hygiene and catalog/policy consistency on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite, with exact `GRANT` remediation. Column-level `UPDATE` on the write columns a rule names is accepted. `--json` stays parseable when the config or the connection fails, and never prints the database password.
 
