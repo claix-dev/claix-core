@@ -2,7 +2,7 @@
 // pre-image and post-image probes. Never executes the inverse SQL.
 import type { Session } from "../session.ts";
 import { withPgRollbackFormat } from "./emit-sql.ts";
-import { imagesEqual, sqliteCell } from "./probes.ts";
+import { imagesEqual, sqliteCell, sqlServerDisplayKeyFromRaw } from "./probes.ts";
 import type { RollbackProbeRow, RollbackVerifyPlan } from "./types.ts";
 
 const pgTypePattern = /^pg_catalog\."[a-z0-9_]+"(?:\[\])?$/;
@@ -154,6 +154,12 @@ function sqliteLiveCell(kind: unknown, value: unknown): string | null {
   return asText(value);
 }
 
+function publicDriftKey(plan: RollbackVerifyPlan, row: RollbackProbeRow): (string | null)[] {
+  if (row.displayKey?.length === row.key.length) return row.displayKey;
+  if (plan.dialect !== "sqlserver" || !plan.pkTypes || plan.pkTypes.length !== row.key.length) return row.key;
+  return row.key.map((part, i) => part == null ? null : sqlServerDisplayKeyFromRaw(plan.pkTypes![i], part));
+}
+
 function sqlServerLiveCell(value: unknown): string | null {
   if (value == null) return null;
   const text = asText(value) ?? "";
@@ -178,7 +184,7 @@ async function compare(session: Session, plan: RollbackVerifyPlan): Promise<Roll
     const matchesBefore = imagesEqual(current, row.before);
     if (!matchesAfter) allAfter = false;
     if (!matchesBefore) allBefore = false;
-    if (!matchesAfter && !matchesBefore) drifted.push(row.key);
+    if (!matchesAfter && !matchesBefore) drifted.push(publicDriftKey(plan, row));
   }
   const status: RollbackVerifyStatus = allAfter ? "ready_to_revert" : allBefore ? "write_not_applied" : "drifted";
   return { status, drifted: status === "drifted" ? drifted : [], rows: plan.rows.length };

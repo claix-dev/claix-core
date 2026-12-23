@@ -77,7 +77,7 @@ test("sqlserver delete rollback emits a verifiable inverse from mocked reads", a
   const artifact = await prepareSqlServerRollback(
     session,
     dml,
-    "DELETE FROM dbo.items WHERE id = ?",
+    "DELETE FROM items WHERE id = @p1",
     ["9007199254740993"],
     table,
     3,
@@ -89,6 +89,8 @@ test("sqlserver delete rollback emits a verifiable inverse from mocked reads", a
   assert.match(artifact.sql, /INSERT/i);
   assert.match(artifact.sql, /CLAIX|rollback/i);
   assert.equal(reads, 3);
+  assert.deepEqual(artifact.probes?.rows[0]?.key, ["0020000000000001"]);
+  assert.deepEqual(artifact.probes?.rows[0]?.displayKey, ["9007199254740993"]);
 });
 
 test("sqlserver identity restore switches IDENTITY_INSERT on in the same sp_executesql batch as the INSERT (M10)", async () => {
@@ -149,4 +151,24 @@ test("sqlserver verify compares keys by exact byte length (M15)", async () => {
   assert.equal(result.status, "ready_to_revert");
   assert.match(seen[0], /CONVERT\(varbinary\(max\), \[k\]\) = CONVERT\(varbinary\(max\), 0x0100\) AND DATALENGTH\(CONVERT\(varbinary\(max\), \[k\]\)\) = 2/);
   await assert.rejects(verifyRollbackPlan(session, { ...structuredClone(plan), rows: [{ key: ["01); DROP"], before: null, after: null }] } as never));
+});
+
+test("sqlserver drift reports the readable primary key, not the captured hex image", async () => {
+  const { verifyRollbackPlan } = await import("../../src/guard/rollback/verify.ts");
+  const session = {
+    catalog: async () => [],
+    rollbackRead: async () => [{ c_0: "0x00000002", c_1: "0x39" }],
+  } as never;
+  const plan = {
+    dialect: "sqlserver",
+    schema: "dbo",
+    table: "orders",
+    columns: ["id", "amount"],
+    pk: ["id"],
+    pkTypes: ["int"],
+    rows: [{ key: ["00000002"], displayKey: ["2"], before: ["00000002", "34"], after: ["00000002", "38"] }],
+  };
+  const result = await verifyRollbackPlan(session, plan as never);
+  assert.equal(result.status, "drifted");
+  assert.deepEqual(result.drifted, [["2"]]);
 });

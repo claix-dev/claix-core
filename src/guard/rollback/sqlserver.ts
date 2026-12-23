@@ -92,7 +92,7 @@ function lex(sql: string): Token[] {
   // quoted identifiers whose meaning depends on session SET options, and any
   // non-whitelisted shape never contribute SQL to a capture read.
   const token =
-    /[ \t\r\n]+|(?:[Nn])?'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]|0[xX][0-9a-fA-F]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[A-Za-z_][A-Za-z0-9_$]*|<>|!=|<=|>=|[?().,;=<>+*/%\-]/gyu;
+    /[ \t\r\n]+|(?:[Nn])?'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]|0[xX][0-9a-fA-F]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|@[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_$]*|<>|!=|<=|>=|[?().,;=<>+*/%\-]/gyu;
   while (token.lastIndex < sql.length) {
     const m = token.exec(sql);
     if (!m) ambiguous();
@@ -112,7 +112,7 @@ function lex(sql: string): Token[] {
       ? "number"
       : /^[A-Za-z_]/u.test(text)
       ? "word"
-      : text === "?"
+      : text === "?" || text.startsWith("@")
       ? "param"
       : "symbol";
     out.push({ kind, text });
@@ -210,12 +210,16 @@ function start(p: Parser, dml: Dml, table: LiveTable): Operation {
   ) ambiguous();
   if (operation === "insert") p.take("INTO");
   if (operation === "delete") p.need("FROM");
-  // The writer's login may have a different default schema. Compare exact names
-  // to avoid case/accent-insensitive resolution under a different collation.
-  if (
-    p.name() !== table.schema || !p.take(".") || p.name() !== table.name ||
-    !safeName(table.schema) || !safeName(table.name)
-  ) ambiguous();
+  // Guard already resolved the live table. Accept the same unqualified name
+  // agents send (`orders`) and a schema-qualified name (`dbo.orders`). Compare
+  // exact names so a different default schema cannot silently retarget.
+  const first = p.name();
+  if (p.take(".")) {
+    if (first !== table.schema || p.name() !== table.name) ambiguous();
+  } else if (first !== table.name) {
+    ambiguous();
+  }
+  if (!safeName(table.schema) || !safeName(table.name)) ambiguous();
   return operation;
 }
 
@@ -365,14 +369,13 @@ function parseWrite(
 }
 
 // Keep metadata visibility and non-table effects in the same predicate used by
-// preflight and the inverse. The DB-level grant is needed for policy/view
-// metadata; explicit metadata denials can obscure otherwise invisible effects.
+// preflight and the inverse. SELECT is enough to see a table the login can
+// already read; explicit metadata denials can obscure otherwise invisible effects.
 function catalog(schema: string, name: string, rowsOnly = false): string {
   const sideEffects = rowsOnly ? "" : `
   AND OBJECTPROPERTY(t.object_id, 'TableHasForeignRef') = 0
-  AND OBJECTPROPERTY(t.object_id, 'TableHasForeignKey') = 0
   AND NOT EXISTS (SELECT 1 FROM sys.triggers AS tr WHERE tr.parent_id = t.object_id)
-  AND NOT EXISTS (SELECT 1 FROM sys.foreign_keys AS fk WHERE fk.parent_object_id = t.object_id OR fk.referenced_object_id = t.object_id)`;
+  AND NOT EXISTS (SELECT 1 FROM sys.foreign_keys AS fk WHERE fk.referenced_object_id = t.object_id)`;
   return `SELECT m.doc, CONVERT(varchar(64), HASHBYTES('SHA2_256', m.doc), 2) AS signature
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
@@ -412,8 +415,11 @@ CROSS APPLY (SELECT (
 ) AS doc) AS m
 WHERE s.name = ${schema} AND t.name = ${name}
   AND s.name NOT IN (N'sys', N'INFORMATION_SCHEMA', N'guest')
-  AND HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') = 1
-  AND HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'VIEW DEFINITION') = 1
+  AND (
+    HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'VIEW DEFINITION') = 1
+    OR HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'SELECT') = 1
+    OR HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'CONTROL') = 1
+  )
   AND NOT EXISTS (SELECT 1 FROM sys.database_permissions AS dp JOIN sys.user_token AS u
     ON u.principal_id = dp.grantee_principal_id WHERE dp.state = 'D'
       AND dp.permission_name IN ('VIEW DEFINITION', 'VIEW SECURITY DEFINITION', 'SELECT', 'CONTROL'))

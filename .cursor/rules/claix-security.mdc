@@ -1,0 +1,39 @@
+---
+description: Security and architecture invariants for the Claix Core engine
+alwaysApply: true
+---
+
+# Claix Core security invariants
+
+These rules apply to every change in this repository. Prefer deny/abort over a permissive fallback.
+
+## Fail-closed evaluation
+
+Ambiguous SQL AST constructs, unsupported clauses, unresolved catalog metadata, three-valued SQL `NULL` uncertainty in policy predicates, or unverifiable row counts must result in `deny` (or abort). Do not invent a permissive fallback.
+
+## Strict READ ONLY preflight and inspection boundary
+
+`Retrieve`, Guard preflight, `rollback verify`, `claix doctor`, `claix init --introspect`, and `claix test` (including `--database-url`) must execute inside `READ ONLY` sessions with short statement/lock timeouts (`<= 5s`) and clean connection release in `finally`.
+
+## Opt-in DML write boundary (`execute_on_allow`)
+
+- Check-only (`executed: false`) remains the default.
+- Write execution applies strictly to single-statement DML (`INSERT`, `UPDATE`, `DELETE`). Reject DDL execution.
+- When `rollback: true`, capture and persist the rollback artifact *before* opening the write transaction.
+- Inside the write transaction, enforce `affected_row_count === expected_row_count` before `COMMIT`. Trigger immediate `ROLLBACK` on any mismatch or error, and mark any pre-captured rollback artifact as `not_applied`.
+
+## Compare-and-swap (CAS) rollback integrity
+
+`rollback apply` requires `allow_apply: true`, acquires an atomic single-claim status transition before opening the DB write session, runs live `READ ONLY` drift verification immediately prior to execution, and executes inside an all-or-nothing transaction without requiring routine/DDL privileges on the target DB.
+
+## Deterministic path (no LLM calls)
+
+Do not introduce LLM calls, probabilistic scoring, or external network requests inside `Retrieve`, `Guard`, `Rollback`, `doctor`, `introspect`, or `policy-test`.
+
+## Secret and data hygiene
+
+Sanitize connection strings, passwords, and secret query parameters from all error messages, CLI `--json` outputs, and logs. Do not write raw customer row payloads into `traces.jsonl`.
+
+## Portable pure modules
+
+Keep `src/doctor/`, `src/introspect/`, and `src/policy-test/` free of `node:*` and filesystem imports so they stay directly portable to Deno / Edge runtimes.

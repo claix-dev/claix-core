@@ -128,7 +128,7 @@ test("SQL Server env defaults to port 1433 and refuses TLS disable", () => {
   assert.equal(env.db?.engine, "sqlserver");
   if (env.db?.engine !== "sqlserver") return;
   assert.equal(env.db.port, 1433);
-  assert.equal(env.db.ssl, "require");
+  assert.equal(env.db.ssl, "verify-full");
   assert.equal(env.db.schema, "dbo");
   const sales = readEnv({
     CLAIX_API_KEY: KEY,

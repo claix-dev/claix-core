@@ -10,13 +10,16 @@ import test, { after } from "node:test";
 import { executeApprovedWrite } from "../src/guard/execute.ts";
 import { findRollback, resolveRollbackRoot } from "../src/guard/rollback/store.ts";
 import { dialectOf } from "../src/guard/session.ts";
+import { withGuardSession } from "../src/guard/session.ts";
+import { verifyRollbackPlan } from "../src/guard/rollback/verify.ts";
+import { e2eParam, e2ePk2, e2eSqlServer } from "./e2e-engine.ts";
 import { testApp } from "./helpers.ts";
+import { mssqlAdmin } from "./mssql-admin.ts";
 
 const enabled = process.env.CLAIX_E2E === "1";
 const writeEnabled = process.env.CLAIX_E2E_WRITE === "1";
 const db = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
-const mysql = process.env.CLAIX_DB_ENGINE !== "postgres";
-const p = (n: number) => (mysql ? "?" : `$${n}`);
+const p = e2eParam;
 
 function configDir(execute: boolean, allowApply: boolean): string {
   const dir = mkdtempSync(path.join(tmpdir(), "claix-e2e-exec-"));
@@ -116,6 +119,62 @@ test("e2e execute: allow writes, redeem, drift, apply and double apply", { skip:
   const root = resolveRollbackRoot(dataDir, ".claix/rollbacks");
   const record = findRollback(root, captured.body.decision_id);
   assert.ok(record);
+  assert.ok(record.probes, "rollback artifact is captured before the write");
+  assert.equal(record.executionStatus, "executed");
+
+  const ready = await withGuardSession(ctx.target, (session) => verifyRollbackPlan(session, record.probes!));
+  assert.equal(ready.status, "ready_to_revert", JSON.stringify(ready));
+
+  adminSql("update orders set amount = 99 where id = 2");
+  const driftCheck = await withGuardSession(ctx.target, (session) => verifyRollbackPlan(session, record.probes!));
+  assert.equal(driftCheck.status, "drifted", JSON.stringify(driftCheck));
+  assert.deepEqual(driftCheck.drifted, [[e2ePk2()]]);
+  adminSql("update orders set amount = 4 where id = 2");
+});
+
+test("e2e execute: SQL Server IDENTITY delete rollback apply needs ALTER", { skip: !enabled || !writeEnabled || !e2eSqlServer }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-e2e-ident-"));
+  mkdirSync(path.join(dir, "guards"), { recursive: true });
+  writeFileSync(path.join(dir, "guards", "orders-delete.yaml"), `
+operation: delete
+rollback: true
+execute_on_allow: true
+rules:
+  - id: single-non-paid-delete
+    title: Delete one non-paid order
+    applies_to: orders
+    effect: allow
+    allow_when:
+      op: and
+      args:
+        - { op: lte, left: { op: row_count }, right: { op: lit, type: number, value: "1" } }
+        - { op: ne, left: { op: col, row: old, column: status }, right: { op: lit, type: text, value: paid } }
+    deny_message: Only single-row deletes of orders that are not paid are permitted.
+`);
+  writeFileSync(path.join(dir, "rollback.yaml"), "allow_apply: true\n");
+
+  mssqlAdmin("REVOKE ALTER ON dbo.orders FROM claix_agent;", "shop");
+  const deniedApp = testApp(db, dir);
+  const deniedWrite = await deniedApp.call("POST", "/check-sql", { sql: "delete from orders where id = 2" });
+  assert.equal(deniedWrite.body.executed, true, JSON.stringify(deniedWrite.body));
+  const deniedApply = await deniedApp.callAdmin("POST", `/rollback/${deniedWrite.body.decision_id}/apply`);
+  assert.notEqual(deniedApply.status, 200, JSON.stringify(deniedApply.body));
+  mssqlAdmin(`
+    SET IDENTITY_INSERT dbo.orders ON;
+    IF NOT EXISTS (SELECT 1 FROM dbo.orders WHERE id = 2)
+      INSERT INTO dbo.orders (id, customer_id, amount, status) VALUES (2, 1, 890.50, N'open');
+    SET IDENTITY_INSERT dbo.orders OFF;
+    UPDATE dbo.orders SET amount = 890.50, status = N'open' WHERE id = 2;
+  `, "shop");
+
+  mssqlAdmin("GRANT ALTER ON dbo.orders TO claix_agent;", "shop");
+  const allowedApp = testApp(db, dir);
+  const removed = await allowedApp.call("POST", "/check-sql", { sql: "delete from orders where id = 2" });
+  assert.equal(removed.body.executed, true, JSON.stringify(removed.body));
+  assert.equal(removed.body.affected_row_count, 1);
+  const applied = await allowedApp.callAdmin("POST", `/rollback/${removed.body.decision_id}/apply`);
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  assert.equal(applied.body.status, "applied");
 });
 
 test("e2e execute: mismatch rolls back on the live engine", { skip: !enabled || !writeEnabled }, async () => {
@@ -150,6 +209,17 @@ insert into orders (id, customer_id, amount, status) values
   (4, 3, 75.25, 'open');
 `;
 
+const SEED_ORDERS_MSSQL = `
+DELETE FROM dbo.orders;
+SET IDENTITY_INSERT dbo.orders ON;
+INSERT INTO dbo.orders (id, customer_id, amount, status) VALUES
+  (1, 1, 120.00, N'paid'),
+  (2, 1, 890.50, N'open'),
+  (3, 3, 15400.00, N'paid'),
+  (4, 3, 75.25, N'open');
+SET IDENTITY_INSERT dbo.orders OFF;
+`;
+
 function adminSql(sql: string) {
   const engine = process.env.CLAIX_DB_ENGINE ?? "postgres";
   const host = process.env.CLAIX_DB_HOST ?? "127.0.0.1";
@@ -165,6 +235,9 @@ function adminSql(sql: string) {
       cmd: "docker",
       args: ["exec", "-e", `PGPASSWORD=${process.env.CLAIX_E2E_PG_ADMIN_PASSWORD ?? "shop_owner_dev"}`, "claix-e2e-pg", "psql", "-U", "shop_owner", "-d", "shop", "-v", "ON_ERROR_STOP=1", "-q", "-c", sql],
     });
+  } else if (engine === "sqlserver") {
+    mssqlAdmin(sql, "shop");
+    return;
   } else {
     const client = engine === "mariadb" ? "mariadb" : "mysql";
     const password = process.env.CLAIX_E2E_MYSQL_ADMIN_PASSWORD ?? "root_dev";
@@ -194,6 +267,12 @@ function restoreShop() {
     adminSql("revoke usage, select on all sequences in schema public from claix_agent;");
     adminSql(SEED_ORDERS);
     adminSql("select setval(pg_get_serial_sequence('orders', 'id'), 4);");
+    return;
+  }
+  if (engine === "sqlserver") {
+    adminSql("REVOKE INSERT, UPDATE, DELETE, ALTER ON dbo.orders FROM claix_agent;");
+    adminSql("GRANT SELECT ON dbo.orders TO claix_agent;");
+    adminSql(SEED_ORDERS_MSSQL);
     return;
   }
   adminSql("revoke insert, update, delete on shop.* from 'claix_agent'@'%';");

@@ -18,10 +18,37 @@ type SqlServerFrame = { value: string | null; raw: string | null };
 type SqlServerCapture = {
   schema: string;
   table: string;
-  columns: { name: string; pk: number }[];
+  columns: { name: string; pk: number; base: string }[];
   operation: "insert" | "update" | "delete";
   rows: { before: SqlServerFrame[]; after: SqlServerFrame[] }[];
 };
+
+const sqlServerBinaryPk = new Set(["binary", "varbinary", "timestamp", "rowversion"]);
+
+/** Decode a captured SQL Server PK carrier into the value operators see in other engines. */
+export function sqlServerDisplayKey(base: string, frame: SqlServerFrame | undefined): string | null {
+  if (!frame || frame.raw == null) return null;
+  if (frame.value == null) return sqlServerDisplayKeyFromRaw(base, frame.raw);
+  if (sqlServerBinaryPk.has(base)) return `0x${frame.value}`;
+  try {
+    return Buffer.from(frame.value, "hex").toString("utf16le");
+  } catch {
+    return sqlServerDisplayKeyFromRaw(base, frame.raw);
+  }
+}
+
+export function sqlServerDisplayKeyFromRaw(base: string, hex: string): string | null {
+  if (!/^(?:[0-9a-f]{2})+$/iu.test(hex)) return hex;
+  const buf = Buffer.from(hex, "hex");
+  if (base === "tinyint" && buf.length === 1) return String(buf[0]);
+  if (base === "smallint" && buf.length === 2) return String(buf.readInt16BE());
+  if (base === "int" && buf.length === 4) return String(buf.readInt32BE());
+  if (base === "bigint" && buf.length === 8) return buf.readBigInt64BE().toString();
+  if (base === "bit" && buf.length >= 1) return buf[buf.length - 1] ? "1" : "0";
+  if (base === "nchar" || base === "nvarchar" || base === "sysname") return buf.toString("utf16le");
+  if (sqlServerBinaryPk.has(base)) return `0x${hex}`;
+  return hex;
+}
 
 export const sqliteCell = (cell: SqliteCell): string | null => {
   if (cell.kind === "null") return null;
@@ -89,11 +116,13 @@ export function probesFromSqlServer(capture: SqlServerCapture): RollbackVerifyPl
     const image = capture.operation === "insert" ? row.after : row.before;
     return {
       key: pkIdx.map((i) => image[i]?.raw ?? null),
+      displayKey: pkIdx.map((i) => sqlServerDisplayKey(capture.columns[i].base, image[i])),
       before: capture.operation === "insert" ? null : row.before.map((frame) => frame.raw),
       after: capture.operation === "delete" ? null : row.after.map((frame) => frame.raw),
     };
   });
-  return { dialect: "sqlserver", schema: capture.schema, table: capture.table, columns, pk, rows };
+  const pkTypes = pkIdx.map((i) => capture.columns[i].base);
+  return { dialect: "sqlserver", schema: capture.schema, table: capture.table, columns, pk, rows, pkTypes };
 }
 
 export function imagesEqual(left: (string | null)[] | null, right: (string | null)[] | null): boolean {

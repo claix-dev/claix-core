@@ -293,7 +293,7 @@ A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE
 
 ## SQL Server and SQLite
 
-Same Guard as PostgreSQL/MySQL for DML checks and DML rollback. Unqualified names resolve to `dbo` / `main` (override with `CLAIX_DB_SCHEMA`). SQL Server needs TLS (`require` or `verify-full`). SQLite is `CLAIX_DB_PATH`. Preflight opens the file read-only; `execute_on_allow` and rollback apply use a separate write handle.
+Same Guard as PostgreSQL/MySQL for DML checks and DML rollback. Unqualified names resolve to `dbo` / `main` (override with `CLAIX_DB_SCHEMA`). SQL Server needs TLS and verifies the certificate by default (`verify-full`). Accept a local self-signed certificate only with `CLAIX_DB_SSL=require` or a URL flag `trustServerCertificate=true` / `sslmode=no-verify`. SQLite is `CLAIX_DB_PATH`. Preflight opens the file read-only; `execute_on_allow` and rollback apply use a separate write handle.
 
 ```text
 CLAIX_DB_ENGINE=sqlserver
@@ -302,7 +302,7 @@ CLAIX_DB_PORT=1433
 CLAIX_DB_NAME=app
 CLAIX_DB_USER=claix_agent
 CLAIX_DB_PASSWORD=
-CLAIX_DB_SSL=require
+CLAIX_DB_SSL=verify-full
 ```
 
 ```text

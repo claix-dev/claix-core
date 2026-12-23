@@ -25,7 +25,7 @@ const ISSUES: Record<string, string> = {
   timeout: "The database did not answer in time.",
   retrieve_only: "This engine is retrieve-only. Guard allows reads and denies writes.",
   unsupported_version: "SQL Server 2017 or newer is required. Azure SQL is accepted from version 12.",
-  tls_failed: "The SQL Server did not accept TLS. Use require for a self-signed certificate, or verify-full with CLAIX_DB_SSL_CA.",
+  tls_failed: "The SQL Server TLS certificate could not be verified. Use verify-full with a trusted certificate, or set trustServerCertificate=true / CLAIX_DB_SSL=require for a local self-signed certificate.",
 };
 
 function fail(code: string): never {

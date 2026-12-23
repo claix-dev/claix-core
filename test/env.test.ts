@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { EnvError, readEnv } from "../src/env.ts";
+import { EnvError, readEnv, sqlServerSslFromUrl } from "../src/env.ts";
 
 const KEY = "k".repeat(24);
 const DB = { CLAIX_DB_ENGINE: "postgres", CLAIX_DB_HOST: "db", CLAIX_DB_NAME: "app", CLAIX_DB_USER: "claix_agent", CLAIX_DB_PASSWORD: "pw" };
@@ -52,6 +52,20 @@ test("ssl defaults to require and disable is only for local hosts", () => {
   const required = readEnv({ CLAIX_API_KEY: KEY, ...DB }).db;
   assert.equal(required?.engine, "postgres");
   if (required?.engine === "postgres") assert.equal(required.ssl, "require");
+  const sqlserver = readEnv({
+    CLAIX_API_KEY: KEY,
+    CLAIX_DB_ENGINE: "sqlserver",
+    CLAIX_DB_HOST: "sql.internal",
+    CLAIX_DB_NAME: "app",
+    CLAIX_DB_USER: "claix_agent",
+    CLAIX_DB_PASSWORD: "pw",
+  }).db;
+  assert.equal(sqlserver?.engine, "sqlserver");
+  if (sqlserver?.engine === "sqlserver") assert.equal(sqlserver.ssl, "verify-full");
+  assert.equal(sqlServerSslFromUrl(new URL("sqlserver://claix_agent:pw@127.0.0.1:1433/shop")), null);
+  assert.equal(sqlServerSslFromUrl(new URL("sqlserver://claix_agent:pw@127.0.0.1:1433/shop?trustServerCertificate=true")), "require");
+  assert.equal(sqlServerSslFromUrl(new URL("sqlserver://claix_agent:pw@127.0.0.1:1433/shop?sslmode=no-verify")), "require");
+  assert.equal(sqlServerSslFromUrl(new URL("sqlserver://claix_agent:pw@sql.internal:1433/app?TrustServerCertificate=false")), "verify-full");
   const remote = readEnv({ CLAIX_API_KEY: KEY, ...DB, CLAIX_DB_HOST: "db.example.com", CLAIX_DB_SSL: "disable" });
   assert.equal(remote.db, null);
   assert.match(remote.dbIssues[0], /only allowed for localhost/);

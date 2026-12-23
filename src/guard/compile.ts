@@ -189,6 +189,21 @@ class Compiler {
     return columnValueType(col.type);
   }
 
+  isBoolean(e: Expr, scope: Scope): boolean {
+    switch (e.op) {
+      case "lit":
+        return e.type === "boolean";
+      case "col":
+        return this.columnType(e.column) === "boolean";
+      case "ref": {
+        const col = scope.get(e.alias)?.columns.find((item) => item.name === e.column);
+        return col !== undefined && columnValueType(col.type) === "boolean";
+      }
+      default:
+        return false;
+    }
+  }
+
   isText(e: Expr, scope: Scope): boolean {
     switch (e.op) {
       case "lit":
@@ -263,7 +278,9 @@ class Compiler {
         const r = this.expr(e.right, scope, row);
         const op = { eq: "=", ne: "<>", lt: "<", lte: "<=", gt: ">", gte: ">=" }[e.op];
         const text = this.isText(e.left, scope) || this.isText(e.right, scope);
-        const side = (sql: string) => text ? exactText(d, sql) : sql;
+        // SQL Server predicates are not values: (bit <> 0) = (1=1) is a syntax error.
+        const bool = d === "sqlserver" && (e.op === "eq" || e.op === "ne") && (this.isBoolean(e.left, scope) || this.isBoolean(e.right, scope));
+        const side = (sql: string) => text ? exactText(d, sql) : bool ? bitExpr(d, sql) : sql;
         return { sql: `(${side(l.sql)} ${op} ${side(r.sql)})`, unk: [...l.unk, ...r.unk] };
       }
       case "in":

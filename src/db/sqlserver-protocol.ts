@@ -172,17 +172,19 @@ export function buildLogin7(input: LoginInput): Uint8Array {
   return concat([fixed, ...parts]);
 }
 
-export function buildSqlBatch(sql: string): Uint8Array {
+export function buildSqlBatch(sql: string, transactionDescriptor: Uint8Array = new Uint8Array(8)): Uint8Array {
   const header = new Uint8Array(22);
   putU32le(header, 0, 22);
   putU32le(header, 4, 18);
   header[8] = 2;
+  header.set(transactionDescriptor.subarray(0, 8), 10);
   putU32le(header, 18, 1);
   return concat([header, utf16le(sql)]);
 }
 
-export function encodePackets(type: number, payload: Uint8Array): Uint8Array {
-  const chunk = PACKET_SIZE - 8;
+export function encodePackets(type: number, payload: Uint8Array, packetSize = PACKET_SIZE): Uint8Array {
+  const size = packetSize >= 512 && packetSize <= 32767 ? packetSize : PACKET_SIZE;
+  const chunk = size - 8;
   const parts: Uint8Array[] = [];
   let packetId = 1;
   const total = Math.max(payload.length, 0);
@@ -216,6 +218,8 @@ export type ParsedTokens = {
   doneError: boolean;
   route: SqlRoute | null;
   rowCount: number;
+  packetSize: number | null;
+  transaction: Uint8Array | null;
 };
 
 type Col = {
@@ -314,12 +318,12 @@ function readBytes(cur: Cursor, col: Col): Uint8Array | null {
   const plp = col.max === 0xffff && (col.type === 0xa5 || col.type === 0xa7 || col.type === 0xe7 || col.type === 0xf1);
   if (plp) return readPlp(cur);
   if (col.type === 0xe7 || col.type === 0xef || col.type === 0xa7 || col.type === 0xaf || col.type === 0xa5 || col.type === 0xad) {
-    const chars = cur.u16();
-    if (chars === 0xffff) return null;
-    const width = col.type === 0xe7 || col.type === 0xef ? 2 : 1;
-    return cur.take(chars * width);
+    // TDS length for CHAR/VARCHAR/NCHAR/NVARCHAR/BINARY is a byte count, not a character count.
+    const length = cur.u16();
+    if (length === 0xffff) return null;
+    return cur.take(length);
   }
-  if (col.type === 0x26 || col.type === 0x68 || col.type === 0x6d || col.type === 0x6e || col.type === 0x6f || col.type === 0x24 || col.type === 0x6a || col.type === 0x6c) {
+  if (col.type === 0x26 || col.type === 0x68 || col.type === 0x6d || col.type === 0x6e || col.type === 0x6f || col.type === 0x24 || col.type === 0x6a || col.type === 0x6c || col.type === 0x37 || col.type === 0x3f || col.type === 0x29 || col.type === 0x2a || col.type === 0x2b) {
     const length = cur.u8();
     if (length === 0) return null;
     return cur.take(length);
@@ -364,6 +368,9 @@ function decodeValue(col: Col, raw: Uint8Array | null): unknown {
   if (col.type === 0x24) return decodeGuid(raw);
   if (col.type === 0x3d || col.type === 0x6f) return decodeDatetime(raw);
   if (col.type === 0x28) return decodeDate(raw);
+  if (col.type === 0x29) return decodeTime(raw, col.scale);
+  if (col.type === 0x2a) return decodeDatetime2(raw, col.scale);
+  if (col.type === 0x2b) return decodeDatetimeOffset(raw, col.scale);
   if (col.type === 0xa5 || col.type === 0xad) return raw.byteLength > 256 ? { binary_bytes: raw.byteLength } : Array.from(raw);
   return decodeUtf16le(raw.byteLength % 2 === 0 ? raw : widenLatin1(raw));
 }
@@ -391,9 +398,9 @@ function decodeGuid(bytes: Uint8Array): string {
 
 function decodeDate(bytes: Uint8Array): string {
   const days = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
-  const date = new Date(Date.UTC(1, 0, 1));
-  date.setUTCDate(date.getUTCDate() + days);
-  return date.toISOString().slice(0, 10);
+  // SQL Server DATE day 0 is 0001-01-01. Date.UTC(1, 0, 1) is wrong: years 0-99 map to 1900-1999.
+  const utc = Date.UTC(1970, 0, 1) + (days - 719_162) * 86_400_000;
+  return new Date(utc).toISOString().slice(0, 10);
 }
 
 function decodeDatetime(bytes: Uint8Array): string {
@@ -403,6 +410,47 @@ function decodeDatetime(bytes: Uint8Array): string {
   const ticks = view.getUint32(4, true);
   const ms = Date.UTC(1900, 0, 1) + days * 86_400_000 + Math.round(ticks / 0.3);
   return new Date(ms).toISOString().replace(".000Z", "Z");
+}
+
+function unsignedLe(bytes: Uint8Array): bigint {
+  let n = 0n;
+  for (let i = 0; i < bytes.length; i++) n |= BigInt(bytes[i]) << BigInt(8 * i);
+  return n;
+}
+
+function pad2(value: bigint | number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** TIME / DATETIME2 / DATETIMEOFFSET clock: scale 0-7, 3-5 little-endian bytes. */
+function decodeTime(bytes: Uint8Array, scale: number): string {
+  const ticks = unsignedLe(bytes);
+  const factor = 10n ** BigInt(Math.max(0, Math.min(scale, 7)));
+  const seconds = ticks / factor;
+  const frac = ticks % factor;
+  const hh = seconds / 3600n;
+  const mm = (seconds % 3600n) / 60n;
+  const ss = seconds % 60n;
+  const clock = `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
+  if (scale <= 0) return clock;
+  return `${clock}.${frac.toString().padStart(scale, "0")}`;
+}
+
+function decodeDatetime2(bytes: Uint8Array, scale: number): string {
+  if (bytes.length < 4) return decodeDate(bytes);
+  const timeLen = bytes.length - 3;
+  const date = decodeDate(bytes.subarray(timeLen));
+  return `${date}T${decodeTime(bytes.subarray(0, timeLen), scale)}`;
+}
+
+function decodeDatetimeOffset(bytes: Uint8Array, scale: number): string {
+  if (bytes.length < 6) return decodeDatetime2(bytes, scale);
+  const stamp = decodeDatetime2(bytes.subarray(0, bytes.length - 2), scale);
+  const view = new DataView(bytes.buffer, bytes.byteOffset + bytes.byteLength - 2, 2);
+  const offset = view.getInt16(0, true);
+  const sign = offset < 0 ? "-" : "+";
+  const abs = Math.abs(offset);
+  return `${stamp}${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 }
 
 function readColumn(cur: Cursor): Col {
@@ -427,13 +475,38 @@ function readError(cur: Cursor, token: number): SqlError | null {
   return null;
 }
 
-/** Azure SQL puts the real server in an ENVCHANGE routing token (type 0x14). */
-function readEnvChange(cur: Cursor): SqlRoute | null {
+function envVarchar(cur: Cursor, end: number): string {
+  if (cur.i >= end) return "";
+  const chars = cur.u8();
+  if (chars === 0 || cur.i + chars * 2 > end) return "";
+  return cur.text(chars);
+}
+
+function envVarbyte(cur: Cursor, end: number): Uint8Array {
+  if (cur.i >= end) return new Uint8Array();
+  const n = cur.u8();
+  if (n === 0 || cur.i + n > end) return new Uint8Array();
+  return cur.take(n);
+}
+
+/** Azure SQL puts the real server in an ENVCHANGE routing token (type 0x14). Type 4 is packet size. Types 8-10 carry the transaction descriptor. */
+function readEnvChange(cur: Cursor): { route: SqlRoute | null; packetSize: number | null; transaction: Uint8Array | null } {
   const length = cur.u16();
   const start = cur.i;
   const end = start + length;
   const type = cur.u8();
   let route: SqlRoute | null = null;
+  let packetSize: number | null = null;
+  let transaction: Uint8Array | null = null;
+  if (type === 4) {
+    const size = Number(envVarchar(cur, end));
+    if (Number.isInteger(size) && size >= 512 && size <= 32767) packetSize = size;
+  }
+  if (type === 8) {
+    const next = envVarbyte(cur, end);
+    if (next.length === 8) transaction = next;
+  }
+  if (type === 9 || type === 10) transaction = new Uint8Array(8);
   if (type === 0x14 && cur.i + 7 <= end) {
     const newLength = cur.u16();
     const valueEnd = cur.i + newLength;
@@ -448,7 +521,7 @@ function readEnvChange(cur: Cursor): SqlRoute | null {
     }
   }
   if (cur.i < end) cur.skip(end - cur.i);
-  return route;
+  return { route, packetSize, transaction };
 }
 
 function nullBitmap(cur: Cursor, count: number): boolean[] {
@@ -465,6 +538,8 @@ export function parseTokens(payload: Uint8Array): ParsedTokens {
   let doneError = false;
   let route: SqlRoute | null = null;
   let rowCount = 0;
+  let packetSize: number | null = null;
+  let transaction: Uint8Array | null = null;
 
   while (cur.rest() > 0) {
     const token = cur.u8();
@@ -510,7 +585,9 @@ export function parseTokens(payload: Uint8Array): ParsedTokens {
     }
     if (token === 0xe3) {
       const found = readEnvChange(cur);
-      if (found) route = found;
+      if (found.route) route = found.route;
+      if (found.packetSize) packetSize = found.packetSize;
+      if (found.transaction) transaction = found.transaction;
       continue;
     }
     if (token === 0xa4 || token === 0xa5 || token === 0xa9 || token === 0xac || token === 0xae || token === 0xed) {
@@ -521,5 +598,5 @@ export function parseTokens(payload: Uint8Array): ParsedTokens {
     throw Object.assign(new Error("token"), { code: "PROTOCOL", token });
   }
 
-  return { rows, loginAck, error, doneError, route, rowCount };
+  return { rows, loginAck, error, doneError, route, rowCount, packetSize, transaction };
 }

@@ -6,7 +6,7 @@ import path from "node:path";
 import { parseArgs, parseEnv } from "node:util";
 import { ConfigError, defaultSchemaFor, loadConfig } from "./config/index.ts";
 import { createContext, createLogger } from "./context.ts";
-import { EnvError, readEnv } from "./env.ts";
+import { EnvError, readEnv, sqlServerSslFromUrl } from "./env.ts";
 import { maybeVersionCheck } from "./telemetry/version-check.ts";
 import { Tracer } from "./trace.ts";
 import { VERSION } from "./version.ts";
@@ -140,7 +140,11 @@ function applyDatabaseUrl(raw: string) {
   process.env.CLAIX_DB_NAME = decodeURIComponent(url.pathname.replace(/^\//, ""));
   process.env.CLAIX_DB_USER = decodeURIComponent(url.username);
   process.env.CLAIX_DB_PASSWORD = decodeURIComponent(url.password);
-  if (!process.env.CLAIX_DB_SSL) process.env.CLAIX_DB_SSL = "disable";
+  if (engine === "sqlserver") {
+    process.env.CLAIX_DB_SSL = sqlServerSslFromUrl(url) ?? process.env.CLAIX_DB_SSL ?? "verify-full";
+  } else if (!process.env.CLAIX_DB_SSL) {
+    process.env.CLAIX_DB_SSL = "disable";
+  }
 }
 
 async function introspectInit(cwd: string, argv: string[]) {

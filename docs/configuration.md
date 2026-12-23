@@ -17,7 +17,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_DB_PASSWORD` / `_FILE` | Not used for SQLite. |
 | `CLAIX_DB_PATH` | SQLite file. Preflight, Retrieve, and rollback verify open it read-only. `execute_on_allow` and rollback apply use a separate write handle. |
 | `CLAIX_DB_SCHEMA` | Schema for unqualified table names. Default `public`, `CLAIX_DB_NAME`, `dbo`, or `main`. |
-| `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. |
+| `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. SQL Server defaults to `verify-full` and checks the certificate. `require` encrypts and accepts a self-signed certificate; use it only with an explicit local opt-in such as `trustServerCertificate=true` or `sslmode=no-verify`. |
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
 | `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks cloud metadata addresses: `169.254.0.0/16` (also as `::169.254...` and NAT64), Alibaba `100.100.100.200`, Azure `168.63.129.16`, `192.0.0.192`. |

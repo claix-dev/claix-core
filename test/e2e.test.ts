@@ -10,14 +10,14 @@ import { readCatalog } from "../src/db/catalog.ts";
 import { validateGuards } from "../src/guard/validate.ts";
 import { validateRoutes } from "../src/retrieve/validate.ts";
 import { quickstartBrain, startFakeModel } from "./fake-model.ts";
+import { e2eParam, e2eSchema } from "./e2e-engine.ts";
 import { API_KEY, QUICKSTART, testApp } from "./helpers.ts";
 
 const enabled = process.env.CLAIX_E2E === "1";
 const db = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
 
 type Case = [name: string, sql: string, expect: string, params?: unknown[]];
-const mysql = process.env.CLAIX_DB_ENGINE !== "postgres";
-const p = (n: number) => mysql ? "?" : `$${n}`;
+const p = e2eParam;
 
 const cases: Case[] = [
   ["small insert", "insert into orders (customer_id, amount) values (1, 50)", "allowed"],
@@ -62,7 +62,7 @@ test("e2e: the guard never writes", { skip: !enabled }, async () => {
   assert.equal(again.body.affected_rows, 1, "the row is still there after an allowed check");
 });
 
-const schema = mysql ? process.env.CLAIX_DB_NAME : "public";
+const schema = e2eSchema();
 
 test("e2e: routes fit the live schema", { skip: !enabled }, async () => {
   const { ctx } = testApp(db);

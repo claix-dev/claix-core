@@ -147,7 +147,7 @@ test("the SQL Server adapter calls the driver with the SQL text only", async () 
   assert.match(adapter, /withSqlServer\(target, BUDGET_MS, \(conn\) => work\(async \(sql\) => \(\{ rows: \(await conn\.query\(sql\)\)\[0\] \}\)\)\)/);
   const driver = readFileSync("src/db/sqlserver.ts", "utf8");
   assert.match(driver, /query: \(sql: string\) => Promise<\[Record<string, unknown>\[\]\]>/);
-  assert.match(driver, /query: async \(sql: string\) => \[await readRows\(conn, sql\)\]/);
+  assert.match(driver, /query: async \(sql: string\) => \[await readRows\(session, sql\)\]/);
   assert.match(driver, /SET LOCK_TIMEOUT \$\{Math\.trunc\(ms\)\}/);
   const target = readFileSync("src/db/target.ts", "utf8");
   assert.match(target, /await sqlserver\.limitStatementTime\(open\)/, "withSqlServer applies LOCK_TIMEOUT before doctor queries");

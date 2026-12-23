@@ -91,7 +91,7 @@ function explain(error: unknown): RetrieveDbError {
     ETIMEDOUT: "The database connection timed out.",
     PROTOCOL_CONNECTION_LOST: "The database connection was lost.",
     HANDSHAKE_NO_SSL_SUPPORT: "The database server does not support TLS. Set CLAIX_DB_SSL=disable only for a local database.",
-    TLS_FAILED: "The SQL Server did not accept TLS. Use require for a self-signed certificate, or verify-full with CLAIX_DB_SSL_CA.",
+    TLS_FAILED: "The SQL Server TLS certificate could not be verified. Use verify-full with a trusted certificate, or set trustServerCertificate=true / CLAIX_DB_SSL=require for a local self-signed certificate.",
     UNSUPPORTED_VERSION: "SQL Server 2017 or newer is required. Azure SQL is accepted from version 12.",
     NOT_SQLITE: "The file is not a SQLite database.",
     SQLITE_WRITABLE: "The SQLite file opened with write permission. Claix only opens it read-only.",
@@ -102,9 +102,17 @@ function explain(error: unknown): RetrieveDbError {
   return new RetrieveDbError(message, !fatal[code]);
 }
 
+/** SQL Server rejects ORDER BY in a derived table unless TOP or OFFSET is present. */
+function sqlServerLimitedSelect(sql: string): string {
+  const inner = sql.trim().replace(/;+\s*$/u, "");
+  const ordered = /\border\s+by\b/i.test(inner) && !/\boffset\b/i.test(inner);
+  const body = ordered ? `${inner} OFFSET 0 ROWS` : inner;
+  return `SET NOCOUNT ON; SELECT TOP (${MAX_ROWS + 1}) * FROM (${body}) AS claix_q`;
+}
+
 export async function runSelect(target: Target, sql: string): Promise<QueryResult> {
   const wrapped = target.settings.engine === "sqlserver"
-    ? `SET NOCOUNT ON; SELECT TOP (${MAX_ROWS + 1}) * FROM (${sql}) AS claix_q`
+    ? sqlServerLimitedSelect(sql)
     : `select * from (${sql}) as claix_q limit ${MAX_ROWS + 1}`;
   const shape = (list: Record<string, unknown>[]): QueryResult => ({
     rows: list.slice(0, MAX_ROWS).map((row) => serialize(row, 0) as Record<string, unknown>),

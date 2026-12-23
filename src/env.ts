@@ -180,11 +180,12 @@ function readDb(source: Source, issues: string[], cwd: string): { db: DbSettings
   const port = portRaw === null ? (engine === "postgres" ? 5432 : engine === "sqlserver" ? 1433 : 3306) : Number(portRaw);
   if (!Number.isInteger(port) || port < 1 || port > 65535) dbIssues.push(`CLAIX_DB_PORT must be a TCP port (got "${portRaw}").`);
 
-  const sslRaw = value(source, "CLAIX_DB_SSL")?.toLowerCase() ?? "require";
+  // SQL Server verifies the certificate unless the operator opts into a self-signed cert.
+  const sslRaw = value(source, "CLAIX_DB_SSL")?.toLowerCase() ?? (engine === "sqlserver" ? "verify-full" : "require");
   const ssl = (["disable", "require", "verify-full"] as const).find((mode) => mode === sslRaw);
   if (!ssl) dbIssues.push(`CLAIX_DB_SSL must be disable, require or verify-full (got "${sslRaw}").`);
   if (engine === "sqlserver" && ssl === "disable") {
-    dbIssues.push("CLAIX_DB_SSL=disable is not available for SQL Server. Use require, or verify-full with CLAIX_DB_SSL_CA.");
+    dbIssues.push("CLAIX_DB_SSL=disable is not available for SQL Server. Use verify-full, or require with trustServerCertificate=true for a self-signed certificate.");
   } else if (ssl === "disable" && host && !isLocalHost(host)) {
     dbIssues.push(`CLAIX_DB_SSL=disable is only allowed for localhost and single-label hosts such as a compose service name (got "${host}"). Use require.`);
   }
@@ -201,6 +202,34 @@ function readDb(source: Source, issues: string[], cwd: string): { db: DbSettings
   const schema = readSchema(source, engine === "postgres" ? "public" : engine === "sqlserver" ? "dbo" : (database ?? "public"), dbIssues);
   if (dbIssues.length > 0 || !schema || !engine || !host || !database || !user || !password || !ssl) return { db: null, dbIssues };
   return { db: { engine, host, port, database, user, password, ssl, ca, schema }, dbIssues: [] };
+}
+
+function urlFlag(url: URL, name: string): string | null {
+  const want = name.toLowerCase();
+  for (const [key, raw] of url.searchParams) {
+    if (key.toLowerCase() === want) return raw.trim().toLowerCase();
+  }
+  return null;
+}
+
+function truthyFlag(raw: string | null): boolean {
+  return raw === "true" || raw === "yes" || raw === "1";
+}
+
+function falsyFlag(raw: string | null): boolean {
+  return raw === "false" || raw === "no" || raw === "0";
+}
+
+/**
+ * SQL Server URL TLS opt-in. `trustServerCertificate=true` and `sslmode=no-verify`
+ * skip certificate checks. Unspecified URLs verify.
+ */
+export function sqlServerSslFromUrl(url: URL): "require" | "verify-full" | null {
+  const trust = urlFlag(url, "trustServerCertificate");
+  const sslmode = urlFlag(url, "sslmode");
+  if (truthyFlag(trust) || sslmode === "no-verify") return "require";
+  if (falsyFlag(trust) || sslmode === "verify-full" || sslmode === "verify-ca") return "verify-full";
+  return null;
 }
 
 /** Keys that ship in the repo, the compose quickstart and the docs. Never acceptable off loopback. */

@@ -92,7 +92,7 @@ export function isDbPermissionError(error: unknown): boolean {
   if (PERMISSION_CODES.has(code) || PERMISSION_CODES.has(errno)) return true;
   if (errcode === 3 || errcode === 8) return true;
   const message = error instanceof Error ? error.message : "";
-  return /SQLITE_READONLY|SQLITE_PERM|readonly database|read-only|permission denied|command denied|access denied/i.test(message);
+  return /SQLITE_READONLY|SQLITE_PERM|readonly database|read-only|permission denied|permission was denied|command denied|access denied/i.test(message);
 }
 
 export function executeOnAllowFor(

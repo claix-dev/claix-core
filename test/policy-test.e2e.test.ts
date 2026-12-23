@@ -5,25 +5,49 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { dropMssqlDatabase, dropMssqlLogin, mssqlAdmin, mssqlHealthy } from "./mssql-admin.ts";
 
 const enabled = process.env.CLAIX_E2E === "1";
 const ROLE = "claix_ptest_ro";
 const PASSWORD = "claix_ptest_ro_dev";
+const MSSQL_PASSWORD = "ClaixPtest_9x";
 const DB = "claix_policy_test_e2e";
 
-type Engine = { name: "postgres" | "mysql" | "mariadb"; port: number; container: string };
+type Engine = { name: "postgres" | "mysql" | "mariadb" | "sqlserver"; port: number; container: string };
 
 const engines: Engine[] = [
   { name: "postgres", port: 5432, container: "claix-e2e-pg" },
   { name: "mysql", port: 3306, container: "claix-e2e-mysql" },
   { name: "mariadb", port: 3307, container: "claix-e2e-maria" },
+  { name: "sqlserver", port: 1433, container: "claix-e2e-mssql" },
 ];
+
+function enginePassword(engine: Engine) {
+  return engine.name === "sqlserver" ? MSSQL_PASSWORD : PASSWORD;
+}
 
 function sh(container: string, args: string[], input: string) {
   execFileSync("docker", ["exec", "-i", container, ...args], { input, stdio: ["pipe", "pipe", "pipe"] });
 }
 
 function setup(engine: Engine) {
+  if (engine.name === "sqlserver") {
+    dropMssqlDatabase(DB);
+    dropMssqlLogin(ROLE);
+    mssqlAdmin(`
+      CREATE LOGIN [${ROLE}] WITH PASSWORD = N'${MSSQL_PASSWORD}', CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;
+      CREATE DATABASE [${DB}];
+    `);
+    mssqlAdmin(`
+      CREATE USER [${ROLE}] FOR LOGIN [${ROLE}];
+      CREATE TABLE dbo.orders (id int IDENTITY(1,1) PRIMARY KEY, tenant_id int NOT NULL, status nvarchar(20) NOT NULL, amount decimal(12,2) NOT NULL);
+      SET IDENTITY_INSERT dbo.orders ON;
+      INSERT INTO dbo.orders (id, tenant_id, status, amount) VALUES (1, 10, N'pending', 40), (2, 10, N'paid', 500), (3, 20, N'pending', 25);
+      SET IDENTITY_INSERT dbo.orders OFF;
+      GRANT SELECT ON dbo.orders TO [${ROLE}];
+    `, DB);
+    return;
+  }
   if (engine.name === "postgres") {
     sh(engine.container, ["psql", "-U", "shop_owner", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q"], `
       drop database if exists ${DB};
@@ -56,6 +80,11 @@ function setup(engine: Engine) {
 }
 
 function teardown(engine: Engine) {
+  if (engine.name === "sqlserver") {
+    dropMssqlDatabase(DB);
+    dropMssqlLogin(ROLE);
+    return;
+  }
   if (engine.name === "postgres") {
     sh(engine.container, ["psql", "-U", "shop_owner", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q"], `
       select pg_terminate_backend(pid) from pg_stat_activity where datname = '${DB}' and pid <> pg_backend_pid();
@@ -74,7 +103,7 @@ function writeProject(dir: string, engine: Engine) {
   mkdirSync(path.join(dir, "claix", "agents"), { recursive: true });
   mkdirSync(path.join(dir, "claix", "guards"), { recursive: true });
   mkdirSync(path.join(dir, "claix", "tests"), { recursive: true });
-  const table = engine.name === "postgres" ? "public.orders" : `${DB}.orders`;
+  const table = engine.name === "postgres" ? "public.orders" : engine.name === "sqlserver" ? "dbo.orders" : `${DB}.orders`;
   writeFileSync(path.join(dir, "claix", "routes", "orders.yaml"), `
 kind: open
 tables:
@@ -162,11 +191,12 @@ cases:
 
 function databaseUrl(engine: Engine) {
   const scheme = engine.name === "postgres" ? "postgres" : engine.name;
-  return `${scheme}://${ROLE}:${PASSWORD}@127.0.0.1:${engine.port}/${DB}`;
+  const auth = `${scheme}://${ROLE}:${encodeURIComponent(enginePassword(engine))}@127.0.0.1:${engine.port}/${DB}`;
+  return engine.name === "sqlserver" ? `${auth}?trustServerCertificate=true` : auth;
 }
 
 for (const engine of engines) {
-  test(`policy-test e2e ${engine.name}: live READ ONLY cases pass and fixture suites skip`, { skip: !enabled }, () => {
+  test(`policy-test e2e ${engine.name}: live READ ONLY cases pass and fixture suites skip`, { skip: !enabled || (engine.name === "sqlserver" && !mssqlHealthy()) }, () => {
     const cwd = mkdtempSync(path.join(tmpdir(), "claix-policy-e2e-"));
     try {
       setup(engine);
@@ -179,11 +209,12 @@ for (const engine of engines) {
           CLAIX_API_KEY: "policy-test-e2e-key-012345",
           CLAIX_CONFIG_DIR: path.join(cwd, "claix"),
           CLAIX_DATA_DIR: path.join(cwd, "data"),
-          CLAIX_DB_SSL: "disable",
+          ...(engine.name === "sqlserver" ? {} : { CLAIX_DB_SSL: "disable" }),
+          CLAIX_DB_SCHEMA: engine.name === "postgres" ? "public" : engine.name === "sqlserver" ? "dbo" : DB,
         },
       });
       assert.equal(run.status, 0, run.stdout + run.stderr);
-      assert.doesNotMatch(run.stdout, new RegExp(PASSWORD));
+      assert.doesNotMatch(run.stdout, new RegExp(enginePassword(engine)));
       const report = JSON.parse(run.stdout);
       assert.equal(report.ok, true, run.stdout);
       const live = report.suites.find((suite: { name: string }) => suite.name === "live orders");

@@ -62,6 +62,8 @@ export function sessionSettingsFor(engine: SettingsEngine, options: SettingsOpti
       "SET QUOTED_IDENTIFIER ON",
       "SET IMPLICIT_TRANSACTIONS OFF",
       "SET NOCOUNT OFF",
+      // Default TEXTSIZE is 4096 bytes, which silently truncates nvarchar(max).
+      "SET TEXTSIZE 2147483647",
     ];
   }
   return [];

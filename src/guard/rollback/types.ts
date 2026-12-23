@@ -31,6 +31,8 @@ export type RollbackScope = "rows" | "rows_only" | "schema" | "schema_lossy";
 /** Canonical cell used by `claix rollback verify`. Null image means the row is absent. */
 export type RollbackProbeRow = {
   key: (string | null)[];
+  /** Human-readable primary key for CLI/API/MCP drift output. Lookup still uses `key`. */
+  displayKey?: (string | null)[];
   before: (string | null)[] | null;
   after: (string | null)[] | null;
 };

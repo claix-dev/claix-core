@@ -37,7 +37,7 @@ async function read(query: IntrospectQuery, input: IntrospectInput): Promise<Cat
 async function describe(query: IntrospectQuery, schema: string, name: string, kind: "table" | "view"): Promise<RawTable> {
   const object = `OBJECT_ID(${nlit(`[${schema.replace(/]/g, "]]")}].[${name.replace(/]/g, "]]")}]`)})`;
   const cols = await rows(query,
-    `select c.name as name, t.name as data_type, c.is_nullable as nullable, c.is_identity as identity, c.is_computed as computed, c.default_object_id as def ` +
+    `select c.name as name, t.name as data_type, c.is_nullable as nullable, c.is_identity as [identity], c.is_computed as computed, c.default_object_id as def ` +
     `from sys.columns c join sys.types t on t.user_type_id = c.user_type_id where c.object_id = ${object} order by c.column_id`);
   const pk = await rows(query,
     `select c.name as name from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id ` +
