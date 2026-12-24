@@ -256,7 +256,8 @@ export async function retrieve(
       ctx.log.info("retrieve.answered", { agent: scopedAgent.name, route: trace.route, mode: "direct", ok: !trace.error, ms: Date.now() - started });
       if (trace.error) throw new HttpError(502, "query_failed", trace.error, { trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) });
       const value = scopedAgent.responseMode === "raw" ? trace.value as Record<string, unknown> : { value: trace.value };
-      return { route: trace.route, ...value, trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) };
+      const masked = trace.masked_columns;
+      return { route: trace.route, ...value, ...(masked.length && scopedAgent.responseMode !== "raw" ? { masked_columns: masked } : {}), trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) };
     }
     for (const question of request.questions) traces.push(await retriever.ask(question));
   } catch (error) {
@@ -267,9 +268,11 @@ export async function retrieve(
   const failed = traces.some((trace) => trace.error);
   const traceId = record(failed ? "error" : "success");
   ctx.log.info("retrieve.answered", { agent: scopedAgent.name, questions: traces.length, failed: traces.filter((trace) => trace.error).length, ms: Date.now() - started });
+  const masked = [...new Set(traces.flatMap((trace) => trace.masked_columns))].sort((left, right) => left.localeCompare(right));
   return {
     user_ask: request.questions.map((question) => ({ question: question.question, format: question.format })),
     ia_response: traces.map((trace) => trace.error ? { error: trace.error } : trace.value),
+    ...(masked.length ? { masked_columns: masked } : {}),
     trace_id: traceId,
     ...(request.explain ? { explain: traces.map(explainOf) } : {}),
   };

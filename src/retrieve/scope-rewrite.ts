@@ -10,6 +10,7 @@
 // Unscoped agents never call this module.
 
 import { skipLineComment } from "../sql/line-comment.ts";
+import { projectMaskedColumn, type MaskPreset } from "./mask.ts";
 
 export type ScopeEngine = "postgresql" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
 
@@ -197,6 +198,7 @@ export function applyRowScope(
   scope: ScopeRewrite,
   defaultSchema?: string,
   columnsByTable?: ReadonlyMap<string, readonly string[]>,
+  masksByTable?: ReadonlyMap<string, ReadonlyMap<string, MaskPreset>>,
 ): RewriteResult {
   const found = collectRelations(sql, engine, defaultSchema);
   if (!found.ok) return found;
@@ -238,7 +240,7 @@ export function applyRowScope(
     if (!predicate) {
       return fail("Could not apply the row scope: a value is not allowed.");
     }
-    const selectList = projectColumnsSql(relation.key, columnsByTable, engine);
+    const selectList = projectColumnsSql(relation.key, columnsByTable, engine, masksByTable);
     if (!selectList) {
       return fail(
         `Could not apply the row scope: the route does not expose columns for ${relation.key}.`,
@@ -400,25 +402,71 @@ function projectColumnsSql(
   tableKey: string,
   columnsByTable: ReadonlyMap<string, readonly string[]> | undefined,
   engine: ScopeEngine,
+  masksByTable?: ReadonlyMap<string, ReadonlyMap<string, MaskPreset>>,
 ): string | null {
   if (!columnsByTable) return null;
   const columns = columnsByTable.get(tableKey);
   if (!columns || columns.length === 0) return null;
+  const masks = masksByTable?.get(tableKey);
   const quoted: string[] = [];
   const seen = new Set<string>();
   for (const column of columns) {
     if (!COLUMN_RE.test(column) || seen.has(column.toLowerCase())) continue;
     seen.add(column.toLowerCase());
-    quoted.push(quoteIdent(column, engine));
+    quoted.push(projectMaskedColumn(column, masks?.get(column.toLowerCase()), engine));
   }
   return quoted.length > 0 ? quoted.join(", ") : null;
 }
 
+/** Wrap tables and project allowed columns, applying masks, without a tenant predicate. */
+export function applyMaskProjection(
+  sql: string,
+  engine: ScopeEngine,
+  defaultSchema: string | undefined,
+  columnsByTable: ReadonlyMap<string, readonly string[]>,
+  masksByTable: ReadonlyMap<string, ReadonlyMap<string, MaskPreset>>,
+): RewriteResult {
+  const found = collectRelations(sql, engine, defaultSchema);
+  if (!found.ok) return found;
+  if (found.relations.length === 0) {
+    return fail("Could not apply column masks: the query reads no table.");
+  }
+  const counts = new Map<string, number>();
+  for (const relation of found.relations) {
+    counts.set(relation.key, (counts.get(relation.key) ?? 0) + 1);
+    if (!columnsByTable.get(relation.key)?.length) {
+      return fail(`Could not apply column masks: the route does not expose columns for ${relation.key}.`);
+    }
+  }
+  const qualifiers = qualifierEdits(sql, found.tokens, found.relations, counts);
+  if (!qualifiers.ok) return qualifiers;
+  const edits: Edit[] = [...qualifiers.edits];
+  for (const relation of found.relations) {
+    const tableRef = sql.slice(relation.start, relation.tableEnd);
+    const alias = relation.aliasStart != null
+      ? sql.slice(relation.aliasStart, relation.aliasEnd ?? relation.aliasStart)
+      : sql.slice(relation.tableStart, relation.tableEnd);
+    const selectList = projectColumnsSql(relation.key, columnsByTable, engine, masksByTable);
+    if (!selectList) {
+      return fail(`Could not apply column masks: the route does not expose columns for ${relation.key}.`);
+    }
+    edits.push({
+      start: relation.start,
+      end: relation.end,
+      text: `(SELECT ${selectList} FROM ${tableRef}) AS ${alias}`,
+    });
+  }
+  const rewritten = applyEdits(sql, edits);
+  if (rewritten == null) return fail("Could not apply column masks: the query could not be rewritten.");
+  return { ok: true, sql: rewritten };
+}
+
 function quoteIdent(name: string, engine: ScopeEngine): string {
   if (!COLUMN_RE.test(name)) return '""';
-  if (engine === "postgresql" || engine === "sqlite") return `"${name.replace(/"/g, '""')}"`;
-  if (engine === "sqlserver") return `[${name.replace(/]/g, "]]")}]`;
-  return `\`${name.replace(/`/g, "``")}\``;
+  const ident = engine === "postgresql" ? name.toLowerCase() : name;
+  if (engine === "postgresql" || engine === "sqlite") return `"${ident.replace(/"/g, '""')}"`;
+  if (engine === "sqlserver") return `[${ident.replace(/]/g, "]]")}]`;
+  return `\`${ident.replace(/`/g, "``")}\``;
 }
 
 function sqlLiteral(value: ScopeLiteral, engine: ScopeEngine): string | null {

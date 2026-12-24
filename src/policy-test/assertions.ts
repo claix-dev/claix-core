@@ -114,6 +114,28 @@ export function assertRetrieve(expect: RetrieveExpect, actual: RetrieveActual): 
       }
     }
   }
+  if (expect.first_row_matches) {
+    if (actual.row_count === 0) {
+      failures.push(fail(
+        "first_row_matches",
+        expect.first_row_matches,
+        [],
+        "Retrieve returned 0 rows, so first_row_matches could not verify the first row.",
+      ));
+    } else {
+      const row = actual.rows[0];
+      for (const [column, expected] of Object.entries(expect.first_row_matches)) {
+        if (!sameValue(row[column], expected)) {
+          failures.push(fail(
+            "first_row_matches",
+            { [column]: expected },
+            { [column]: row[column] },
+            `First row has ${column}=${JSON.stringify(row[column])}, expected ${JSON.stringify(expected)}.`,
+          ));
+        }
+      }
+    }
+  }
   if (expect.every_row_matches) {
     if (actual.row_count === 0) {
       failures.push(fail(

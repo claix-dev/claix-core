@@ -59,6 +59,7 @@ test("claix demo --json runs the four live scenes and deletes the temporary work
   assert.equal(retrieve.row_count, 5);
   assert.equal(retrieve.other_tenant_rows, 0);
   assert.ok(retrieve.rows.every((row: { tenant_id: number }) => row.tenant_id === 10));
+  assert.ok(retrieve.rows.some((row: { id: number; customer_email: string }) => row.id === 101 && row.customer_email === "a***@acme.com"));
   assert.equal(report.scenes[0].steps[1].allowed, false);
   assert.equal(report.scenes[0].steps[1].code, "sql_rejected");
 

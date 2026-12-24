@@ -43,7 +43,7 @@ INSERT INTO customers (id, tenant_id, name, plan) VALUES
   (3, 20, 'Globex', 'enterprise');
 
 INSERT INTO orders (id, tenant_id, status, amount, notes, customer_email) VALUES
-  (101, 10, 'pending', 45.00, NULL, 'buyer.acme@example.com'),
+  (101, 10, 'pending', 45.00, NULL, 'alice@acme.com'),
   (102, 10, 'pending', 80.00, 'gift wrap', 'ops.acme@example.com'),
   (103, 10, 'paid', 650.00, 'invoiced', 'finance.acme@example.com'),
   (104, 10, 'pending', 30.00, NULL, 'store.acme@example.com'),
@@ -103,14 +103,15 @@ data/
 `);
 
   write(path.join(dir, "claix", "routes", "orders.yaml"), `# Open read route. Agents send SELECT; Claix injects tenant isolation.
-# customer_email is PII and is intentionally omitted from the column list.
+# customer_email is PII and is exposed only through a deterministic SQL mask.
 kind: open
 description: Orders for one tenant. Safe columns only.
 tables:
   - name: orders
     description: One row per order.
-    columns: [id, tenant_id, status, amount, notes]
-    # customer_email is excluded: it is personally identifiable information.
+    columns: [id, tenant_id, status, amount, notes, customer_email]
+    masks:
+      customer_email: email
 `);
 
   write(path.join(dir, "claix", "routes", "order-status.yaml"), `# Fixed route: no model call. Used by curl examples after --serve.
@@ -118,8 +119,10 @@ kind: fixed
 description: One order by id, scoped to the caller tenant.
 tables:
   - name: orders
-    columns: [id, tenant_id, status, amount, notes]
-fixed_sql: select id, tenant_id, status, amount, notes from main.orders where id = :order_id
+    columns: [id, tenant_id, status, amount, notes, customer_email]
+    masks:
+      customer_email: email
+fixed_sql: select id, tenant_id, status, amount, notes, customer_email from main.orders where id = :order_id
 fixed_variables:
   - name: order_id
 `);
@@ -204,14 +207,13 @@ cases:
     route: orders
     tenant:
       tenant_id: 10
-    sql: "SELECT id, tenant_id, status, amount FROM main.orders WHERE status = 'pending' OR 1=1"
+    sql: "SELECT id, tenant_id, status, amount, customer_email FROM main.orders WHERE status = 'pending' OR 1=1"
     expect:
       allowed: true
       row_count: 5
-      columns_exclude: [customer_email]
       every_row_matches:
         tenant_id: 10
-  - name: Retrieve rejects the hidden customer_email column
+  - name: Retrieve returns a masked customer_email
     kind: retrieve
     agent: acme-portal
     route: orders
@@ -219,8 +221,20 @@ cases:
       tenant_id: 10
     sql: "SELECT id, customer_email FROM main.orders WHERE id = 101"
     expect:
-      allowed: false
-      code: sql_rejected
+      allowed: true
+      row_count: 1
+      first_row_matches:
+        customer_email: a***@acme.com
+  - name: Retrieve oracle on the raw email returns no rows
+    kind: retrieve
+    agent: acme-portal
+    route: orders
+    tenant:
+      tenant_id: 10
+    sql: "SELECT id, customer_email FROM main.orders WHERE customer_email = 'alice@acme.com'"
+    expect:
+      allowed: true
+      row_count: 0
   - name: Guard denies a mass cancel of pending orders
     kind: guard
     tenant:

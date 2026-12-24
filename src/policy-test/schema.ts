@@ -44,6 +44,7 @@ const retrieveExpectSchema = z.object({
   columns_include: z.array(z.string().trim().min(1).max(80)).max(200).optional(),
   columns_exclude: z.array(z.string().trim().min(1).max(80)).max(200).optional(),
   every_row_matches: z.record(z.string(), scalar).optional(),
+  first_row_matches: z.record(z.string(), scalar).optional(),
 }).strict();
 
 const retrieveCaseSchema = z.object({
@@ -183,12 +184,12 @@ export function parsePolicyTestYaml(text: string, file: string): ParsedPolicySui
     });
   }
   parsed.data.cases.forEach((item, index) => {
-    if (item.kind === "retrieve" && item.expect.row_count === 0 && item.expect.every_row_matches) {
+    if (item.kind === "retrieve" && item.expect.row_count === 0 && (item.expect.every_row_matches || item.expect.first_row_matches)) {
       extra.push({
         file,
-        line: lineFinder(doc, lineCounter)(["cases", index, "expect", "every_row_matches"]),
-        field: `cases.${index}.expect.every_row_matches`,
-        message: "every_row_matches cannot be combined with row_count: 0. Zero rows cannot prove a per-row match.",
+        line: lineFinder(doc, lineCounter)(["cases", index, "expect", item.expect.first_row_matches ? "first_row_matches" : "every_row_matches"]),
+        field: `cases.${index}.expect.${item.expect.first_row_matches ? "first_row_matches" : "every_row_matches"}`,
+        message: "first_row_matches and every_row_matches cannot be combined with row_count: 0. Zero rows cannot prove a per-row match.",
       });
     }
   });

@@ -35,6 +35,7 @@ export type RetrieveExpect = {
   columns_include?: string[];
   columns_exclude?: string[];
   every_row_matches?: Record<string, unknown>;
+  first_row_matches?: Record<string, unknown>;
 };
 
 export type RetrieveCase = {

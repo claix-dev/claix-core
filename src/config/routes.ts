@@ -3,6 +3,7 @@
 // column to its name; types then come from the live catalog at query time.
 import { z } from "zod";
 import { parseFixedSelect } from "../retrieve/fixed-sql.ts";
+import { isMaskPreset, maskPresetList, type MaskPreset } from "../retrieve/mask.ts";
 import type { ConfigDocument, ConfigIssue } from "./files.ts";
 
 export type RouteColumn = {
@@ -11,6 +12,7 @@ export type RouteColumn = {
   description: string;
   nullable: boolean | null;
   enumValues: string[];
+  mask: MaskPreset | null;
 };
 
 export type RouteTable = { name: string; description: string; columns: RouteColumn[] };
@@ -41,6 +43,7 @@ const columnSchema = z.union([
     description: z.string().max(400).optional(),
     enum_values: z.array(z.string().max(80)).max(40).optional(),
     sensitivity_hint: z.enum(["none", "personal", "high"]).optional(),
+    mask: z.string().trim().min(1).max(40).optional(),
   }).strict(),
 ]);
 
@@ -48,6 +51,7 @@ const tableSchema = z.object({
   name: z.string().regex(TABLE, "write tables as schema.table or table"),
   description: z.string().max(500).optional(),
   columns: z.array(columnSchema).min(1).max(200),
+  masks: z.record(z.string(), z.string().trim().min(1).max(40)).optional(),
 }).strict();
 
 const routeSchema = z.object({
@@ -56,6 +60,7 @@ const routeSchema = z.object({
   description: z.string().trim().max(300).optional(),
   rules: z.string().max(20_000).optional(),
   tables: z.array(tableSchema).max(30).optional(),
+  masks: z.record(z.string(), z.string().trim().min(1).max(40)).optional(),
   fixed_sql: z.string().max(50_000).optional(),
   fixed_variables: z.array(z.union([
     z.string().regex(VARIABLE),
@@ -85,19 +90,62 @@ export function loadRoutes(documents: ConfigDocument[], issues: ConfigIssue[], d
       name: qualify(table.name, defaultSchema),
       description: table.description ?? "",
       columns: table.columns.map((column) => typeof column === "string"
-        ? { name: column, type: null, description: "", nullable: null, enumValues: [] }
-        : { name: column.name, type: column.type ?? null, description: column.description ?? "", nullable: column.nullable ?? null, enumValues: column.enum_values ?? [] }),
+        ? { name: column, type: null, description: "", nullable: null, enumValues: [], mask: null }
+        : { name: column.name, type: column.type ?? null, description: column.description ?? "", nullable: column.nullable ?? null, enumValues: column.enum_values ?? [], mask: null }),
     }));
     const seen = new Set<string>();
-    for (const table of tables) {
+    for (const [tableIndex, table] of tables.entries()) {
       const key = table.name.toLowerCase();
       if (seen.has(key)) problems.push(`table ${table.name} is listed twice.`);
       seen.add(key);
       const names = new Set<string>();
-      for (const column of table.columns) {
+      const rawTable = raw.tables?.[tableIndex];
+      const declared = new Map<string, string>();
+      const takeMask = (columnName: string, preset: string, source: string) => {
+        const folded = columnName.toLowerCase();
+        if (!isMaskPreset(preset)) {
+          problems.push(`${source} uses unknown mask "${preset}". Valid presets: ${maskPresetList()}.`);
+          return;
+        }
+        const previous = declared.get(folded);
+        if (previous && previous !== preset) {
+          problems.push(`column ${table.name}.${columnName} has conflicting masks ${previous} and ${preset}.`);
+          return;
+        }
+        declared.set(folded, preset);
+      };
+      for (const [index, column] of table.columns.entries()) {
         if (names.has(column.name.toLowerCase())) problems.push(`column ${table.name}.${column.name} is listed twice.`);
         names.add(column.name.toLowerCase());
+        const rawColumn = rawTable?.columns[index];
+        if (rawColumn && typeof rawColumn !== "string" && rawColumn.mask) takeMask(column.name, rawColumn.mask, `${table.name}.${column.name}`);
       }
+      for (const [columnName, preset] of Object.entries(rawTable?.masks ?? {})) {
+        if (!IDENT.test(columnName)) problems.push(`masks on ${table.name} names "${columnName}", which is not a plain SQL identifier.`);
+        else takeMask(columnName, preset, `${table.name}.masks.${columnName}`);
+      }
+      for (const [columnName, preset] of Object.entries(raw.masks ?? {})) {
+        if (!IDENT.test(columnName)) problems.push(`masks names "${columnName}", which is not a plain SQL identifier.`);
+        else if (names.has(columnName.toLowerCase())) takeMask(columnName, preset, `masks.${columnName}`);
+      }
+      for (const [folded, preset] of declared) {
+        const column = table.columns.find((item) => item.name.toLowerCase() === folded);
+        if (!column) {
+          problems.push(`mask ${preset} on ${table.name}.${folded} is not in the exposed columns of that table.`);
+          continue;
+        }
+        if (folded === "tenant_id") {
+          problems.push(`mask ${preset} on ${table.name}.${column.name} is refused: tenant_id is the partition column used for isolation.`);
+          continue;
+        }
+        column.mask = preset as MaskPreset;
+      }
+    }
+    for (const [columnName, preset] of Object.entries(raw.masks ?? {})) {
+      if (!IDENT.test(columnName)) continue;
+      const exposed = tables.some((table) => table.columns.some((column) => column.name.toLowerCase() === columnName.toLowerCase()));
+      if (!exposed) problems.push(`mask ${preset} on ${columnName} is not in the exposed columns of any table on this route.`);
+      if (!isMaskPreset(preset)) problems.push(`masks.${columnName} uses unknown mask "${preset}". Valid presets: ${maskPresetList()}.`);
     }
     const variables = (raw.fixed_variables ?? []).map((item) => typeof item === "string"
       ? { name: item, description: "" }

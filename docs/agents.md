@@ -87,6 +87,21 @@ fixed_variables:
 
 Open routes list the tables and columns the model may use. The proposed statement must be one `SELECT`. It is checked, limited to 100 rows, and run read-only. Fixed routes are tried first.
 
+Mask a PII column in the derived-table projection so outer `WHERE` / `LIKE` cannot see the raw value:
+
+```yaml
+tables:
+  - name: orders
+    columns: [id, tenant_id, customer_email, card_number]
+    masks:
+      customer_email: email
+      card_number: last4
+```
+
+Presets: `redact`, `email`, `last4`, `phone`, `prefix`. A mask must name an exposed column. `tenant_id` cannot be masked. Column names match case-insensitively. `email` fails closed to `[REDACTED]` when the value has more than one `@`, a space, or a line break.
+
+When a raw response used a mask, `POST /retrieve/:agent` adds `masked_columns`: the masked source names referenced by that query, including aliases (`customer_email` for `select customer_email as contact`). The field is omitted when the query does not reference a masked column.
+
 ## Calling an agent
 
 | Body | Model key | What comes back |

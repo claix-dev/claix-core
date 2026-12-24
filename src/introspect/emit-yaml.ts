@@ -33,10 +33,25 @@ function safeColumns(table: IntrospectedTable): string[] {
   return table.columns.filter((column) => column.sensitivity === "none" && COLUMN_RE.test(column.name)).map((column) => column.name);
 }
 
+function suggestedMask(name: string): string | null {
+  const folded = name.toLowerCase();
+  if (folded === "email" || folded.endsWith("_email")) return "email";
+  if (folded === "phone" || folded === "phone_number" || folded === "mobile" || folded.endsWith("_phone")) return "phone";
+  if (folded === "card_number" || folded === "iban" || folded === "bank_account") return "last4";
+  if (folded.endsWith("_id") && folded !== "tenant_id") return "prefix";
+  return "redact";
+}
+
 function excludedComment(table: IntrospectedTable): string {
   const excluded = table.columns.filter((column) => column.sensitivity !== "none");
   if (!excluded.length) return "";
-  return `# Excluded sensitive columns (uncomment only if agents require access): ${excluded.map((column) => `${column.name} (${column.sensitivity})`).join(", ")}\n`;
+  const lines = [`# Excluded sensitive columns (uncomment only if agents require access): ${excluded.map((column) => `${column.name} (${column.sensitivity})`).join(", ")}`];
+  const pii = excluded.filter((column) => column.sensitivity === "pii");
+  if (pii.length) {
+    const hints = pii.map((column) => `${column.name}: ${suggestedMask(column.name)}`).join(", ");
+    lines.push(`# To expose a PII column masked, add it to columns and set masks: { ${hints} }`);
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 export function policyBase(table: IntrospectedTable, defaultSchema: string): string {

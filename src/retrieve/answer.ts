@@ -8,7 +8,8 @@ import { type Completion, extractJsonText, LlmError } from "../llm.ts";
 import { bindFixedSql } from "./fixed-sql.ts";
 import { type CatalogTable, fixedMatcherSystem, plannerSystem, type PromptEngine, reasonerSystem } from "./prompts.ts";
 import { MAX_ROWS, type QueryResult, RetrieveDbError } from "./run.ts";
-import { applyRowScope, listBaseTables, type ScopeEngine } from "./scope-rewrite.ts";
+import { applyMaskProjection, applyRowScope, listBaseTables, type ScopeEngine } from "./scope-rewrite.ts";
+import type { MaskPreset } from "./mask.ts";
 import { validateMysqlRetrieveSql } from "./sql-guard-mysql.ts";
 import { validateSqlServerRetrieveSql } from "./sql-guard-sqlserver.ts";
 import { validateSqliteRetrieveSql } from "./sql-guard-sqlite.ts";
@@ -50,6 +51,7 @@ export type QuestionTrace = {
   rows: number | null;
   error: string | null;
   value: unknown;
+  masked_columns: string[];
 };
 
 const scopeEngine = (engine: PromptEngine): ScopeEngine => engine === "postgres" ? "postgresql" : engine;
@@ -74,12 +76,107 @@ export function columnsByTableOf(...routes: RouteConfig[]): Map<string, string[]
       const key = table.name.toLowerCase();
       const columns = map.get(key) ?? [];
       for (const column of table.columns) {
-        if (!columns.includes(column.name)) columns.push(column.name);
+        if (!columns.some((name) => name.toLowerCase() === column.name.toLowerCase())) columns.push(column.name);
       }
       map.set(key, columns);
     }
   }
   return map;
+}
+
+export function masksByTableOf(...routes: RouteConfig[]): Map<string, Map<string, MaskPreset>> {
+  const map = new Map<string, Map<string, MaskPreset>>();
+  for (const route of routes) {
+    for (const table of route.tables) {
+      const key = table.name.toLowerCase();
+      const masks = map.get(key) ?? new Map<string, MaskPreset>();
+      for (const column of table.columns) {
+        if (!column.mask) continue;
+        const folded = column.name.toLowerCase();
+        const previous = masks.get(folded);
+        if (previous && previous !== column.mask) continue;
+        masks.set(folded, column.mask);
+      }
+      if (masks.size > 0) map.set(key, masks);
+    }
+  }
+  return map;
+}
+
+export function maskedColumnsOf(...routes: RouteConfig[]): string[] {
+  const names = new Set<string>();
+  for (const route of routes) {
+    for (const table of route.tables) {
+      for (const column of table.columns) if (column.mask) names.add(column.name);
+    }
+  }
+  return [...names].sort((left, right) => left.localeCompare(right));
+}
+
+/** Masked source columns referenced by the statement, including aliases. Empty when none appear. */
+export function maskedColumnsInQuery(sql: string, ...routes: RouteConfig[]): string[] {
+  const declared = maskedColumnsOf(...routes);
+  if (!sql || declared.length === 0) return [];
+  const folded = new Map(declared.map((name) => [name.toLowerCase(), name]));
+  const found = new Set<string>();
+  const tokens = sqlIdentifiers(sql);
+  for (const token of tokens) {
+    const match = folded.get(token.toLowerCase());
+    if (match) found.add(match);
+  }
+  return [...found].sort((left, right) => left.localeCompare(right));
+}
+
+function sqlIdentifiers(sql: string): string[] {
+  const names: string[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i++;
+      let value = "";
+      while (i < sql.length) {
+        if (sql[i] === quote && sql[i + 1] === quote) {
+          value += quote;
+          i += 2;
+          continue;
+        }
+        if (sql[i] === quote) {
+          i++;
+          break;
+        }
+        value += sql[i];
+        i++;
+      }
+      if (quote !== "'") names.push(value);
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      let value = "";
+      while (i < sql.length && sql[i] !== "]") {
+        value += sql[i];
+        i++;
+      }
+      if (sql[i] === "]") i++;
+      if (value) names.push(value);
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < sql.length && /[A-Za-z0-9_$]/.test(sql[i])) i++;
+      names.push(sql.slice(start, i));
+      continue;
+    }
+    i++;
+  }
+  return names;
+}
+
+function routeHasMasks(route: RouteConfig): boolean {
+  return route.tables.some((table) => table.columns.some((column) => column.mask));
 }
 
 export function enforceScope(
@@ -89,9 +186,15 @@ export function enforceScope(
   defaultSchema: string,
   route: RouteConfig,
 ): { ok: true; sql: string } | { ok: false; reason: string } {
-  return agent.scope
-    ? applyRowScope(sql, scopeEngine(engine), agent.scope, defaultSchema, columnsByTableOf(route, ...agent.routes))
-    : { ok: true, sql };
+  const columns = columnsByTableOf(route, ...agent.routes);
+  const masks = masksByTableOf(route, ...agent.routes);
+  if (agent.scope) {
+    return applyRowScope(sql, scopeEngine(engine), agent.scope, defaultSchema, columns, masks);
+  }
+  if (routeHasMasks(route) || masks.size > 0) {
+    return applyMaskProjection(sql, scopeEngine(engine), defaultSchema, columns, masks);
+  }
+  return { ok: true, sql };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -252,7 +355,8 @@ export class Retriever {
     trace.error = null;
     if (this.agent.responseMode === "raw") {
       const notice = this.agent.scope && result.rows.length === 0 ? { scope_notice: this.agent.scope.notice } : {};
-      trace.value = { rows: result.rows, truncated: result.truncated, ...notice };
+      const masked = trace.masked_columns;
+      trace.value = { rows: result.rows, truncated: result.truncated, ...notice, ...(masked.length ? { masked_columns: masked } : {}) };
       return trace;
     }
     return await this.reason(route, question, result, trace);
@@ -270,12 +374,13 @@ export class Retriever {
       if (!question.format) throw new HttpError(400, "missing_format", `This agent answers in reasoned mode, so send "format": one of ${FORMATS.join(", ")}.`);
       this.deps.model();
     }
-    const trace: QuestionTrace = { route: route.name, mode: "fixed", sql: null, reasoning: null, rows: null, error: null, value: null };
+    const trace: QuestionTrace = { route: route.name, mode: "fixed", sql: null, reasoning: null, rows: null, error: null, value: null, masked_columns: [] };
     const bound = bindFixedSql(route.fixedSql, route.variables.map((item) => item.name), variables);
     if (!bound.ok) throw new HttpError(400, "invalid_variables", bound.reason);
     const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
     if (!scoped.ok) throw new HttpError(400, "scope_failed", scoped.reason);
     trace.sql = scoped.sql;
+    trace.masked_columns = maskedColumnsInQuery(bound.sql, route);
     try {
       return await this.finish(route, question, await this.deps.run(scoped.sql), trace);
     } catch (error) {
@@ -289,7 +394,7 @@ export class Retriever {
 
   async ask(question: Question): Promise<QuestionTrace> {
     const model = this.deps.model();
-    const trace: QuestionTrace = { route: null, mode: null, sql: null, reasoning: null, rows: null, error: null, value: null };
+    const trace: QuestionTrace = { route: null, mode: null, sql: null, reasoning: null, rows: null, error: null, value: null, masked_columns: [] };
     const header = [`QUESTION:\n${question.question}`, `MODE:${this.agent.responseMode}`, `FORMAT:${question.format ?? "none"}`];
 
     if (this.fixed.length > 0) {
@@ -333,7 +438,7 @@ export class Retriever {
           feedback = scoped.reason;
           continue;
         }
-        Object.assign(trace, { route: route.name, mode: "fixed", sql: scoped.sql });
+        Object.assign(trace, { route: route.name, mode: "fixed", sql: scoped.sql, masked_columns: maskedColumnsInQuery(bound.sql, route) });
         try {
           return await this.finish(route, question, await this.deps.run(scoped.sql), trace);
         } catch (error) {
@@ -403,6 +508,7 @@ export class Retriever {
         continue;
       }
       trace.sql = scoped.sql;
+      trace.masked_columns = maskedColumnsInQuery(checked.sql, route);
       let result: QueryResult;
       try {
         result = await this.deps.run(scoped.sql);

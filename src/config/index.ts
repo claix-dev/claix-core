@@ -32,6 +32,55 @@ export function defaultSchemaFor(db: CoreEnv["db"]): string {
   return db?.schema ?? "public";
 }
 
+function partitionColumns(document: unknown): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  if (!document || typeof document !== "object" || Array.isArray(document)) return out;
+  const rules = (document as { rules?: unknown }).rules;
+  if (!Array.isArray(rules)) return out;
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+    const tables = (rule as { tables?: unknown }).tables;
+    const anyOf = (rule as { any_of?: unknown }).any_of;
+    if (!Array.isArray(tables) || !Array.isArray(anyOf)) continue;
+    const columns = new Set<string>();
+    for (const condition of anyOf) {
+      if (!condition || typeof condition !== "object" || Array.isArray(condition)) continue;
+      for (const column of Object.keys(condition as Record<string, unknown>)) columns.add(column.toLowerCase());
+    }
+    for (const table of tables) {
+      if (typeof table !== "string") continue;
+      const key = table.toLowerCase();
+      const current = out.get(key) ?? new Set<string>();
+      for (const column of columns) current.add(column);
+      out.set(key, current);
+    }
+  }
+  return out;
+}
+
+function validateMasksAgainstScope(routes: RouteConfig[], agents: AgentConfig[], issues: ConfigIssue[]) {
+  const byName = new Map(routes.map((route) => [route.name, route]));
+  for (const agent of agents) {
+    const parts = partitionColumns(agent.scope ?? agent.scopeTemplate);
+    if (parts.size === 0) continue;
+    for (const assigned of agent.routes) {
+      const route = byName.get(assigned.name) ?? assigned;
+      for (const table of route.tables) {
+        const scoped = parts.get(table.name.toLowerCase()) ?? parts.get(table.name.split(".").pop()!.toLowerCase());
+        if (!scoped) continue;
+        for (const column of table.columns) {
+          if (column.mask && scoped.has(column.name.toLowerCase())) {
+            issues.push({
+              file: route.file,
+              message: `mask ${column.mask} on ${table.name}.${column.name} is refused: that column partitions agent "${agent.name}" and must stay unmasked for isolation.`,
+            });
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Loads and validates every config file. Throws ConfigError listing every problem at once. */
 export function loadConfig(dir: string, defaultSchema = "public"): CoreConfig {
   const issues: ConfigIssue[] = [];
@@ -45,6 +94,7 @@ export function loadConfig(dir: string, defaultSchema = "public"): CoreConfig {
   const guards = loadGuards(readDocuments(dir, "guards", issues), issues, defaultSchema);
   const rollback = loadRollbackDefaults(dir, issues);
   const tenantTemplate = loadTenantTemplate(dir, issues);
+  validateMasksAgainstScope(routes, agents, issues);
   if (issues.length > 0) throw new ConfigError(issues);
   return { dir, exists, defaultSchema, routes, agents, guards, rollback, tenantTemplate };
 }

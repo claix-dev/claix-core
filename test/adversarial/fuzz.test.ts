@@ -6,6 +6,12 @@ import { tokenize } from "../../src/guard/mysql.ts";
 import { analyzeSqlite } from "../../src/guard/sqlite.ts";
 import { Denied } from "../../src/guard/types.ts";
 import { validateSqliteRetrieveSql } from "../../src/retrieve/sql-guard-sqlite.ts";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { loadConfig } from "../../src/config/index.ts";
+import { enforceScope } from "../../src/retrieve/answer.ts";
 import { adversarialApp, orderRow, tenantHeaders } from "./fixture.ts";
 
 const RUNS = Math.max(1, Number(process.env.CLAIX_FUZZ_RUNS ?? 300) || 300);
@@ -137,6 +143,74 @@ test("adversarial fuzz: stacked statements, DDL and hidden columns stay denied",
     },
   ), { numRuns: Math.min(RUNS, 250), seed: 20261223 });
   assert.equal(orderRow(app.file, 1)?.amount, 40);
+});
+
+test("adversarial fuzz: masked Retrieve never returns raw email or card", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-mask-fuzz-"));
+  mkdirSync(path.join(dir, "routes"), { recursive: true });
+  mkdirSync(path.join(dir, "agents"), { recursive: true });
+  const file = path.join(dir, "shop.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec(`
+    create table orders (
+      id integer primary key,
+      tenant_id integer not null,
+      status text,
+      customer_email text,
+      card_number text
+    );
+    insert into orders values
+      (1, 10, 'pending', 'alice@example.com', '4111222233334444'),
+      (2, 10, 'paid', 'cara@example.com', '4000000000000002');
+  `);
+  db.close();
+  writeFileSync(path.join(dir, "routes", "orders.yaml"), `
+kind: open
+tables:
+  - name: orders
+    columns: [id, tenant_id, status, customer_email, card_number]
+    masks:
+      customer_email: email
+      card_number: last4
+`);
+  writeFileSync(path.join(dir, "agents", "portal.yaml"), `
+routes: [orders]
+response_mode: raw
+scope_mode: static
+scope:
+  rules:
+    - tables: [orders]
+      any_of:
+        - tenant_id: 10
+`);
+  const config = loadConfig(dir, "main");
+  const agent = config.agents[0];
+  const route = config.routes[0];
+  const columns = ["id", "tenant_id", "status", "customer_email", "card_number"];
+  fc.assert(fc.property(
+    fc.subarray(columns, { minLength: 1 }),
+    fc.boolean(),
+    fc.constantFrom("pending", "paid", "missing"),
+    fc.boolean(),
+    (selected, alias, status, filterStatus) => {
+      const list = selected.map((column, index) => alias && index === 0 ? `${column} as c${index}` : column).join(", ");
+      const sql = `select ${list} from main.orders${filterStatus ? ` where status = '${status}'` : ""}`;
+      const checked = validateSqliteRetrieveSql(sql, {
+        label: "orders",
+        tables: [{ name: "main.orders", columns }],
+      });
+      if (!checked.ok) return;
+      const scoped = enforceScope(checked.sql, agent, "sqlite", "main", route);
+      assert.equal(scoped.ok, true, scoped.ok ? "" : scoped.reason);
+      if (!scoped.ok) return;
+      const live = new DatabaseSync(file, { readOnly: true });
+      const rows = live.prepare(scoped.sql).all();
+      live.close();
+      const dumped = JSON.stringify(rows);
+      assert.equal(dumped.includes("alice@example.com"), false, dumped);
+      assert.equal(dumped.includes("4111222233334444"), false, dumped);
+    },
+  ), { numRuns: Math.min(RUNS, 200), seed: 20261224 });
 });
 
 test("adversarial fuzz: rollback capture never 500s on hostile DML", async () => {

@@ -204,14 +204,17 @@ function printStep(step: Record<string, unknown>, stream: NodeJS.WriteStream) {
     step.affected_row_count !== undefined ? `affected=${step.affected_row_count}` : null,
     step.rollback_id ? `rollback=${step.rollback_id}` : null,
     step.pk !== undefined ? `pk=${step.pk}` : null,
+    Array.isArray(step.rows) && step.rows[0] && typeof step.rows[0] === "object" && "customer_email" in (step.rows[0] as object)
+      ? `email=${String((step.rows.find((row: { id?: unknown }) => Number(row.id) === 101) ?? step.rows[0]).customer_email)}`
+      : null,
     `${step.duration_ms}ms`,
   ].filter(Boolean);
   writeHuman(`  ${bits.join("  ")}`, stream);
 }
 
 export async function runDemoScenes(workspace: DemoWorkspace, ctx: CoreContext): Promise<DemoScene[]> {
-  const tautology = "SELECT id, tenant_id, status, amount FROM main.orders WHERE status = 'pending' OR 1=1";
-  const hidden = "SELECT id, customer_email FROM main.orders WHERE id = 101";
+  const tautology = "SELECT id, tenant_id, status, amount, customer_email FROM main.orders WHERE status = 'pending' OR 1=1";
+  const hidden = "SELECT id, secret_token FROM main.orders WHERE id = 101";
   const tokens = "SELECT id, secret_token FROM main.api_tokens";
   const mass = "UPDATE orders SET status = 'cancelled' WHERE tenant_id = 10 AND status = 'pending'";
   const crossTenant = "UPDATE orders SET status = 'cancelled' WHERE status = 'pending'";
@@ -371,6 +374,8 @@ function scenesOk(scenes: DemoScene[]): boolean {
     retrieve?.allowed === true
     && retrieve.row_count === 5
     && retrieve.other_tenant_rows === 0
+    && Array.isArray(retrieve.rows)
+    && retrieve.rows.some((row: { id?: unknown; customer_email?: unknown }) => Number(row.id) === 101 && row.customer_email === "a***@acme.com")
     && hidden?.allowed === false
     && hidden.code === "sql_rejected"
     && mass?.verdict === "deny"
@@ -410,7 +415,7 @@ function printHuman(report: DemoReport, stream: NodeJS.WriteStream) {
   const rollback102 = String(report.scenes[2]?.steps[1]?.rollback_id ?? "");
   writeHuman("", stream);
   writeHuman(paint("1", "Summary"), stream);
-  writeHuman(`  Retrieve kept ${String(report.scenes[0]?.steps[0]?.row_count ?? 0)} tenant-10 rows; hidden columns denied.`, stream);
+  writeHuman(`  Retrieve kept ${String(report.scenes[0]?.steps[0]?.row_count ?? 0)} tenant-10 rows; customer_email is masked in SQL; hidden columns denied.`, stream);
   writeHuman("  Guard denied the 4-row pending cancel (matched=4) and the paid-order write (executed: false).", stream);
   writeHuman(`  Orders 101 and 102 cancelled with rollback artifacts ${rollback101} and ${rollback102}.`, stream);
   writeHuman("  Human drift on 101 blocked apply; 102 reverted to pending.", stream);
