@@ -4,8 +4,8 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAIX_API_KEY` / `_FILE` | The **agent** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens `/check-sql`, `/retrieve` and `/mcp` only. |
-| `CLAIX_ADMIN_KEY` / `_FILE` | The **operator** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens `/approvals`, `POST /rollback/:id/apply`, `/guards/author` and `/data-map` only. Without it those routes answer `403 admin_disabled`. Never give it to an agent. |
+| `CLAIX_API_KEY` / `_FILE` | The **agent** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens `/check-sql`, `/retrieve`, `/mcp`, `GET /rollback/:id` and `POST /rollback/:id/verify`. |
+| `CLAIX_ADMIN_KEY` / `_FILE` | The **operator** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens `/approvals`, `POST /rollback/:id/apply`, `/guards/author` and `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` also accept this key. Without it the admin-only routes answer `403 admin_disabled`. Never give it to an agent. |
 | `CLAIX_ALLOW_QUICKSTART_KEY` | Default `false`. Placeholder keys (`quickstart-key-change-me`, anything containing `change-me`, a single repeated character) are refused when `CLAIX_BIND` is not loopback. Set `true` only for a local demo. The quickstart compose file sets it. |
 | `CLAIX_REQUIRE_TENANT` | Default `false`. Deny every Guard check that arrives without a tenant. A `claix/tenant.yaml` already makes the tenant mandatory (`missing_tenant`) and refuses a caller-written `x-claix-tenant-conf` (`tenant_conf_not_allowed`). |
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address. `127.0.0.1` by default, `0.0.0.0` in the image. |
@@ -103,6 +103,8 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 | `POST` | `/retrieve/<agent>` | Agent key. A route, questions, or both |
 | `POST` | `/mcp` | Agent key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. |
 | `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Operator key |
+| `GET` | `/rollback/:id` | Either key. Safe metadata and inverse SQL when the archive is intact. No connection secrets. |
+| `POST` | `/rollback/:id/verify` | Either key. Live READ ONLY verify: `ready_to_revert`, `drifted`, `write_not_applied`, `not_applied`, `applied`. |
 | `POST` | `/rollback/:id/apply` | Operator key. Requires `allow_apply: true`. Verifies, then applies. |
 | `POST` | `/guards/author` | Operator key. Needs a model key. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
 | `POST` | `/data-map` | Operator key. Needs a model key |

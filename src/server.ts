@@ -6,6 +6,7 @@ import { DATA_MAP_MAX_BODY_BYTES, generateDataMap, parseDataMapRequest } from ".
 import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/author/handler.ts";
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { applyRollback, type ApplyOptions } from "./guard/rollback/apply.ts";
+import { showRollback, verifyStoredRollback } from "./guard/rollback/inspect.ts";
 import { parseActorId, resolveGuardTenant } from "./guard/tenant.ts";
 import { approvalView, type ApprovalStatus } from "./guard/approval.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
@@ -65,7 +66,14 @@ export function llmStatus(ctx: CoreContext) {
 
 /** Routes only the operator may call: approvals, rollback apply, guard authoring and the data map. */
 function isAdminPath(path: string): boolean {
+  if (/^\/rollback\/[^/]+$/.test(path) || /^\/rollback\/[^/]+\/verify$/.test(path)) return false;
   return /^\/approvals(\/|$)/.test(path) || /^\/rollback(\/|$)/.test(path) || /^\/guards(\/|$)/.test(path) || path === "/data-map";
+}
+
+/** Show and verify accept either key. Apply stays operator-only. */
+function isSharedRollbackPath(method: string, path: string): boolean {
+  return (method === "GET" && /^\/rollback\/[^/]+$/.test(path))
+    || (method === "POST" && /^\/rollback\/[^/]+\/verify$/.test(path));
 }
 
 function approverOf(header: (name: string) => string | undefined): string {
@@ -97,7 +105,9 @@ export function createApp(ctx: CoreContext) {
     const isAgent = timingSafeEqual(given, agentDigest);
     const isAdmin = adminDigest ? timingSafeEqual(given, adminDigest) : false;
     if (!isAgent && !isAdmin) throw new HttpError(401, "invalid_api_key", "Invalid API key.");
-    if (isAdminPath(c.req.path)) {
+    if (isSharedRollbackPath(c.req.method, c.req.path)) {
+      // Either valid key may inspect a rollback. Apply stays operator-only.
+    } else if (isAdminPath(c.req.path)) {
       if (!ctx.env.adminKey) {
         throw new HttpError(403, "admin_disabled", "This endpoint needs CLAIX_ADMIN_KEY, which is not set. Set it on the server and send it in x-api-key.");
       }
@@ -182,6 +192,20 @@ export function createApp(ctx: CoreContext) {
       tenant: tenantFromHeaders((name) => c.req.header(name)),
       actorId: actor,
     }));
+  });
+
+  app.get("/rollback/:id", async (c) => {
+    const result = await showRollback(ctx, c.req.param("id"));
+    if (!result.ok) return c.json({ error: result.code, message: result.message }, result.status as 400);
+    const { ok: _ok, ...body } = result;
+    return c.json(body);
+  });
+
+  app.post("/rollback/:id/verify", async (c) => {
+    const result = await verifyStoredRollback(ctx, c.req.param("id"));
+    if (!result.ok) return c.json({ error: result.code, message: result.message }, result.status as 400);
+    const { ok: _ok, ...body } = result;
+    return c.json(body);
   });
 
   app.post("/rollback/:id/apply", async (c) => {

@@ -100,7 +100,7 @@ test("rollback verify reports write_not_applied, ready_to_revert and drifted", a
     drift.close();
     const drifted = await withGuardSession(target, (session) => verifyRollbackPlan(session, record.probes!));
     assert.equal(drifted.status, "drifted");
-    assert.deepEqual(drifted.drifted, [["i:2"]]);
+    assert.deepEqual(drifted.drifted, [["2"]]);
   } finally {
     closeRollbackStore(root);
     rmSync(dir, { recursive: true, force: true });

@@ -380,22 +380,25 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     if (!id) fatal("missing id", ["usage: claix rollback verify <id> [--json]"]);
     const record = lookup(id);
     if (!record) fatal("not found", [`no rollback matches "${id}"`]);
-    if (!record.probes) fatal("no probes", [`rollback "${record.decisionId}" has no stored row probes to verify`]);
-    const { env } = boot();
+    const { env, config } = boot();
     if (!env.db) fatal("database_not_configured", env.dbIssues);
-    const { withGuardSession } = await import("./guard/session.ts");
-    const { formatRollbackVerify, verifyRollbackPlan } = await import("./guard/rollback/verify.ts");
-    const target = { settings: env.db, policy: env.ssrf };
-    const result = await withGuardSession(target, (session) => verifyRollbackPlan(session, record.probes!));
+    const log = createLogger(env.logLevel);
+    const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
+    const ctx = createContext(env, config, tracer, log);
+    const { verifyStoredRollback } = await import("./guard/rollback/inspect.ts");
+    const { formatRollbackVerify } = await import("./guard/rollback/verify.ts");
+    const result = await verifyStoredRollback(ctx, record.decisionId);
+    await tracer.close();
+    if (!result.ok) fatal(result.code, [result.message]);
     if (args.values.json) {
       process.stdout.write(JSON.stringify({
-        decision_id: record.decisionId,
-        id: record.id,
+        decision_id: result.decision_id,
+        id: result.id,
         status: result.status,
         drifted: result.drifted,
         rows: result.rows,
-        table: record.tableName,
-        scope: record.scope,
+        table: result.table,
+        scope: result.scope,
       }) + "\n");
       return;
     }

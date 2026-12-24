@@ -2,7 +2,7 @@
 // pre-image and post-image probes. Never executes the inverse SQL.
 import type { Session } from "../session.ts";
 import { withPgRollbackFormat } from "./emit-sql.ts";
-import { imagesEqual, sqliteCell, sqlServerDisplayKeyFromRaw } from "./probes.ts";
+import { imagesEqual, sqliteCell, sqliteDisplayKey, sqlServerDisplayKeyFromRaw } from "./probes.ts";
 import type { RollbackProbeRow, RollbackVerifyPlan } from "./types.ts";
 
 const pgTypePattern = /^pg_catalog\."[a-z0-9_]+"(?:\[\])?$/;
@@ -31,7 +31,7 @@ function formatKey(key: (string | null)[]): string {
   return key.map((part) => part ?? "NULL").join(",");
 }
 
-export function formatRollbackVerify(result: RollbackVerifyResult): string {
+export function formatRollbackVerify(result: { status: string; drifted: (string | null)[][] }): string {
   if (result.status === "drifted") {
     const keys = result.drifted.map(formatKey).join("; ") || "(none)";
     return `drifted\n${keys}\n`;
@@ -156,6 +156,7 @@ function sqliteLiveCell(kind: unknown, value: unknown): string | null {
 
 function publicDriftKey(plan: RollbackVerifyPlan, row: RollbackProbeRow): (string | null)[] {
   if (row.displayKey?.length === row.key.length) return row.displayKey;
+  if (plan.dialect === "sqlite") return row.key.map((part) => sqliteDisplayKey(part));
   if (plan.dialect !== "sqlserver" || !plan.pkTypes || plan.pkTypes.length !== row.key.length) return row.key;
   return row.key.map((part, i) => part == null ? null : sqlServerDisplayKeyFromRaw(plan.pkTypes![i], part));
 }

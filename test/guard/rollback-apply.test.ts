@@ -59,11 +59,19 @@ test("rollback apply restores a ready_to_revert write and rejects a second apply
   assert.equal(written.body.executed, true, written.body.reason);
   assert.equal(qty(file, 2), 7);
 
+  const shown = await call("GET", `/rollback/${written.body.decision_id}`);
+  assert.equal(shown.status, 200, JSON.stringify(shown.body));
+  assert.equal(shown.body.status, "captured");
+  const verified = await call("POST", `/rollback/${written.body.decision_id}/verify`);
+  assert.equal(verified.body.status, "ready_to_revert");
+
   const applied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   assert.equal(applied.body.ok, true);
   assert.equal(applied.body.status, "applied");
   assert.equal(qty(file, 2), 20);
+  assert.equal((await call("GET", `/rollback/${written.body.decision_id}`)).body.status, "applied");
+  assert.equal((await call("POST", `/rollback/${written.body.decision_id}/verify`)).body.status, "applied");
 
   const again = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(again.status, 409);
@@ -85,8 +93,64 @@ test("rollback apply refuses drifted rows and names the primary key", async () =
   const applied = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(applied.status, 409, JSON.stringify(applied.body));
   assert.equal(applied.body.error, "rollback_drifted");
-  assert.ok(Array.isArray(applied.body.drifted));
+  assert.deepEqual(applied.body.drifted, [["2"]]);
   assert.equal(qty(file, 2), 8);
+});
+
+test("GET /rollback/:id and POST /rollback/:id/verify accept either key and keep SQLite PKs readable", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-http-"));
+  const file = path.join(dir, "app.sqlite");
+  seed(file);
+  const { call, callAdmin } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir(true));
+  const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
+  assert.equal(written.body.executed, true, written.body.reason);
+  const id = written.body.decision_id as string;
+
+  const shown = await call("GET", `/rollback/${id}`);
+  assert.equal(shown.status, 200, JSON.stringify(shown.body));
+  assert.equal(shown.body.id.length, 8);
+  assert.equal(shown.body.decision_id, id);
+  assert.equal(shown.body.status, "captured");
+  assert.equal(shown.body.table, "main.items");
+  assert.equal(shown.body.operation, "update");
+  assert.equal(shown.body.row_count, 1);
+  assert.equal(shown.body.sql_available, true);
+  assert.match(String(shown.body.sql), /UPDATE/i);
+  assert.ok(!JSON.stringify(shown.body).includes(file));
+  assert.equal((await callAdmin("GET", `/rollback/${id}`)).status, 200);
+
+  const ready = await call("POST", `/rollback/${id}/verify`);
+  assert.equal(ready.status, 200, JSON.stringify(ready.body));
+  assert.equal(ready.body.status, "ready_to_revert");
+  assert.deepEqual(ready.body.drifted, []);
+  assert.equal((await callAdmin("POST", `/rollback/${id}/verify`)).body.status, "ready_to_revert");
+
+  const drift = new DatabaseSync(file);
+  drift.exec("update items set qty = 8 where id = 2");
+  drift.close();
+  const drifted = await call("POST", `/rollback/${id}/verify`);
+  assert.equal(drifted.status, 200, JSON.stringify(drifted.body));
+  assert.equal(drifted.body.status, "drifted");
+  assert.deepEqual(drifted.body.drifted, [["2"]]);
+  assert.ok(!JSON.stringify(drifted.body.drifted).includes("i:"));
+
+  assert.equal((await call("POST", `/rollback/${id}/apply`)).body.error, "insufficient_scope");
+  assert.equal((await call("GET", `/rollback/${id}`, undefined, null)).status, 401);
+});
+
+test("GET /rollback/:id and POST /rollback/:id/verify work without CLAIX_ADMIN_KEY; apply stays off", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-http-noadmin-"));
+  const file = path.join(dir, "app.sqlite");
+  seed(file);
+  const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file, CLAIX_ADMIN_KEY: undefined }, configDir(true));
+  const written = await call("POST", "/check-sql", { sql: "update items set qty = 7 where id = 2" });
+  assert.equal(written.body.executed, true, written.body.reason);
+  const id = written.body.decision_id as string;
+  assert.equal((await call("GET", `/rollback/${id}`)).status, 200);
+  assert.equal((await call("POST", `/rollback/${id}/verify`)).body.status, "ready_to_revert");
+  const applied = await call("POST", `/rollback/${id}/apply`);
+  assert.equal(applied.status, 403);
+  assert.equal(applied.body.error, "admin_disabled");
 });
 
 test("rollback apply refuses write_not_applied", async () => {

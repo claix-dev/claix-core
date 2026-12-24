@@ -56,6 +56,22 @@ export const sqliteCell = (cell: SqliteCell): string | null => {
   return `${cell.kind[0]}:${cell.value}`;
 };
 
+/** Public SQLite PK: drop the affinity prefix (`i:101` → `101`) used by CAS lookup. */
+export function sqliteDisplayKey(key: string | null): string | null {
+  if (key == null) return null;
+  if (key.startsWith("i:") || key.startsWith("r:")) return key.slice(2);
+  if (key.startsWith("t:") || key.startsWith("b:")) {
+    const hex = key.slice(2);
+    if (!/^(?:[0-9A-F]{2})*$/i.test(hex)) return hex;
+    try {
+      return Buffer.from(hex, "hex").toString("utf8");
+    } catch {
+      return hex;
+    }
+  }
+  return key;
+}
+
 function present(cells: unknown[]): boolean {
   return cells.length > 0;
 }

@@ -149,6 +149,10 @@ test("H1: the agent key cannot reach admin routes and the admin key cannot call 
   assert.equal((await callAdmin("GET", "/approvals")).status, 200);
   assert.equal((await callAdmin("POST", "/check-sql", { sql: "select 1" })).body.error, "insufficient_scope");
   assert.equal((await callAdmin("GET", "/status")).status, 200, "status answers to both");
+  assert.notEqual((await call("GET", "/rollback/abcdef12")).body.error, "insufficient_scope");
+  assert.notEqual((await callAdmin("GET", "/rollback/abcdef12")).body.error, "insufficient_scope");
+  assert.notEqual((await call("POST", "/rollback/abcdef12/verify")).body.error, "insufficient_scope");
+  assert.notEqual((await callAdmin("POST", "/rollback/abcdef12/verify")).body.error, "insufficient_scope");
 });
 
 test("H1: without CLAIX_ADMIN_KEY the admin endpoints are off, not open", async () => {
