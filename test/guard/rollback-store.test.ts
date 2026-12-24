@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   AmbiguousRollbackId,
   clearRollbacks,
+  closeRollbackStore,
   findRollback,
   formatRollbackTable,
   listRollbacks,
@@ -17,10 +18,10 @@ import {
 } from "../../src/guard/rollback/store.ts";
 import { stampArtifact } from "../../src/guard/rollback/meta.ts";
 
-test("rollback store saves gzip SQL, lists, shows, prunes and clears", () => {
+test("rollback store saves gzip SQL, lists, shows, prunes and clears", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-"));
   try {
-    const first = saveRollback({
+    const first = await saveRollback({
       root,
       decisionId: "dec-aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee",
       capturedAt: "2020-01-01T11:30:45.000Z",
@@ -29,7 +30,7 @@ test("rollback store saves gzip SQL, lists, shows, prunes and clears", () => {
       dialect: "postgres",
       artifact: { sql: "UPDATE public.orders SET amount = 1 WHERE id = 2;", scope: "rows", rowCount: 1 },
     });
-    const second = saveRollback({
+    const second = await saveRollback({
       root,
       decisionId: "dec-bbbb2222-bbbb-cccc-dddd-eeeeeeeeeeee",
       capturedAt: "2020-01-01T11:42:10.000Z",
@@ -44,14 +45,14 @@ test("rollback store saves gzip SQL, lists, shows, prunes and clears", () => {
     assert.equal(listRollbacks(root, { table: "users", last: 10 }).length, 1);
     const found = findRollback(root, second.id);
     assert.ok(found);
-    assert.equal(readRollbackSql(root, found), "INSERT INTO public.users(id) VALUES (1);");
+    assert.equal(await readRollbackSql(root, found), "INSERT INTO public.users(id) VALUES (1);");
     assert.match(formatRollbackTable([found]), /DELETE/);
     assert.equal(removeRollback(root, first.id), true);
     assert.equal(listRollbacks(root).length, 1);
     assert.equal(pruneRollbacks(root, { olderThan: "1s" }), 1);
     assert.equal(listRollbacks(root).length, 0);
 
-    saveRollback({
+    await saveRollback({
       root,
       decisionId: "dec-cccc3333",
       capturedAt: new Date().toISOString(),
@@ -63,11 +64,12 @@ test("rollback store saves gzip SQL, lists, shows, prunes and clears", () => {
     assert.equal(clearRollbacks(root), 1);
     assert.equal(listRollbacks(root).length, 0);
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("rollback store keys by full decision_id, stamps metadata and writes atomically", () => {
+test("rollback store keys by full decision_id, stamps metadata and writes atomically", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-meta-"));
   try {
     const decisionId = "11111111-2222-3333-4444-555555555555";
@@ -91,7 +93,7 @@ test("rollback store keys by full decision_id, stamps metadata and writes atomic
       actor: "agent-1",
       scope: "rows_only",
     });
-    const record = saveRollback({
+    const record = await saveRollback({
       root,
       decisionId,
       capturedAt: "2020-01-02T03:04:05.000Z",
@@ -115,7 +117,7 @@ test("rollback store keys by full decision_id, stamps metadata and writes atomic
     assert.equal(record.probes?.rows[0].key[0], "i:2");
     const found = findRollback(root, decisionId.slice(0, 12));
     assert.equal(found?.decisionId, decisionId);
-    const sql = readRollbackSql(root, record);
+    const sql = await readRollbackSql(root, record);
     assert.match(sql, /Statement Hash: abc123/);
     assert.match(sql, /Expected Row Count: 1/);
     assert.match(sql, /PKs Hash: pkhash/);
@@ -125,7 +127,7 @@ test("rollback store keys by full decision_id, stamps metadata and writes atomic
     const day = path.join(root, "2020-01-02");
     assert.equal(readdirSync(day).some((name) => name.includes(".tmp.")), false);
 
-    saveRollback({
+    await saveRollback({
       root,
       decisionId: "11111111-9999-3333-4444-555555555555",
       capturedAt: "2020-01-02T03:04:06.000Z",
@@ -136,15 +138,16 @@ test("rollback store keys by full decision_id, stamps metadata and writes atomic
     });
     assert.throws(() => findRollback(root, "11111111"), AmbiguousRollbackId);
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("rollback store deletes the gzip file when the index insert fails", () => {
+test("rollback store deletes the gzip file when the index insert fails", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-orphan-"));
   try {
     mkdirSync(path.join(root, "index.sqlite"));
-    assert.throws(() => saveRollback({
+    await assert.rejects(() => saveRollback({
       root,
       decisionId: "orphan-decision",
       capturedAt: "2020-01-03T01:02:03.000Z",
@@ -158,6 +161,7 @@ test("rollback store deletes the gzip file when the index insert fails", () => {
       assert.deepEqual(readdirSync(day).filter((name) => name.endsWith(".sql.gz")), []);
     }
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -179,12 +183,12 @@ function editIndex(root: string, sql: string, ...params: (string | null)[]) {
   db.close();
 }
 
-test("index rows are MAC-protected; tampered rows are flagged and their paths never followed (L10)", () => {
+test("index rows are MAC-protected; tampered rows are flagged and their paths never followed (L10)", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-mac-"));
   const outside = mkdtempSync(path.join(tmpdir(), "claix-rb-outside-"));
   try {
     const id = "aaaa1111-0000-4000-8000-000000000001";
-    const saved = sample(root, id);
+    const saved = await sample(root, id);
     assert.equal(findRollback(root, id)?.integrity, "ok");
     const victim = path.join(outside, "victim.sql.gz");
     writeFileSync(victim, "keep");
@@ -192,27 +196,28 @@ test("index rows are MAC-protected; tampered rows are flagged and their paths ne
     editIndex(root, "update rollbacks set relative_path = ? where decision_id = ?", escape, id);
     const tampered = findRollback(root, id)!;
     assert.equal(tampered.integrity, "invalid");
-    assert.throws(() => readRollbackSql(root, tampered));
+    await assert.rejects(() => readRollbackSql(root, tampered));
     assert.match(formatRollbackTable([tampered]), /tampered/);
     removeRollback(root, id);
     assert.equal(readFileSync(victim, "utf8"), "keep");
 
     const legacy = "aaaa2222-0000-4000-8000-000000000002";
-    sample(root, legacy);
+    await sample(root, legacy);
     editIndex(root, "update rollbacks set mac = null where decision_id = ?", legacy);
     assert.equal(findRollback(root, legacy)?.integrity, "missing");
     assert.ok(saved.relativePath);
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
   }
 });
 
-test("store writes leave no temp files and the index key is private (L11)", () => {
+test("store writes leave no temp files and the index key is private (L11)", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-atomic-"));
   try {
-    sample(root, "bbbb2222-0000-4000-8000-000000000001");
-    sample(root, "bbbb3333-0000-4000-8000-000000000002");
+    await sample(root, "bbbb2222-0000-4000-8000-000000000001");
+    await sample(root, "bbbb3333-0000-4000-8000-000000000002");
     const key = readFileSync(path.join(root, "index.key"), "utf8").trim();
     assert.match(key, /^[0-9a-f]{64}$/);
     if (process.platform !== "win32") {
@@ -221,15 +226,16 @@ test("store writes leave no temp files and the index key is private (L11)", () =
     const all = readdirSync(root, { recursive: true }).map(String);
     assert.deepEqual(all.filter((name) => /\.tmp/.test(name)), []);
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("lookups treat LIKE metacharacters literally and prefixes can be disabled (M1)", () => {
+test("lookups treat LIKE metacharacters literally and prefixes can be disabled (M1)", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-like-"));
   try {
     const id = "cccc3333-0000-4000-8000-000000000001";
-    sample(root, id);
+    await sample(root, id);
     for (const raw of ["%", "%%%%%%%%", "________", "cccc%", "cccc3333-%"]) {
       assert.equal(findRollback(root, raw), null, raw);
     }
@@ -238,23 +244,25 @@ test("lookups treat LIKE metacharacters literally and prefixes can be disabled (
     assert.equal(findRollback(root, id, { prefix: false })?.decisionId, id);
     assert.equal(listRollbacks(root, { table: "%" }).length, 0);
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("two captures in the same second that share the short id keep separate archives", () => {
+test("two captures in the same second that share the short id keep separate archives", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "claix-rb-"));
   try {
     const base = { root, capturedAt: "2020-01-01T11:30:45.000Z", operation: "update", table: "public.orders", dialect: "postgres" as const };
-    const a = saveRollback({ ...base, decisionId: "abcd1234-0000-4000-8000-000000000001", artifact: { sql: "UPDATE a;", scope: "rows", rowCount: 1 } });
-    const b = saveRollback({ ...base, decisionId: "abcd1234-0000-4000-8000-000000000002", artifact: { sql: "UPDATE b;", scope: "rows", rowCount: 1 } });
+    const a = await saveRollback({ ...base, decisionId: "abcd1234-0000-4000-8000-000000000001", artifact: { sql: "UPDATE a;", scope: "rows", rowCount: 1 } });
+    const b = await saveRollback({ ...base, decisionId: "abcd1234-0000-4000-8000-000000000002", artifact: { sql: "UPDATE b;", scope: "rows", rowCount: 1 } });
     assert.equal(a.id, b.id, "same short id");
     assert.notEqual(a.relativePath, b.relativePath);
-    assert.equal(readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;");
-    assert.equal(readRollbackSql(root, findRollback(root, b.decisionId)!), "UPDATE b;");
+    assert.equal(await readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;");
+    assert.equal(await readRollbackSql(root, findRollback(root, b.decisionId)!), "UPDATE b;");
     assert.equal(removeRollback(root, b.decisionId), true);
-    assert.equal(readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;", "removing one keeps the other archive");
+    assert.equal(await readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;", "removing one keeps the other archive");
   } finally {
+    closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });
   }
 });

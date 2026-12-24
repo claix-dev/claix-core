@@ -44,6 +44,7 @@
     "test": "tsx --test \"test/**/*.test.ts\"",
     "dev": "tsx src/cli.ts serve",
     "check": "npm run typecheck && npm test",
+    "bench": "tsx bench/run.ts",
     "prepack": "node scripts/build.mjs",
     "e2e:mssql:up": "node scripts/e2e-mssql.mjs",
     "test:e2e:mssql": "node scripts/e2e-mssql.mjs && node scripts/e2e-mssql-run.mjs"

@@ -65,7 +65,7 @@ test("e2e postgres apply: a locked row fails fast as busy and changes nothing (M
     await held.unsafe("select 1 from items where id = 2 for update");
 
     // The bounded script on its own: the lock wait ends server-side with 55P03.
-    const script = postgresApplyScript(readRollbackSql(root, findRollback(root, written.body.decision_id)!));
+    const script = postgresApplyScript(await readRollbackSql(root, findRollback(root, written.body.decision_id)!));
     const direct = postgres({ ...admin!, database: db, max: 1, onnotice: () => {} });
     const scriptStarted = Date.now();
     await assert.rejects(direct.unsafe(script).simple(), (error: { code?: string }) => error.code === "55P03");

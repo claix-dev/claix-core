@@ -366,7 +366,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     if (!id) fatal("missing id", ["usage: claix rollback show <id>"]);
     const record = lookup(id);
     if (!record) fatal("not found", [`no rollback matches "${id}"`]);
-    const sql = store.readRollbackSql(root, record);
+    const sql = await store.readRollbackSql(root, record);
     process.stdout.write(sql.endsWith("\n") ? sql : `${sql}\n`);
     return;
   }
@@ -508,6 +508,8 @@ async function start() {
           log.warn("server.close_failed", { detail: error instanceof Error ? error.message.slice(0, 200) : "unknown" });
         }
         ctx.approvals.close();
+        const { closeRollbackStores } = await import("./guard/rollback/store.ts");
+        closeRollbackStores();
         process.exit(0);
       })();
     });

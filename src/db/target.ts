@@ -418,10 +418,11 @@ async function withPostgresDedicated<T>(
   const client = postgres(postgresOptions(target, address, application, 1, 0)) as unknown as PgClient;
   const untrack = track(() => client.end({ timeout: 0 }));
   const gate: CommitGate = { sent: false };
+  let reserved: PgReserved | undefined;
   try {
     // postgres.js 3.4 never resolves reserve() on a fresh client with fetch_types
     // off; opening the single connection with a query first avoids that.
-    const reserved = await withBudget((async () => {
+    reserved = await withBudget((async () => {
       await client.unsafe("select 1");
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
@@ -429,7 +430,7 @@ async function withPostgresDedicated<T>(
     const run = async (sql: string, params: unknown[] = [], simple = false) => {
       noteCommit(gate, sql);
       try {
-        const query = reserved.unsafe(sql, params);
+        const query = reserved!.unsafe(sql, params);
         return await (simple ? query.simple() : query);
       } catch (error) {
         throw commitFailure(gate, error);
@@ -437,6 +438,13 @@ async function withPostgresDedicated<T>(
     };
     return await withWriteBudget(gate, () => client.end({ timeout: 0 }), work(run, gate));
   } finally {
+    // An unreleased reserve() keeps the socket checked out, so end() waits the
+    // full timeout (1s) on every execute_on_allow / rollback apply.
+    try {
+      reserved?.release();
+    } catch {
+      // Already released or the connection is gone.
+    }
     await client.end({ timeout: 1 }).catch(() => {});
     untrack();
   }

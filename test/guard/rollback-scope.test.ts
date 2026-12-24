@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Expr, GuardOperation } from "../../src/guard/policy.ts";
 import { check, type StoredRule } from "../../src/guard/check.ts";
 import { DEFAULT_ROLLBACK } from "../../src/guard/rollback/config.ts";
+import { closeRollbackStores } from "../../src/guard/rollback/store.ts";
 import { withGuardSession } from "../../src/guard/session.ts";
 import type { Target } from "../../src/db/target.ts";
 
@@ -75,6 +76,7 @@ test("rows_only rollback captures parent rows when the table has a trigger", asy
       assert.equal(denied.rollback.artifact.rowCount, 1);
     }
   } finally {
+    closeRollbackStores();
     rmSync(dir, { recursive: true, force: true });
   }
 });

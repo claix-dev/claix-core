@@ -361,7 +361,7 @@ export async function applyRollback(
   if (record.rowCount === 0 && probes.rows.length === 0) return applied();
   const attempt: Attempt = { pgPid: null };
   try {
-    const sql = readRollbackSql(root, record);
+    const sql = await readRollbackSql(root, record);
     await runApplyScript(ctx, record, sql, attempt);
     return applied();
   } catch (error) {

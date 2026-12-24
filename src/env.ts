@@ -61,6 +61,8 @@ export type CoreEnv = {
   dbIssues: string[];
   ssrf: SsrfPolicy;
   llm: LlmSettings;
+  /** Catalog metadata cache TTL. 0 disables the cache. Default 15000. */
+  catalogCacheTtlMs: number;
 };
 
 export class EnvError extends Error {
@@ -282,6 +284,11 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   if (!logLevel) issues.push(`CLAIX_LOG_LEVEL must be debug, info or warn (got "${level}").`);
 
   const traces = flag(source, "CLAIX_TRACES", true, issues);
+  const catalogTtlRaw = value(source, "CLAIX_CATALOG_CACHE_TTL_MS");
+  const catalogCacheTtlMs = catalogTtlRaw === null ? 15_000 : Number(catalogTtlRaw);
+  if (!Number.isInteger(catalogCacheTtlMs) || catalogCacheTtlMs < 0) {
+    issues.push(`CLAIX_CATALOG_CACHE_TTL_MS must be an integer >= 0 (got "${catalogTtlRaw}").`);
+  }
   const unmatchedRaw = value(source, "CLAIX_GUARD_UNMATCHED")?.toLowerCase() ?? "deny";
   if (unmatchedRaw !== "deny" && unmatchedRaw !== "allow") issues.push(`CLAIX_GUARD_UNMATCHED must be allow or deny (got "${unmatchedRaw}").`);
   const guardUnmatched: GuardUnmatched = "deny";
@@ -316,5 +323,6 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
     dbIssues,
     ssrf,
     llm,
+    catalogCacheTtlMs: Number.isInteger(catalogCacheTtlMs) && catalogCacheTtlMs >= 0 ? catalogCacheTtlMs : 15_000,
   };
 }

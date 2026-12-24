@@ -76,7 +76,7 @@ test("needs_approval redeem captures rollback on the fresh preflight", async () 
   const before = record!.probes!.rows[0].before;
   assert.ok(before);
   assert.equal(before![2], "i:99");
-  const artifact = readRollbackSql(root, record!);
+  const artifact = await readRollbackSql(root, record!);
   assert.match(artifact, new RegExp(`Decision ID: ${redeemed.body.decision_id}`));
   assert.match(artifact, /Statement Hash:/);
   assert.match(artifact, /99/);

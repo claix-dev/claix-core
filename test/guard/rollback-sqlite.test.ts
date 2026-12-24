@@ -9,6 +9,7 @@ import { check, type StoredRule } from "../../src/guard/check.ts";
 import { DEFAULT_ROLLBACK } from "../../src/guard/rollback/config.ts";
 import { openSqliteFile } from "../../src/db/sqlite.ts";
 import { dialectOf, withGuardSession } from "../../src/guard/session.ts";
+import { closeRollbackStores } from "../../src/guard/rollback/store.ts";
 import type { Target } from "../../src/db/target.ts";
 
 function seedDb(file: string) {
@@ -82,6 +83,7 @@ test("sqlite rollback capture for an allowed delete", async () => {
       assert.equal(result.rollback.artifact.rowCount, 1);
     }
   } finally {
+    closeRollbackStores();
     rmSync(dir, { recursive: true, force: true });
   }
 });

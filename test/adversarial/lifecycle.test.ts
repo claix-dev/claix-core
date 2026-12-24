@@ -73,6 +73,35 @@ test("recent_actions: a failed execute_on_allow write releases its reservation",
   assert.equal(windowCount(app), 3);
 });
 
+test("recent_actions: an exception before tracer.write releases an unused reservation", async () => {
+  const app = adversarialApp({ executeOnAllow: false, rollback: false, window: "count" });
+  const first = await app.call("POST", "/check-sql", { sql: "update orders set amount = 81 where id = 7" }, undefined, tenantHeaders(10));
+  assert.equal(first.body.allowed, true, first.body.reason);
+  assert.equal(windowCount(app), 1);
+
+  const original = app.ctx.tracer.write.bind(app.ctx.tracer);
+  app.ctx.tracer.write = () => {
+    throw new Error("forced trace failure");
+  };
+  const denied = await app.call("POST", "/check-sql", { sql: "update orders set amount = 1 where id = 3" }, undefined, tenantHeaders(10));
+  app.ctx.tracer.write = original;
+  assert.equal(denied.status, 500, JSON.stringify(denied.body));
+  assert.equal(windowCount(app), 1, "a deny whose trace never landed must not keep a slot");
+  const second = await app.call("POST", "/check-sql", { sql: "update orders set amount = 82 where id = 8" }, undefined, tenantHeaders(10));
+  const third = await app.call("POST", "/check-sql", { sql: "update orders set amount = 83 where id = 9" }, undefined, tenantHeaders(10));
+  assert.equal(second.body.allowed, true, second.body.reason);
+  assert.equal(third.body.allowed, true, third.body.reason);
+  assert.equal(windowCount(app), 3);
+
+  app.ctx.tracer.write = () => {
+    throw new Error("forced trace failure");
+  };
+  const crashedPending = await app.call("POST", "/check-sql", { sql: "update orders set amount = 85 where id = 11" }, undefined, tenantHeaders(10));
+  app.ctx.tracer.write = original;
+  assert.equal(crashedPending.status, 500, JSON.stringify(crashedPending.body));
+  assert.equal(windowCount(app), 3, "needs_approval whose trace never landed must not keep a slot");
+});
+
 test("recent_actions: redeeming a budget approval executes without a false state_changed", async () => {
   const app = adversarialApp({ executeOnAllow: true, rollback: true, window: "count" });
   for (const id of [7, 8, 9]) {

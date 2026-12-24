@@ -4,6 +4,7 @@ import path from "node:path";
 import { defaultSchemaFor, loadConfig } from "../src/config/index.ts";
 import { createContext, createLogger } from "../src/context.ts";
 import { readEnv } from "../src/env.ts";
+import { closeRollbackStores } from "../src/guard/rollback/store.ts";
 import { createApp } from "../src/server.ts";
 import { Tracer } from "../src/trace.ts";
 
@@ -33,5 +34,14 @@ export function testApp(vars: Record<string, string | undefined> = {}, configDir
     if (res.status !== 200) throw new Error(`approve failed: ${res.status} ${JSON.stringify(res.body)}`);
     return res.body;
   };
-  return { app, ctx, call, callAdmin, approve, dataDir };
+  const close = () => {
+    closeRollbackStores();
+    ctx.approvals.close();
+  };
+  return { app, ctx, call, callAdmin, approve, dataDir, close };
+}
+
+/** Closes pooled rollback indexes so Windows can delete temp directories. */
+export function closeTestStores() {
+  closeRollbackStores();
 }

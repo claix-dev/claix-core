@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Expr, GuardOperation } from "../../src/guard/policy.ts";
 import { check, type StoredRule } from "../../src/guard/check.ts";
 import { DEFAULT_ROLLBACK } from "../../src/guard/rollback/config.ts";
-import { saveRollback } from "../../src/guard/rollback/store.ts";
+import { closeRollbackStore, saveRollback } from "../../src/guard/rollback/store.ts";
 import { verifyRollbackPlan } from "../../src/guard/rollback/verify.ts";
 import { withGuardSession } from "../../src/guard/session.ts";
 import type { Target } from "../../src/db/target.ts";
@@ -75,7 +75,7 @@ test("rollback verify reports write_not_applied, ready_to_revert and drifted", a
     assert.equal(result.rollback?.status, "ready");
     if (result.rollback?.status !== "ready") return;
     assert.ok(result.rollback.artifact.probes);
-    const record = saveRollback({
+    const record = await saveRollback({
       root,
       decisionId,
       capturedAt: result.rollback.capturedAt,
@@ -102,6 +102,7 @@ test("rollback verify reports write_not_applied, ready_to_revert and drifted", a
     assert.equal(drifted.status, "drifted");
     assert.deepEqual(drifted.drifted, [["i:2"]]);
   } finally {
+    closeRollbackStore(root);
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -4,6 +4,7 @@
 import { mapSqlServerType, mapSqliteType } from "../db/column-types.ts";
 import { DbError, type Target, withMysql, withPostgres, withSqlite, withSqlServer } from "../db/target.ts";
 import type { LiveTable, TableName } from "../guard/types.ts";
+import { noteCatalogLoad, readCachedTables, wrapCatalogSession, writeCachedTables } from "../catalog/cache.ts";
 import { mysqlSession, pgSession } from "../guard/session.ts";
 
 export const MAX_ROWS = 100;
@@ -217,7 +218,10 @@ async function describeSqlServer(target: Target, tables: TableName[]): Promise<L
 }
 
 async function describeSqlite(target: Target, tables: TableName[]): Promise<LiveTable[]> {
-  return await withSqlite(target, async (conn) => {
+  const cached = readCachedTables(target, tables);
+  if (cached) return cached;
+  noteCatalogLoad();
+  const live = await withSqlite(target, async (conn) => {
     const out: LiveTable[] = [];
     for (const table of tables) {
       const logical = target.settings.schema;
@@ -236,6 +240,8 @@ async function describeSqlite(target: Target, tables: TableName[]): Promise<Live
     }
     return out;
   });
+  writeCachedTables(target, live);
+  return live;
 }
 
 /** Live column types for route tables, so hand-written routes can list bare column names. */
@@ -245,8 +251,8 @@ export async function describeTables(target: Target, tables: TableName[]): Promi
   if (target.settings.engine === "sqlite") return await describeSqlite(target, tables);
   if (target.settings.engine === "postgres") {
     return await withPostgres(target, { application: "claix-retrieve", statementTimeoutMs: STATEMENT_TIMEOUT_MS, budgetMs: BUDGET_MS, setup: [] },
-      (query) => pgSession(query).catalog(tables, []));
+      (query) => wrapCatalogSession(pgSession(query), target).catalog(tables, []));
   }
   return await withMysql(target, { statementTimeoutMs: STATEMENT_TIMEOUT_MS, budgetMs: BUDGET_MS, setup: [] },
-    (conn) => mysqlSession(conn, target.settings.database).catalog(tables, []));
+    (conn) => wrapCatalogSession(mysqlSession(conn, target.settings.database), target).catalog(tables, []));
 }

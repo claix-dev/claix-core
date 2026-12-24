@@ -9,6 +9,7 @@ import type { SqliteConnection } from "../db/sqlite.ts";
 import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqliteReader } from "../db/target.ts";
 
 export { sessionSettingsFor } from "../db/session-settings.ts";
+import { wrapCatalogSession } from "../catalog/cache.ts";
 import { pgTableSignature, plainPgTable, safePgTable } from "./rollback/pg-catalog.ts";
 import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 
@@ -530,14 +531,14 @@ export async function withGuardSession<T>(target: Target, work: (session: Sessio
   if (target.settings.engine === "sqlserver") {
     return await withSqlServer(target, SESSION_BUDGET_MS, async (conn) => {
       await conn.query(sessionSettingsFor("sqlserver").join("; "));
-      return await work(sqlServerSession(conn));
+      return await work(wrapCatalogSession(sqlServerSession(conn), target));
     });
   }
   if (target.settings.engine === "sqlite") {
     return await withSqliteReader(
       target,
       { statementMs: STATEMENT_TIMEOUT_MS, budgetMs: SESSION_BUDGET_MS },
-      (conn) => work(sqliteSession(conn, target.settings.schema)),
+      (conn) => work(wrapCatalogSession(sqliteSession(conn, target.settings.schema), target)),
     );
   }
   if (target.settings.engine === "postgres") {
@@ -550,13 +551,13 @@ export async function withGuardSession<T>(target: Target, work: (session: Sessio
         "set local idle_in_transaction_session_timeout = 20000",
         ...sessionSettingsFor("postgres", { schema: target.settings.schema }),
       ],
-    }, (query) => work(pgSession(query)));
+    }, (query) => work(wrapCatalogSession(pgSession(query), target)));
   }
   return await withMysql(target, {
     statementTimeoutMs: STATEMENT_TIMEOUT_MS,
     budgetMs: SESSION_BUDGET_MS,
     setup: sessionSettingsFor(target.settings.engine),
-  }, (conn) => work(mysqlSession(conn, target.settings.database)));
+  }, (conn) => work(wrapCatalogSession(mysqlSession(conn, target.settings.database), target)));
 }
 
 export type DbErrorInfo = {

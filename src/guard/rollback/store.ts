@@ -27,8 +27,10 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzip, gzip } from "node:zlib";
 import { loadNodeSqlite } from "../../sqlite-load.ts";
 
 type DatabaseSync = import("node:sqlite").DatabaseSync;
@@ -123,6 +125,9 @@ export const ROLLBACK_ID_PATTERN = /^[0-9a-f][0-9a-f-]{7,63}$/i;
 const KEY_FILE = "index.key";
 const posix = process.platform !== "win32";
 let lastPruneAt = 0;
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
+const indexes = new Map<string, DatabaseSync>();
 
 function restrict(target: string, mode: number) {
   if (!posix) return;
@@ -313,14 +318,55 @@ function migrateIndex(db: DatabaseSync) {
 }
 
 function openIndex(root: string): DatabaseSync {
+  const cached = indexes.get(root);
+  if (cached) return cached;
   ensureDir(root);
   const file = path.join(root, "index.sqlite");
   const db = openSqliteIndex(file);
   restrict(file, 0o600);
+  db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA synchronous = NORMAL");
   migrateIndex(db);
   recoverStaleApplying(db);
+  indexes.set(root, db);
   return db;
+}
+
+/** Closes the pooled index for one rollback root so Windows can delete the directory. */
+export function closeRollbackStore(root: string) {
+  const db = indexes.get(root);
+  if (!db) return;
+  indexes.delete(root);
+  db.close();
+}
+
+/** Closes every pooled rollback index. Call on server/MCP shutdown and in tests that delete temp dirs. */
+export function closeRollbackStores() {
+  for (const root of [...indexes.keys()]) closeRollbackStore(root);
+}
+
+async function atomicWriteAsync(absolute: string, data: Buffer) {
+  const dir = path.dirname(absolute);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  restrict(dir, 0o700);
+  const tmp = `${absolute}.tmp.${randomBytes(6).toString("hex")}`;
+  try {
+    const fh = await open(tmp, "wx", 0o600);
+    try {
+      await fh.writeFile(data);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    restrict(tmp, 0o600);
+    await rename(tmp, absolute);
+  } catch (error) {
+    await unlink(tmp).catch(() => {});
+    throw error;
+  }
+  restrict(absolute, 0o600);
+  fsyncDir(dir);
 }
 
 function sanitize(value: string): string {
@@ -399,7 +445,7 @@ function archivePath(root: string, relativePath: string): string | null {
   return absolute;
 }
 
-export function saveRollback(input: {
+export async function saveRollback(input: {
   root: string;
   decisionId: string;
   capturedAt: string;
@@ -413,9 +459,10 @@ export function saveRollback(input: {
   tenant?: string | null;
   actor?: string | null;
   expiresAt?: string | null;
-}): RollbackRecord {
+}): Promise<RollbackRecord> {
   const root = input.root;
-  ensureDir(root);
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  restrict(root, 0o700);
   const key = indexKey(root);
   const day = dayFolder(input.capturedAt);
   const tablePart = sanitize((input.table ?? "unknown").replace(".", "_"));
@@ -429,7 +476,7 @@ export function saveRollback(input: {
 
   const plain = Buffer.from(input.artifact.sql, "utf8");
   const sha256 = createHash("sha256").update(plain).digest("hex");
-  atomicWrite(absolute, gzipSync(plain, { level: 6 }));
+  await atomicWriteAsync(absolute, await gzipAsync(plain, { level: 6 }));
 
   const record: RollbackRecord = {
     id,
@@ -477,9 +524,8 @@ export function saveRollback(input: {
     expires_at: record.expiresAt,
   });
 
-  let db: DatabaseSync | undefined;
   try {
-    db = openIndex(root);
+    const db = openIndex(root);
     db.prepare(`
       insert into rollbacks (
         decision_id, id, created_at, operation, table_name, scope,
@@ -538,8 +584,6 @@ export function saveRollback(input: {
       // The index is the source of truth; a leftover file is cleaned on the next prune.
     }
     throw error;
-  } finally {
-    db?.close();
   }
   return record;
 }
@@ -551,20 +595,16 @@ export function listRollbacks(
   if (!existsSync(path.join(root, "index.sqlite"))) return [];
   const key = indexKey(root);
   const db = openIndex(root);
-  try {
-    const limit = options.last && options.last > 0 ? options.last : 100;
-    const rows = options.table
-      ? db.prepare(`
-          select * from rollbacks
-          where lower(table_name) like lower(?) escape '\\'
-          order by created_at desc
-          limit ?
-        `).all(`%${escapeLike(options.table)}%`, limit)
-      : db.prepare(`select * from rollbacks order by created_at desc limit ?`).all(limit);
-    return (rows as Record<string, unknown>[]).map((row) => rowOf(row, key));
-  } finally {
-    db.close();
-  }
+  const limit = options.last && options.last > 0 ? options.last : 100;
+  const rows = options.table
+    ? db.prepare(`
+        select * from rollbacks
+        where lower(table_name) like lower(?) escape '\\'
+        order by created_at desc
+        limit ?
+      `).all(`%${escapeLike(options.table)}%`, limit)
+    : db.prepare(`select * from rollbacks order by created_at desc limit ?`).all(limit);
+  return (rows as Record<string, unknown>[]).map((row) => rowOf(row, key));
 }
 
 const escapeLike = (value: string) => value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
@@ -583,23 +623,19 @@ export function findRollback(
   if (!existsSync(path.join(root, "index.sqlite"))) return null;
   const key = indexKey(root);
   const db = openIndex(root);
-  try {
-    const exact = db.prepare(`select * from rollbacks where decision_id = ? or id = ?`).all(idOrDecision, idOrDecision) as Record<string, unknown>[];
-    if (exact.length === 1) return rowOf(exact[0], key);
-    if (exact.length > 1) throw new AmbiguousRollbackId(idOrDecision, exact.map((row) => String(row.decision_id)));
-    if (options.prefix === false) return null;
-    const pattern = `${escapeLike(idOrDecision)}%`;
-    const prefix = db.prepare(`
-      select * from rollbacks
-      where decision_id like ? escape '\\' or id like ? escape '\\'
-      order by created_at desc
-    `).all(pattern, pattern) as Record<string, unknown>[];
-    if (prefix.length === 0) return null;
-    if (prefix.length > 1) throw new AmbiguousRollbackId(idOrDecision, prefix.map((row) => String(row.decision_id)));
-    return rowOf(prefix[0], key);
-  } finally {
-    db.close();
-  }
+  const exact = db.prepare(`select * from rollbacks where decision_id = ? or id = ?`).all(idOrDecision, idOrDecision) as Record<string, unknown>[];
+  if (exact.length === 1) return rowOf(exact[0], key);
+  if (exact.length > 1) throw new AmbiguousRollbackId(idOrDecision, exact.map((row) => String(row.decision_id)));
+  if (options.prefix === false) return null;
+  const pattern = `${escapeLike(idOrDecision)}%`;
+  const prefix = db.prepare(`
+    select * from rollbacks
+    where decision_id like ? escape '\\' or id like ? escape '\\'
+    order by created_at desc
+  `).all(pattern, pattern) as Record<string, unknown>[];
+  if (prefix.length === 0) return null;
+  if (prefix.length > 1) throw new AmbiguousRollbackId(idOrDecision, prefix.map((row) => String(row.decision_id)));
+  return rowOf(prefix[0], key);
 }
 
 /**
@@ -610,51 +646,39 @@ export function findRollback(
 export function claimRollbackApply(root: string, decisionId: string): boolean {
   const key = indexKey(root);
   const db = openIndex(root);
-  try {
-    const now = new Date().toISOString();
-    const result = db.prepare(`
-      update rollbacks
-      set execution_status = 'applying', applying_at = ?
-      where decision_id = ? and applied_at is null
-        and preimage_verified = ?
-        and ifnull(execution_status, '') != 'not_applied'
-        and (expires_at is null or expires_at > ?)
-        and (
-          ifnull(execution_status, '') != 'applying'
-          or applying_at is null
-          or applying_at <= ?
-        )
-    `).run(now, decisionId, preimageToken(key, decisionId), now, staleApplyingBefore()) as { changes?: number };
-    return Number(result.changes ?? 0) === 1;
-  } finally {
-    db.close();
-  }
+  const now = new Date().toISOString();
+  const result = db.prepare(`
+    update rollbacks
+    set execution_status = 'applying', applying_at = ?
+    where decision_id = ? and applied_at is null
+      and preimage_verified = ?
+      and ifnull(execution_status, '') != 'not_applied'
+      and (expires_at is null or expires_at > ?)
+      and (
+        ifnull(execution_status, '') != 'applying'
+        or applying_at is null
+        or applying_at <= ?
+      )
+  `).run(now, decisionId, preimageToken(key, decisionId), now, staleApplyingBefore()) as { changes?: number };
+  return Number(result.changes ?? 0) === 1;
 }
 
 export function unclaimRollbackApply(root: string, decisionId: string) {
   const db = openIndex(root);
-  try {
-    db.prepare(`
-      update rollbacks
-      set applied_at = null, execution_status = 'executed', applying_at = null
-      where decision_id = ? and execution_status = 'applying'
-    `).run(decisionId);
-  } finally {
-    db.close();
-  }
+  db.prepare(`
+    update rollbacks
+    set applied_at = null, execution_status = 'executed', applying_at = null
+    where decision_id = ? and execution_status = 'applying'
+  `).run(decisionId);
 }
 
 export function markRollbackApplied(root: string, decisionId: string, appliedAt: string) {
   const db = openIndex(root);
-  try {
-    db.prepare(`
-      update rollbacks
-      set applied_at = ?, execution_status = 'applied', applying_at = null
-      where decision_id = ?
-    `).run(appliedAt, decisionId);
-  } finally {
-    db.close();
-  }
+  db.prepare(`
+    update rollbacks
+    set applied_at = ?, execution_status = 'applied', applying_at = null
+    where decision_id = ?
+  `).run(appliedAt, decisionId);
 }
 
 /**
@@ -666,20 +690,16 @@ export function markRollbackExecution(root: string, decisionId: string, status: 
   if (!existsSync(path.join(root, "index.sqlite"))) return;
   const key = indexKey(root);
   const db = openIndex(root);
-  try {
-    db.prepare(`update rollbacks set execution_status = ?, preimage_verified = ? where decision_id = ?`)
-      .run(status, status === "executed" ? preimageToken(key, decisionId) : null, decisionId);
-  } finally {
-    db.close();
-  }
+  db.prepare(`update rollbacks set execution_status = ?, preimage_verified = ? where decision_id = ?`)
+    .run(status, status === "executed" ? preimageToken(key, decisionId) : null, decisionId);
 }
 
-export function readRollbackSql(root: string, record: RollbackRecord): string {
+export async function readRollbackSql(root: string, record: RollbackRecord): Promise<string> {
   if (record.integrity === "invalid") throw new Error("rollback index entry failed its integrity check");
   const absolute = archivePath(root, record.relativePath);
   if (!absolute) throw new Error("rollback archive path is outside the rollback directory");
-  const gz = readFileSync(absolute);
-  const plain = gunzipSync(gz);
+  const gz = await readFile(absolute);
+  const plain = await gunzipAsync(gz);
   const sha256 = createHash("sha256").update(plain).digest("hex");
   if (sha256 !== record.sha256) throw new Error("rollback digest mismatch");
   return plain.toString("utf8");
@@ -705,11 +725,7 @@ export function removeRollback(root: string, idOrDecision: string): boolean {
   const record = findRollback(root, idOrDecision);
   if (!record) return false;
   const db = openIndex(root);
-  try {
-    db.prepare(`delete from rollbacks where decision_id = ?`).run(record.decisionId);
-  } finally {
-    db.close();
-  }
+  db.prepare(`delete from rollbacks where decision_id = ?`).run(record.decisionId);
   removeFileAndEmptyDay(root, record.relativePath);
   return true;
 }

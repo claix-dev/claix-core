@@ -185,7 +185,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     if (!claimed) return earlyDeny("approval_unknown", APPROVAL_MESSAGES.approval_unknown);
   }
 
-  let result: Decision;
+  let result: Decision | undefined;
+  let traced = false;
+  try {
   try {
     result = await check({
       dialect,
@@ -229,6 +231,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       rulesChecked: 0,
     };
   }
+  if (!result) throw new Error("Guard produced no decision.");
 
   if (claimed) {
     const snapshot = claimed;
@@ -363,7 +366,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
 
     if (result.allowed && shouldStoreRollback(mode)) {
       try {
-        const record = saveRollback({
+        const record = await saveRollback({
           root: rollbackRoot,
           decisionId,
           capturedAt: prepared.capturedAt,
@@ -472,6 +475,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     executed,
     ...(affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),
   }, decisionId);
+  traced = true;
   ctx.log.info("guard.decided", {
     allowed: result.allowed,
     code: result.code,
@@ -501,4 +505,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     ...(approvalMeta && result.needsApproval ? { approval: approvalMeta } : {}),
     ...(result.cascadeTables?.length ? { cascade_tables: result.cascadeTables } : {}),
   };
+  } finally {
+    // A reservation that never reached tracer.write would otherwise occupy the
+    // sliding window until PENDING_TTL. settle is a no-op once write() kept or dropped it.
+    if (!traced) ctx.tracer.actions.settle?.(decisionId, result?.allowed === true);
+  }
 }

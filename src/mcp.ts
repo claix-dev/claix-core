@@ -250,11 +250,17 @@ export function serveMcpStdio(ctx: CoreContext) {
       send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Message too large." } });
     }
   });
-  process.stdin.on("end", () => void queue.then(() => process.exit(0)));
+  const shutdown = async () => {
+    const { closeRollbackStores } = await import("./guard/rollback/store.ts");
+    closeRollbackStores();
+    const { closeAllTargets } = await import("./db/target.ts");
+    await closeAllTargets();
+  };
+  process.stdin.on("end", () => void queue.then(() => shutdown()).then(() => process.exit(0)));
   // Let an in-flight check or write finish before the client's SIGTERM ends the process.
   const stop = () => {
     setTimeout(() => process.exit(1), 30_000).unref();
-    void queue.then(() => process.exit(0));
+    void queue.then(() => shutdown()).then(() => process.exit(0));
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);

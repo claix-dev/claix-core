@@ -7,7 +7,7 @@ import { createContext, createLogger, type CoreContext } from "../context.ts";
 import { readEnv } from "../env.ts";
 import { checkSql, type CheckResponse } from "../guard/handler.ts";
 import { applyRollback } from "../guard/rollback/apply.ts";
-import { findRollback, resolveRollbackRoot } from "../guard/rollback/store.ts";
+import { closeRollbackStores, findRollback, resolveRollbackRoot } from "../guard/rollback/store.ts";
 import { verifyRollbackPlan } from "../guard/rollback/verify.ts";
 import { withGuardSession } from "../guard/session.ts";
 import { enforceScope, routeAllowed } from "../retrieve/answer.ts";
@@ -465,6 +465,7 @@ async function startHttp(workspace: DemoWorkspace, port: number, cleanup: boolea
   process.on("exit", () => {
     if (!cleanup) return;
     try {
+      closeRollbackStores();
       process.chdir(originalCwd);
       removeDemoDir(workspace.dir);
     } catch {
@@ -494,6 +495,7 @@ async function startHttp(workspace: DemoWorkspace, port: number, cleanup: boolea
           // The process is exiting; leftover handles are released by the OS.
         }
         ctx.approvals.close();
+        closeRollbackStores();
         if (cleanup) {
           try {
             process.chdir(originalCwd);
@@ -534,6 +536,7 @@ async function startMcp(workspace: DemoWorkspace, cleanup: boolean, originalCwd:
   const { serveMcpStdio } = await import("../mcp.ts");
   const cleanupAndExit = () => {
     ctx.approvals.close();
+    closeRollbackStores();
     if (cleanup) {
       try {
         process.chdir(originalCwd);
@@ -605,6 +608,7 @@ export async function demoCommand(argv: string[]) {
     } catch {
       // Sessions opened by the scenes close themselves; this is a final sweep.
     }
+    closeRollbackStores();
     try {
       process.chdir(originalCwd);
     } catch {

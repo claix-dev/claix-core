@@ -404,7 +404,7 @@ function fitRules(rules: StoredRule[], operation: GuardOperation, schema: Policy
 }
 
 /** Target columns the row set must carry for these rules, the primary key and the tenant scope. */
-function neededColumns(rules: StoredRule[], live: LiveTable, tenant: CompiledScope | null | undefined): string[] {
+function neededColumns(rules: StoredRule[], live: LiveTable, tenant: CompiledScope | null | undefined, written: string[] = []): string[] {
   const needed = new Set<string>();
   rules.forEach((rule) => {
     targetColumns(rule.rule.deny_when, needed);
@@ -418,7 +418,26 @@ function neededColumns(rules: StoredRule[], live: LiveTable, tenant: CompiledSco
     const liveCol = live.columns.find((col) => col.name === name || col.name.toLowerCase() === name.toLowerCase());
     if (liveCol) needed.add(liveCol.name);
   });
+  // Written columns must be read live: a cached catalog can still list a column
+  // that ALTER TABLE removed, and the preflight SELECT then fails closed.
+  for (const name of written) {
+    const liveCol = live.columns.find((col) => col.name === name || col.name.toLowerCase() === name.toLowerCase());
+    if (liveCol) needed.add(liveCol.name);
+  }
   return [...needed];
+}
+
+function writtenColumns(dialect: Dialect, plan: unknown): string[] {
+  if (dialect === "postgres") {
+    const pg = plan as PgPlan;
+    if (pg.kind === "update") return [...pg.sets.keys()];
+    if (pg.kind === "insert") return pg.cols ?? [];
+    return [];
+  }
+  const mysql = plan as MysqlPlan;
+  if (mysql.kind === "update") return mysql.sets.map((item) => item.column);
+  if (mysql.kind === "insert") return mysql.cols ?? [];
+  return [];
 }
 
 type Outcome = { total: number; violations: Violation[]; approvals: Violation[] };
@@ -847,7 +866,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
 
     let rows: RowSet;
     try {
-      const needed = neededColumns(main.usable, liveTarget, input.tenant);
+      const needed = neededColumns(main.usable, liveTarget, input.tenant, writtenColumns(dialect, analysis.plan));
       rows = dialect === "postgres"
         ? await buildPgRows(analysis.plan as PgPlan, liveTarget, needed, input.params)
         : buildMysqlRows(analysis.plan as MysqlPlan, liveTarget, needed, input.params, engine);
@@ -890,7 +909,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       stale.push(...fit.stale);
       let branchRows: RowSet;
       try {
-        branchRows = await build(neededColumns(fit.usable, liveTarget, input.tenant));
+        branchRows = await build(neededColumns(fit.usable, liveTarget, input.tenant, writtenColumns(dialect, analysis.plan)));
       } catch (error) {
         if (!(error instanceof Denied)) throw error;
         return deny(denyCode === "" ? error.code : denyCode, error.reason);

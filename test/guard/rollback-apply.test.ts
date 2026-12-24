@@ -215,14 +215,14 @@ test("a write Core did not execute is never applied automatically (H9)", async (
 test("an expired rollback is refused (L9)", async () => {
   const { callAdmin, file, root, decisionId } = await executedWrite("claix-rb-l9-");
   const record = findRollback(root, decisionId)!;
-  saveRollback({
+  await saveRollback({
     root,
     decisionId,
     capturedAt: record.createdAt,
     operation: record.operation,
     table: record.tableName,
     dialect: record.dialect,
-    artifact: { sql: readRollbackSql(root, record), scope: record.scope as RollbackScope, rowCount: record.rowCount, probes: record.probes! },
+    artifact: { sql: await readRollbackSql(root, record), scope: record.scope as RollbackScope, rowCount: record.rowCount, probes: record.probes! },
     expiresAt: new Date(Date.now() - 1000).toISOString(),
   });
   markRollbackExecution(root, decisionId, "executed");

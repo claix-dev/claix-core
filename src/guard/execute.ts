@@ -17,6 +17,7 @@ import {
   withSqlServerWrite,
 } from "../db/target.ts";
 import { ParamError, pgParam, sqliteBound, sqlServerExec, sqlServerParts } from "../db/params.ts";
+import { wrapCatalogSession } from "../catalog/cache.ts";
 import { maskSecrets, mysqlSession, pgSession, type Session, sqliteSession, sqlServerSession } from "./session.ts";
 
 export const DB_PERMISSION_DENIED =
@@ -298,7 +299,7 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
             // The recheck evaluates agent expressions; inside it nothing may write.
             await run("savepoint claix_recheck");
             await run("set local transaction_read_only = on");
-            await verifyOn(input.verify, () => pgSession(async (sql, p) => (await run(sql, p)).rows));
+            await verifyOn(input.verify, () => wrapCatalogSession(pgSession(async (sql, p) => (await run(sql, p)).rows), target));
             await run("rollback to savepoint claix_recheck");
             await run("release savepoint claix_recheck");
           }
@@ -319,7 +320,7 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
         await conn.query("set transaction isolation level serializable");
         await conn.query("start transaction");
         try {
-          await verifyOn(input.verify, () => mysqlSession(conn, database));
+          await verifyOn(input.verify, () => wrapCatalogSession(mysqlSession(conn, database), target));
           const count = accept(await conn.write(input.sql, input.params));
           await conn.commit();
           return count;
@@ -345,7 +346,7 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
       const affected = await withSqlServerWrite(target, async (conn) => {
         await conn.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET XACT_ABORT ON; BEGIN TRANSACTION;");
         try {
-          await verifyOn(input.verify, () => sqlServerSession(conn));
+          await verifyOn(input.verify, () => wrapCatalogSession(sqlServerSession(conn), target));
           const [rows] = await conn.query(batch);
           const reported = rows[0]?.claix_rowcount ?? rows[0]?.CLAIX_ROWCOUNT;
           const count = Number(reported);
@@ -368,7 +369,7 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
     const affected = await withSqliteWrite(target, async (conn) => {
       conn.exec("BEGIN IMMEDIATE");
       try {
-        await verifyOn(input.verify, () => sqliteSession(conn, target.settings.schema));
+        await verifyOn(input.verify, () => wrapCatalogSession(sqliteSession(conn, target.settings.schema), target));
         const count = accept(conn.run(bound.sql, bound.params).changes);
         conn.exec("COMMIT");
         return count;
