@@ -55,7 +55,7 @@ function affinity(declared: string, strict: boolean): Affinity {
 function ordinaryDefinition(sql: string): boolean {
   // CHECK and expression/partial indexes can run application-defined functions.
   // Conflict algorithms can silently skip rows or delete more than we captured.
-  const tokens = (sql.match(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z_0-9$]*|[^\s]/gu) ?? [])
+  const tokens = (sql.match(/--[^\n\r\u0085\u2028\u2029]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z_0-9$]*|[^\s]/gu) ?? [])
     .filter((token) => !token.startsWith("--") && !token.startsWith("/*"));
   return tokens.every((token, i) => {
     const word = lower(token);
@@ -128,7 +128,7 @@ function originalTokensMatch(sql: string, plan: MysqlPlan): boolean {
   // Unlike the common lexer, SQLite doesn't treat '#' as a comment or every
   // Unicode whitespace character as a separator outside quotes/comments.
   if (sql.includes("\0")) return false;
-  for (const [part] of sql.matchAll(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|[#]|[^\S \t\r\n\f]/gu)) {
+  for (const [part] of sql.matchAll(/--[^\n\r\u0085\u2028\u2029]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|[#]|[^\S \t\r\n\f]/gu)) {
     if (/^(?:#|[^\S \t\r\n\f])$/u.test(part)) return false;
   }
   // Do not accept statement separators hidden by the shared routine parser.

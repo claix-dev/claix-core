@@ -41,6 +41,14 @@ test("C2: the placeholder count must match the parameters exactly", () => {
   rejects(() => expandPlaceholders("select ? /* ? */", [1, 2]));
 });
 
+test("MySQL binder treats # as a line comment and rejects MariaDB executable comments", () => {
+  const scan = scanPlaceholders("UPDATE t SET a = ? # ?\rWHERE id = ?", "qmark", { mysql: true });
+  assert.equal(scan.marks.length, 2);
+  rejects(() => scanPlaceholders("UPDATE t SET a = 1 /*M!100000 , b = ? */ WHERE id = ?", "qmark", { mysql: true }), /Executable comments/);
+  const pg = scanPlaceholders("SELECT data #> '{a}' FROM t WHERE id = ?", "qmark");
+  assert.equal(pg.marks.length, 1);
+});
+
 test("C2: executed SQL Server statements reject comments, ;, ?, @@ and glued names", () => {
   const exec = { comments: "reject" as const, single: true };
   rejects(() => sqlServerBound("DELETE FROM t WHERE id = @id /* x */", [1], "mssql", exec), /Comments/);
@@ -122,6 +130,7 @@ test("MySQL expansion skips comments and backticks and keeps arrays as lists", (
   assert.equal(expandPlaceholders("select ? in (?)", [1, []]).sql, "select ? in (null)");
   rejects(() => expandPlaceholders("select '\\' ?", [1]), /backslash/);
   rejects(() => expandPlaceholders("select /*! 1 */ ?", [1]), /Executable/);
+  rejects(() => expandPlaceholders("select /*M! 1 */ ?", [1]), /Executable/);
 });
 
 test("H7: one settings builder for preflight, write and apply sessions", () => {

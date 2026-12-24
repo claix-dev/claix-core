@@ -18,6 +18,7 @@ import { enforceScope, routeAllowed } from "./retrieve/answer.ts";
 import { bindFixedSql } from "./retrieve/fixed-sql.ts";
 import { MAX_ROWS, runSelect, type QueryResult } from "./retrieve/run.ts";
 import { parseTenantConfValue, parseTenantVarsValue, resolveRuntimeScope } from "./retrieve/scope-resolve.ts";
+import { skipLineComment } from "./sql/line-comment.ts";
 import { validateMysqlRetrieveSql } from "./retrieve/sql-guard-mysql.ts";
 import { validateSqlServerRetrieveSql } from "./retrieve/sql-guard-sqlserver.ts";
 import { validateSqliteRetrieveSql } from "./retrieve/sql-guard-sqlite.ts";
@@ -192,10 +193,9 @@ function rewriteOutsideLiterals(sql: string, rewrite: (chunk: string) => string)
       continue;
     }
     if (ch === "-" && next === "-") {
-      const end = sql.indexOf("\n", i);
-      const chunk = end < 0 ? sql.slice(i) : sql.slice(i, end);
-      out += chunk;
-      i += chunk.length;
+      const end = skipLineComment(sql, i);
+      out += sql.slice(i, end);
+      i = end;
       continue;
     }
     if (ch === "/" && next === "*") {

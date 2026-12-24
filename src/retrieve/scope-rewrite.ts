@@ -9,6 +9,8 @@
 // inside the derived table, so an outer OR / tautology cannot drop it.
 // Unscoped agents never call this module.
 
+import { skipLineComment } from "../sql/line-comment.ts";
+
 export type ScopeEngine = "postgresql" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
 
 export type ScopeLiteral = string | number;
@@ -737,12 +739,11 @@ function tokenize(
       continue;
     }
     if (ch === "-" && sql[i + 1] === "-") {
-      i += 2;
-      while (i < sql.length && sql[i] !== "\n") i++;
+      i = skipLineComment(sql, i);
       continue;
     }
     if (mysql && ch === "#") {
-      while (i < sql.length && sql[i] !== "\n") i++;
+      i = skipLineComment(sql, i);
       continue;
     }
     if (ch === "/" && sql[i + 1] === "*") {

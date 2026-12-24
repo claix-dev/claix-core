@@ -71,6 +71,7 @@ test("rejects file functions, for update and comment bypasses", () => {
   assert.match(blocked("select pg_read_file('/etc/passwd') from public.orders"), /function/i);
   assert.match(blocked("select id from public.orders for update"), /FOR UPDATE/i);
   assert.match(blocked("sel/**/ect id from public.orders; /**/delete from public.orders"), /DELETE|un SELECT/i);
+  assert.match(blocked("select id from public.orders # where id = 1"), /character that is not allowed/);
 });
 
 test("rejects an ambiguous column and a column outside the route inside a join", () => {

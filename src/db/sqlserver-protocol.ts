@@ -323,13 +323,14 @@ function readBytes(cur: Cursor, col: Col): Uint8Array | null {
     if (length === 0xffff) return null;
     return cur.take(length);
   }
-  if (col.type === 0x26 || col.type === 0x68 || col.type === 0x6d || col.type === 0x6e || col.type === 0x6f || col.type === 0x24 || col.type === 0x6a || col.type === 0x6c || col.type === 0x37 || col.type === 0x3f || col.type === 0x29 || col.type === 0x2a || col.type === 0x2b) {
+  if (col.type === 0x26 || col.type === 0x68 || col.type === 0x6d || col.type === 0x6e || col.type === 0x6f || col.type === 0x24 || col.type === 0x6a || col.type === 0x6c || col.type === 0x37 || col.type === 0x3f || col.type === 0x28 || col.type === 0x29 || col.type === 0x2a || col.type === 0x2b) {
+    // DATE is BYTELEN on the wire: 0 for NULL, 3 for a present day. DATETIME2 already used this prefix.
     const length = cur.u8();
     if (length === 0) return null;
     return cur.take(length);
   }
   const fixed: Record<number, number> = {
-    0x30: 1, 0x32: 1, 0x34: 2, 0x38: 4, 0x3b: 4, 0x3e: 8, 0x7f: 8, 0x3a: 4, 0x3d: 8, 0x3c: 8, 0x7a: 4, 0x28: 3,
+    0x30: 1, 0x32: 1, 0x34: 2, 0x38: 4, 0x3b: 4, 0x3e: 8, 0x7f: 8, 0x3a: 4, 0x3d: 8, 0x3c: 8, 0x7a: 4,
   };
   const size = fixed[col.type];
   if (size) return cur.take(size);

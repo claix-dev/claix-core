@@ -50,6 +50,22 @@ test("placeholder count must match the parameters sent", () => {
 test("MySQL executable comments are denied", () => {
   assert.equal(denied(() => analyzeMysql("update orders set amount = 1 /*!50000 , status = 'x' */", [])), "executable_comment_denied");
   assert.equal(denied(() => analyzeMysql("/*!50000 DROP TABLE orders */", [])), "executable_comment_denied");
+  assert.equal(denied(() => analyzeMysql("update orders set amount = 1 /*M!100000 , status = 'x' */", [], "mariadb")), "executable_comment_denied");
+  assert.equal(denied(() => analyzeMysql("/*M!100000 DROP TABLE orders */", [], "mariadb")), "executable_comment_denied");
+});
+
+test("MySQL # comments end at CR and Unicode line separators so a hidden WHERE stays visible", () => {
+  for (const br of ["\r", "\u2028", "\u2029"]) {
+    const sql = `update orders set amount = 1 # hide${br} where id = 1`;
+    const tokens = tokenize(sql, "mysql");
+    assert.ok(tokens.some((tok) => tok.t === "word" && tok.up === "WHERE"), sql);
+    assert.equal(analyzeMysql(sql, []).kind, "dml", sql);
+  }
+  assert.equal(denied(() => analyzeMysql("update orders set amount = 1 # hide\u0085 where id = 1", [])), "ambiguous_sql");
+  const hidden = tokenize("update orders set amount = 1 # where id = 1", "mysql");
+  assert.equal(hidden.some((tok) => tok.t === "word" && tok.up === "WHERE"), false);
+  assert.equal(denied(() => analyzeSqlite("update orders set amount = 1 # where id = 1", [])), "ambiguous_sql");
+  assert.equal(denied(() => analyzeSqlServer("update orders set amount = 1 # where id = 1", [])), "ambiguous_sql");
 });
 
 test("INSERT OR REPLACE without DELETE permission is denied", async () => {

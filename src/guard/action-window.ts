@@ -37,9 +37,9 @@ export type ActionReservation = {
 
 export interface ActionWindowStore {
   record(event: ActionEvent): void;
-  count(query: ActionQuery): number;
-  sumRows(query: ActionQuery): number;
-  sumColumn(query: ActionQuery, column: string): number;
+  count(query: ActionQuery, exceptKey?: string): number;
+  sumRows(query: ActionQuery, exceptKey?: string): number;
+  sumColumn(query: ActionQuery, column: string, exceptKey?: string): number;
   /** Optional. Adds a pending event under key that counts from now on. */
   reserve?(key: string, event: ActionEvent): ActionReservation;
   /** Optional. Keeps (true) or drops (false) every event reserved under key. Returns false when there was none. */
@@ -136,22 +136,23 @@ export class MemoryActionWindowStore implements ActionWindowStore {
     return true;
   }
 
-  count(query: ActionQuery): number {
-    return this.select(query).reduce((sum, event) => sum + (event.count ?? 1), 0);
+  count(query: ActionQuery, exceptKey?: string): number {
+    return this.select(query, exceptKey).reduce((sum, event) => sum + (event.count ?? 1), 0);
   }
 
-  sumRows(query: ActionQuery): number {
-    return this.select(query).reduce((sum, event) => sum + event.rows, 0);
+  sumRows(query: ActionQuery, exceptKey?: string): number {
+    return this.select(query, exceptKey).reduce((sum, event) => sum + event.rows, 0);
   }
 
-  sumColumn(query: ActionQuery, column: string): number {
-    return this.select(query).reduce((sum, event) => sum + (event.sums[column] ?? 0), 0);
+  sumColumn(query: ActionQuery, column: string, exceptKey?: string): number {
+    return this.select(query, exceptKey).reduce((sum, event) => sum + (event.sums[column] ?? 0), 0);
   }
 
-  private select(query: ActionQuery): ActionEvent[] {
+  private select(query: ActionQuery, exceptKey?: string): ActionEvent[] {
     this.expire();
     const since = Date.now() - query.windowSeconds * 1000;
-    return this.events.filter((event) => matches(event, query, since));
+    const held = exceptKey ? new Set(this.pending.get(exceptKey)?.events ?? []) : null;
+    return this.events.filter((event) => matches(event, query, since) && !held?.has(event));
   }
 
   private expire() {

@@ -15,6 +15,8 @@
 //   plain object          JSON text on PG and MySQL; rejected on SQLite and SQL Server
 //   anything else         rejected
 
+import { skipLineComment } from "../sql/line-comment.ts";
+
 export type ParamEngine = "postgres" | "mysql" | "sqlite" | "sqlserver";
 
 export class ParamError extends Error {
@@ -308,12 +310,12 @@ export function scanPlaceholders(sql: string, style: PlaceholderStyle, options: 
     }
     if (mysql && ch === "#") {
       comment();
-      while (i < sql.length && sql[i] !== "\n") i += 1;
+      i = skipLineComment(sql, i);
       continue;
     }
     if (ch === "-" && next === "-" && (!mysql || i + 2 >= sql.length || /[\s\x00-\x1f]/.test(sql[i + 2]))) {
       comment();
-      while (i < sql.length && sql[i] !== "\n") i += 1;
+      i = skipLineComment(sql, i);
       continue;
     }
     if (ch === "/" && next === "*") {

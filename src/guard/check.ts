@@ -65,6 +65,8 @@ export type Decision = {
   actionSums?: Record<string, number>;
   /** needs_approval: every rule that asked for the approval (or could not be evaluated). */
   approvalRuleIds?: string[];
+  /** recent_actions counts observed by the first check, reused by the write recheck. */
+  recentCounts?: Record<string, number>;
 };
 
 export type CheckInput = {
@@ -90,6 +92,13 @@ export type CheckInput = {
    * rollback.decisionId. Without either, the slot is released when check returns.
    */
   decisionId?: string;
+  /**
+   * The write-transaction recheck. This decision already holds its recent_actions
+   * reservation, so the window is read without that slot and is not reserved again.
+   */
+  windowHeld?: boolean;
+  /** When set, recent_actions uses these counts instead of reading the live window. */
+  frozenRecent?: Map<string, number>;
   /** Identifies the database, so cached catalog facts are not shared across targets. */
   targetKey?: string;
   /** Compiled tenant scope from x-claix-tenant-conf / x-claix-tenant-vars. Null means no tenant filter. */
@@ -263,6 +272,7 @@ async function openWindow(
     }
   }
   const recent = new Map<string, number>();
+  if (input.frozenRecent) return { recent: input.frozenRecent, reservation: null };
   const actions = input.actions;
   if (actions) {
     for (const key of keys) {
@@ -276,8 +286,9 @@ async function openWindow(
         scope: key.scope,
         tenant: input.tenantKey,
         actor: input.actorId,
-      }));
+      }, input.windowHeld ? reserveKey : undefined));
     }
+    if (input.windowHeld) return { recent, reservation: null };
     // Reserved even without limits here: once a decision id holds any reservation the
     // trace stops recording it, and windows on other tables may still count this write.
     const reservation = actions.reserve
@@ -352,7 +363,7 @@ async function enforceCaps(
       actor: input.actorId,
     };
     if (key.maxRows !== undefined) {
-      const used = input.actions ? input.actions.sumRows(query) : 0;
+      const used = input.actions ? input.actions.sumRows(query, input.windowHeld ? input.decisionId ?? input.rollback?.decisionId : undefined) : 0;
       if (used + rowCount > key.maxRows) {
         const reason = `This write would exceed max_rows ${key.maxRows} in the last ${key.window} seconds.`;
         return { denial: decision(false, "recent_rows_exceeded", reason, { operation, table, rowCount, violations: [statementViolation("recent_rows_exceeded", reason)] }), sums };
@@ -365,7 +376,7 @@ async function enforceCaps(
         return { denial: decision(false, "recent_sum_unverified", reason, { operation, table, rowCount, violations: [statementViolation("recent_sum_unverified", reason)] }), sums };
       }
       sums[key.maxSum.column] = value;
-      const used = input.actions ? input.actions.sumColumn(query, key.maxSum.column) : 0;
+      const used = input.actions ? input.actions.sumColumn(query, key.maxSum.column, input.windowHeld ? input.decisionId ?? input.rollback?.decisionId : undefined) : 0;
       if (used + value > key.maxSum.limit) {
         const reason = `This write would exceed max_sum ${key.maxSum.limit} on ${key.maxSum.column} in the last ${key.window} seconds.`;
         return { denial: decision(false, "recent_sum_exceeded", reason, { operation, table, rowCount, violations: [statementViolation("recent_sum_exceeded", reason)] }), sums };
@@ -606,10 +617,11 @@ export async function check(input: CheckInput): Promise<Decision> {
   try {
     const result = await decide(input, key);
     // A hard denial never runs; without a shared id nobody settles the slot later.
-    if (!shared || (!result.allowed && !result.needsApproval)) input.actions?.settle?.(key, false);
+    // A write-transaction recheck already holds the slot from the first check.
+    if (!input.windowHeld && (!shared || (!result.allowed && !result.needsApproval))) input.actions?.settle?.(key, false);
     return result;
   } catch (error) {
-    input.actions?.settle?.(key, false);
+    if (!input.windowHeld) input.actions?.settle?.(key, false);
     throw error;
   }
 }
@@ -948,7 +960,15 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     const pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);
     const ambiguous = found.filter((item) => item.code === "ambiguous_update_join");
     const violations = [...ambiguous, ...stale, ...found.filter((item) => item.code !== "ambiguous_update_join")];
-    const checked = { ...extra, rowCount, pksHash, actionSums, violations, rulesChecked: active.length };
+    const checked = {
+      ...extra,
+      rowCount,
+      pksHash,
+      actionSums,
+      violations,
+      rulesChecked: active.length,
+      recentCounts: Object.fromEntries(mainWindow.recent),
+    };
     if (violations.length > 0) return decision(false, violations[0].code, violations[0].message, checked);
     if (approvals.length > 0) {
       const approvalRuleIds = [...new Set(approvals.flatMap((item) => item.rule_id === null ? [] : [item.rule_id]))];

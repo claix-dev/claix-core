@@ -242,9 +242,13 @@ export function preimageOf(sql: string): string {
 
 /** Re-evaluates the decision on the write transaction. Returns why it no longer holds, or null. */
 export async function recheckWrite(verify: WriteVerify, session: Session): Promise<string | null> {
-  // No action store: this write already holds its recent_actions reservation from
-  // the first check, and reserving again would count it twice.
-  const input: CheckInput = { ...verify.input, open: (work) => work(session), actions: undefined, decisionId: undefined };
+  // Recheck the locked rows, but keep the recent_actions slot reserved by the first
+  // check. Counting that slot again would make a write deny itself, and dropping the
+  // store would skip max_rows against writes that committed after the preflight.
+  const frozenRecent = verify.decision.recentCounts
+    ? new Map(Object.entries(verify.decision.recentCounts))
+    : undefined;
+  const input: CheckInput = { ...verify.input, open: (work) => work(session), windowHeld: true, frozenRecent };
   let again = await check(input);
   if (!again.allowed) {
     const approved = verify.approvedRuleIds ? [...verify.approvedRuleIds].sort().join("\n") : null;

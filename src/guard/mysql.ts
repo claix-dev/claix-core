@@ -4,6 +4,7 @@
 // string escapes. Value and WHERE expressions are handed back to the database
 // verbatim, token by token, so the database evaluates them with its own semantics.
 import { dialectProfile, normalizeDialect } from "./dialect.ts";
+import { skipLineComment } from "../sql/line-comment.ts";
 import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
 
@@ -152,7 +153,7 @@ export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
       continue;
     }
     if (profile.hashComments && ch === "#") {
-      while (i < sql.length && sql[i] !== "\n") i += 1;
+      i = skipLineComment(sql, i);
       space = true;
       continue;
     }
@@ -161,7 +162,7 @@ export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
       if (profile.dashCommentNeedsSpace && after !== undefined && !/[\s\x00-\x1f]/.test(after)) {
         deny("ambiguous_sql", "'--' without a space after it is not a comment in MySQL. Separate it or rewrite the expression.");
       }
-      while (i < sql.length && sql[i] !== "\n") i += 1;
+      i = skipLineComment(sql, i);
       space = true;
       continue;
     }

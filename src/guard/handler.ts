@@ -432,6 +432,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           recent: async (windowSeconds, sameTable, operation, table) => ctx.tracer.recentAllowed(windowSeconds, sameTable, operation, table),
           rollback: { decisionId, defaults: rollbackCfg },
           tenant: tenant.scope,
+          actions: ctx.tracer.actions,
+          decisionId,
           actorId: call.actorId ?? null,
           tenantKey: tenant.tenantKey,
         },

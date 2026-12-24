@@ -2,6 +2,8 @@
 // read is a SELECT (or WITH … SELECT). Strings, comments and casts are tokens,
 // so the check does not depend on a leading-keyword regex.
 
+import { skipLineComment } from "../sql/line-comment.ts";
+
 export type FixedSqlParse =
   | { ok: true; placeholders: string[] }
   | { ok: false; message: string };
@@ -97,8 +99,7 @@ function lex(sql: string): { ok: true; tokens: Tok[] } | { ok: false; message: s
       continue;
     }
     if (char === "-" && sql[i + 1] === "-") {
-      i += 2;
-      while (i < n && sql[i] !== "\n") i += 1;
+      i = skipLineComment(sql, i);
       continue;
     }
     if (char === "/" && sql[i + 1] === "*") {

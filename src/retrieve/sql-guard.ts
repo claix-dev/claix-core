@@ -2,6 +2,8 @@
 // table and every column reference belongs to the chosen route. Anything that
 // is not a single read is rejected before it can reach the user's database.
 
+import { skipLineComment } from "../sql/line-comment.ts";
+
 export type GuardTable = {
   name: string;
   columns: string[];
@@ -98,8 +100,7 @@ function tokenize(input: string): Tok[] {
       continue;
     }
     if (ch === "-" && s[i + 1] === "-") {
-      i += 2;
-      while (i < s.length && s[i] !== "\n") i++;
+      i = skipLineComment(s, i);
       continue;
     }
     if (ch === "/" && s[i + 1] === "*") {

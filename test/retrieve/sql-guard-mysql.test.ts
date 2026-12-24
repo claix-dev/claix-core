@@ -41,6 +41,12 @@ test("mysql: stacked statements, file and lock clauses are refused", () => {
   blocked("select load_file('/etc/passwd') from shop.orders o");
 });
 
+test("mysql: # comments and MariaDB executable comments are refused", () => {
+  assert.match(blocked("select o.id from shop.orders o # where o.id = 1"), /comment/i);
+  assert.match(blocked("select o.id from shop.orders o /*M!100000 where o.id = 1 */"), /comment/i);
+  assert.match(blocked("select o.id from shop.orders o /*!50000 where o.id = 1 */"), /comment/i);
+});
+
 test("H13: a backslash inside a string is refused (the session runs with NO_BACKSLASH_ESCAPES)", () => {
   assert.match(
     blocked("select o.id, o.amount from shop.orders o where o.status = '\\' union select c.id, c.credit_limit from shop.customers c -- '"),
