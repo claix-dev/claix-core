@@ -1,6 +1,7 @@
 // Local traces: one JSON object per line in CLAIX_DATA_DIR/traces.jsonl. Never SQL
 // text, row payloads, prompts or keys. Writes are best effort and never fail a request.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import path from "node:path";
 import { MemoryActionWindowStore, type ActionWindowStore } from "./guard/action-window.ts";
 
@@ -52,6 +53,7 @@ const MAX_KEPT = 50_000;
 
 export class Tracer {
   private file: string | null;
+  private pending: Promise<void> = Promise.resolve();
   readonly actions: ActionWindowStore;
   private readonly answered: { at: number; agent: string; count: number }[] = [];
 
@@ -143,13 +145,24 @@ export class Tracer {
     if (!reserved) this.remember(event, Date.now());
     this.prune();
     if (this.file) {
-      try {
-        appendFileSync(this.file, JSON.stringify(stamped) + "\n");
-      } catch (error) {
+      const file = this.file;
+      const line = JSON.stringify(stamped) + "\n";
+      this.pending = this.pending.then(() => appendFile(file, line)).catch((error) => {
         this.log(`trace write failed: ${error instanceof Error ? error.message : "unknown"}`);
-      }
+      });
     }
     return id;
+  }
+
+  /** Wait until queued trace lines have been handed to the OS. */
+  async flush(): Promise<void> {
+    await this.pending;
+  }
+
+  /** Flush pending lines. Safe to call more than once. */
+  async close(): Promise<void> {
+    await this.flush();
+    this.file = null;
   }
 
   /** Allowed writes of this operation in the window, for the recent_actions rule node. */

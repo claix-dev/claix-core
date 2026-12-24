@@ -10,6 +10,7 @@ import { defaultSchemaFor, loadConfig } from "../src/config/index.ts";
 import { createContext, createLogger } from "../src/context.ts";
 import { readEnv } from "../src/env.ts";
 import { clearCatalogCache } from "../src/catalog/cache.ts";
+import { closeAllTargets, enablePersistentPools } from "../src/db/target.ts";
 import { closeRollbackStores } from "../src/guard/rollback/store.ts";
 import { enforceScope } from "../src/retrieve/answer.ts";
 import { runSelect } from "../src/retrieve/run.ts";
@@ -268,6 +269,7 @@ async function main() {
   const sqliteFile = path.join(work, "bench.sqlite");
 
   const cleanup = async () => {
+    await closeAllTargets();
     closeRollbackStores();
     try {
       if (pgAdmin) await pgAdmin.unsafe(`drop schema if exists ${SCHEMA} cascade`);
@@ -364,6 +366,8 @@ async function main() {
     };
     mkdirSync(path.join(dataDir, "check"), { recursive: true });
     mkdirSync(path.join(dataDir, "write"), { recursive: true });
+    // Same live pool as `claix serve` / `claix mcp`: Direct SELECT already reuses one client.
+    enablePersistentPools();
     const checkApp = boot(checkConfigDir, path.join(dataDir, "check"));
     const writeApp = boot(writeConfigDir, path.join(dataDir, "write"));
     const { config, ctx } = checkApp;

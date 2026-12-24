@@ -455,6 +455,8 @@ async function startHttp(workspace: DemoWorkspace, port: number, cleanup: boolea
   process.env.CLAIX_LOG_LEVEL = "info";
   const env = readEnv();
   const config = loadConfig(env.configDir, defaultSchemaFor(env.db));
+  const { enablePersistentPools } = await import("../db/target.ts");
+  enablePersistentPools();
   const log = createLogger(env.logLevel);
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const ctx = createContext(env, config, tracer, log);
@@ -496,6 +498,7 @@ async function startHttp(workspace: DemoWorkspace, port: number, cleanup: boolea
         }
         ctx.approvals.close();
         closeRollbackStores();
+        await tracer.close();
         if (cleanup) {
           try {
             process.chdir(originalCwd);
@@ -530,6 +533,8 @@ async function startMcp(workspace: DemoWorkspace, cleanup: boolean, originalCwd:
   process.stderr.write(`claix demo: MCP stdio on workspace ${workspace.dir}\n`);
   const env = readEnv();
   const config = loadConfig(env.configDir, defaultSchemaFor(env.db));
+  const { enablePersistentPools } = await import("../db/target.ts");
+  enablePersistentPools();
   const log = createLogger(env.logLevel, (line) => process.stderr.write(`${line}\n`));
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const ctx = createContext(env, config, tracer, log);

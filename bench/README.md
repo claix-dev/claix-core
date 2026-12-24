@@ -19,6 +19,8 @@ After a warmup it times each operation with `process.hrtime.bigint()` and report
 
 Catalog cache stores table metadata only. Live row reads still hit the database on every call.
 
+Claix Retrieve, Guard and Rollback are timed with a live connection pool, the same condition as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client. One-shot CLI commands still open and close a connection per call.
+
 ## Run
 
 PostgreSQL (Docker E2E defaults: `shop_owner` / `claix_agent` on `127.0.0.1:5432`):

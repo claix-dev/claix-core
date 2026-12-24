@@ -247,6 +247,7 @@ test("L18: Tracer reloads every event of the 30-day window, past the old 8 MiB t
     const tracer = new Tracer(dir, true, () => {});
     const query = { windowSeconds: 30 * 86400, sameTable: true, operation: "delete", table: "public.refunds", scope: "global" as const };
     assert.equal(tracer.actions.count(query), 12_001);
+    await tracer.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -255,6 +255,7 @@ export function serveMcpStdio(ctx: CoreContext) {
     closeRollbackStores();
     const { closeAllTargets } = await import("./db/target.ts");
     await closeAllTargets();
+    await ctx.tracer.close();
   };
   process.stdin.on("end", () => void queue.then(() => shutdown()).then(() => process.exit(0)));
   // Let an in-flight check or write finish before the client's SIGTERM ends the process.

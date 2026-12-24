@@ -24,6 +24,7 @@ export function testApp(vars: Record<string, string | undefined> = {}, configDir
     const headers: Record<string, string> = { "content-type": "application/json", ...extra };
     if (key) headers["x-api-key"] = key;
     const res = await app.request(route, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    await ctx.tracer.flush();
     return { status: res.status, body: await res.json() as Record<string, any> };
   };
   /** Same as `call`, with the operator key: approvals, rollback apply, guard authoring, data map. */
@@ -34,7 +35,10 @@ export function testApp(vars: Record<string, string | undefined> = {}, configDir
     if (res.status !== 200) throw new Error(`approve failed: ${res.status} ${JSON.stringify(res.body)}`);
     return res.body;
   };
-  const close = () => {
+  const close = async () => {
+    await ctx.tracer.close();
+    const { closeAllTargets } = await import("../src/db/target.ts");
+    await closeAllTargets();
     closeRollbackStores();
     ctx.approvals.close();
   };

@@ -468,6 +468,8 @@ async function rollbackCommand(cwd: string, argv: string[]) {
 async function start() {
   maybeVersionCheck("serve");
   const { env, config } = boot();
+  const { enablePersistentPools } = await import("./db/target.ts");
+  enablePersistentPools();
   const log = createLogger(env.logLevel);
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const ctx = createContext(env, config, tracer, log);
@@ -510,6 +512,7 @@ async function start() {
         ctx.approvals.close();
         const { closeRollbackStores } = await import("./guard/rollback/store.ts");
         closeRollbackStores();
+        await tracer.close();
         process.exit(0);
       })();
     });
@@ -599,6 +602,8 @@ async function startMcp() {
     booted = boot();
   }
   const { env, config } = booted;
+  const { enablePersistentPools } = await import("./db/target.ts");
+  enablePersistentPools();
   const log = createLogger(env.logLevel, (line) => process.stderr.write(line + "\n"));
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const store = await rollbackStore();
@@ -760,7 +765,22 @@ async function main(argv: string[]) {
   process.exit(2);
 }
 
-main(process.argv.slice(2)).catch((error) => {
+const argv = process.argv.slice(2);
+const longLived = argv[0] === "serve" || argv[0] === "mcp" || (argv[0] === "demo" && (argv.includes("--serve") || argv.includes("--mcp")));
+
+main(argv).then(async () => {
+  if (longLived) return;
+  const { closeAllTargets } = await import("./db/target.ts");
+  await closeAllTargets();
+}).catch(async (error) => {
   process.stderr.write(`claix: ${error instanceof Error ? error.message : String(error)}\n`);
+  if (!longLived) {
+    try {
+      const { closeAllTargets } = await import("./db/target.ts");
+      await closeAllTargets();
+    } catch {
+      // The process is exiting.
+    }
+  }
   process.exit(1);
 });

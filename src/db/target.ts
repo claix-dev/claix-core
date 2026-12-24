@@ -81,10 +81,37 @@ export type PgSessionOptions = {
   setup: string[];
 };
 
+const APP_NAME = /^[a-z0-9-]{1,63}$/;
+
+function pgAppName(application: string): string {
+  return APP_NAME.test(application) ? application : "claix";
+}
+
+async function pgReadWork<T>(
+  client: { begin: (fn: (tx: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>) => Promise<unknown> },
+  options: PgSessionOptions,
+  work: (query: PgQuery) => Promise<T>,
+): Promise<T> {
+  return await withBudget(client.begin(async (tx) => {
+    await tx.unsafe("set transaction read only");
+    await tx.unsafe(`set local statement_timeout = ${Math.trunc(options.statementTimeoutMs)}`);
+    await tx.unsafe(`set local application_name = '${pgAppName(options.application)}'`);
+    for (const statement of options.setup) await tx.unsafe(statement);
+    return await work((sql, params = []) => tx.unsafe(sql, params as never[]) as unknown as Promise<Record<string, unknown>[]>);
+  }) as Promise<T>, options.budgetMs);
+}
+
 /** One read-only transaction on the configured PostgreSQL database. */
 export async function withPostgres<T>(target: Target, options: PgSessionOptions, work: (query: PgQuery) => Promise<T>): Promise<T> {
   if (target.settings.engine !== "postgres") fail("host_not_allowed");
   const address = await resolveAddress(target);
+  if (persistentPools) {
+    const client = await acquirePgPool(target, address, "read");
+    const workPromise = pgReadWork(client, options, work);
+    const untrack = track(() => dropPgPool(target, address, "read"));
+    void workPromise.then(() => {}, () => {}).finally(untrack);
+    return await workPromise;
+  }
   const settings = target.settings;
   const postgres = (await import("postgres")).default;
   const client = postgres({
@@ -105,12 +132,7 @@ export async function withPostgres<T>(target: Target, options: PgSessionOptions,
   });
   const untrack = track(() => client.end({ timeout: 0 }));
   try {
-    return await withBudget(client.begin(async (tx) => {
-      await tx.unsafe("set transaction read only");
-      await tx.unsafe(`set local statement_timeout = ${Math.trunc(options.statementTimeoutMs)}`);
-      for (const statement of options.setup) await tx.unsafe(statement);
-      return await work((sql, params = []) => tx.unsafe(sql, params as never[]) as unknown as Promise<Record<string, unknown>[]>);
-    }) as Promise<T>, options.budgetMs);
+    return await pgReadWork(client as never, options, work);
   } finally {
     await client.end({ timeout: 1 }).catch(() => {});
     untrack();
@@ -128,25 +150,16 @@ export type MysqlSessionOptions = {
 export async function withMysql<T>(target: Target, options: MysqlSessionOptions, work: (conn: MysqlConnection) => Promise<T>): Promise<T> {
   if (target.settings.engine !== "mysql" && target.settings.engine !== "mariadb") fail("host_not_allowed");
   const address = await resolveAddress(target);
-  const settings = target.settings;
   let conn: MysqlConnection | null = null;
   let finished = false;
+  let dirty = false;
   let untrack = () => {};
   try {
     return await withBudget((async () => {
       const mysql = await import("./mysql.ts");
-      const db = await mysql.openMysql({
-        host: settings.host,
-        address,
-        port: settings.port,
-        database: settings.database,
-        username: settings.user,
-        password: settings.password,
-        ssl: settings.ssl,
-        ca: settings.ca,
-      });
+      const db = await borrowMysql(target, address);
       if (finished) {
-        mysql.closeMysql(db);
+        await releaseMysql(target, address, db, true);
         throw new DbError("timeout", ISSUES.timeout);
       }
       conn = db;
@@ -158,9 +171,13 @@ export async function withMysql<T>(target: Target, options: MysqlSessionOptions,
       await db.query("rollback").catch(() => {});
       return result;
     })(), options.budgetMs);
+  } catch (error) {
+    const code = String((error as { code?: unknown })?.code ?? "");
+    dirty = code === "BUDGET" || code === "timeout";
+    throw error;
   } finally {
     finished = true;
-    if (conn) (await import("./mysql.ts")).closeMysql(conn);
+    if (conn) await releaseMysql(target, address, conn, dirty || !persistentPools);
     untrack();
   }
 }
@@ -276,9 +293,185 @@ type PgReserved = {
 
 type PgClient = {
   unsafe: (sql: string, params?: unknown[]) => Promise<unknown> & { simple?: () => Promise<unknown> };
+  begin: (fn: (tx: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>) => Promise<unknown>;
   reserve: () => Promise<PgReserved>;
   end: (options?: { timeout?: number }) => Promise<void>;
 };
+
+/** Long-lived processes reuse pools. One-shot CLI and unit tests stay ephemeral so the process can exit. */
+let persistentPools = false;
+let poolMax = 4;
+
+export function enablePersistentPools(options: { max?: number } = {}): void {
+  persistentPools = true;
+  if (options.max !== undefined) {
+    if (!Number.isInteger(options.max) || options.max < 1) throw new Error("pool max must be an integer >= 1");
+    poolMax = options.max;
+  }
+}
+
+export function disablePersistentPools(): void {
+  persistentPools = false;
+}
+
+export function persistentPoolsEnabled(): boolean {
+  return persistentPools;
+}
+
+type PgPoolRole = "read" | "write";
+
+type PgPool = { client: PgClient; ready: Promise<void> };
+
+const pgPools = new Map<string, PgPool>();
+
+function pgPoolKey(target: Target, address: string, role: PgPoolRole): string {
+  const settings = target.settings;
+  if (settings.engine !== "postgres") fail("host_not_allowed");
+  return [role, address, settings.port, settings.database, settings.user, settings.ssl, settings.ca ?? ""].join("\0");
+}
+
+async function acquirePgPool(target: Target, address: string, role: PgPoolRole): Promise<PgClient> {
+  const key = pgPoolKey(target, address, role);
+  let pool = pgPools.get(key);
+  if (!pool) {
+    // Reserve the map slot before the first await so concurrent requests share one pool.
+    const created: PgPool = { client: null as unknown as PgClient, ready: Promise.resolve() };
+    created.ready = (async () => {
+      const postgres = (await import("postgres")).default;
+      const client = postgres({
+        ...postgresOptions(target, address, role === "write" ? "claix-guard-write" : "claix", poolMax, 0),
+        max_lifetime: 60 * 30,
+      }) as unknown as PgClient;
+      created.client = client;
+      try {
+        await client.unsafe("select 1");
+      } catch (error) {
+        pgPools.delete(key);
+        await client.end({ timeout: 1 }).catch(() => {});
+        throw error;
+      }
+    })();
+    pool = created;
+    pgPools.set(key, pool);
+  }
+  await pool.ready;
+  return pool.client;
+}
+
+async function dropPgPool(target: Target, address: string, role: PgPoolRole): Promise<void> {
+  const key = pgPoolKey(target, address, role);
+  const pool = pgPools.get(key);
+  if (!pool) return;
+  pgPools.delete(key);
+  await pool.ready.catch(() => {});
+  await pool.client?.end({ timeout: 1 }).catch(() => {});
+}
+
+type MysqlHolder = {
+  idle: MysqlConnection[];
+  waiters: Array<(conn: MysqlConnection) => void>;
+  created: number;
+  opening: Promise<void>;
+};
+
+const mysqlPools = new Map<string, MysqlHolder>();
+
+function mysqlPoolKey(target: Target, address: string): string {
+  const settings = target.settings;
+  if (settings.engine !== "mysql" && settings.engine !== "mariadb") fail("host_not_allowed");
+  return [settings.engine, address, settings.port, settings.database, settings.user, settings.ssl, settings.ca ?? ""].join("\0");
+}
+
+function mysqlDial(target: Target, address: string) {
+  const settings = target.settings;
+  if (settings.engine !== "mysql" && settings.engine !== "mariadb") fail("host_not_allowed");
+  return {
+    host: settings.host,
+    address,
+    port: settings.port,
+    database: settings.database,
+    username: settings.user,
+    password: settings.password,
+    ssl: settings.ssl,
+    ca: settings.ca,
+  };
+}
+
+async function borrowMysql(target: Target, address: string): Promise<MysqlConnection> {
+  const mysql = await import("./mysql.ts");
+  if (!persistentPools) return await mysql.openMysql(mysqlDial(target, address));
+  const key = mysqlPoolKey(target, address);
+  let holder = mysqlPools.get(key);
+  if (!holder) {
+    holder = { idle: [], waiters: [], created: 0, opening: Promise.resolve() };
+    mysqlPools.set(key, holder);
+  }
+  const idle = holder.idle.pop();
+  if (idle) return idle;
+  if (holder.created < poolMax) {
+    holder.created += 1;
+    try {
+      return await mysql.openMysql(mysqlDial(target, address));
+    } catch (error) {
+      holder.created -= 1;
+      throw error;
+    }
+  }
+  return await new Promise<MysqlConnection>((resolve) => holder!.waiters.push(resolve));
+}
+
+async function releaseMysql(target: Target, address: string, conn: MysqlConnection, destroy: boolean): Promise<void> {
+  const mysql = await import("./mysql.ts");
+  if (!persistentPools || destroy) {
+    mysql.closeMysql(conn);
+    if (!persistentPools) return;
+    const holder = mysqlPools.get(mysqlPoolKey(target, address));
+    if (!holder) return;
+    holder.created = Math.max(0, holder.created - 1);
+    const waiter = holder.waiters.shift();
+    if (!waiter) return;
+    holder.created += 1;
+    try {
+      waiter(await mysql.openMysql(mysqlDial(target, address)));
+    } catch {
+      holder.created = Math.max(0, holder.created - 1);
+    }
+    return;
+  }
+  try {
+    await conn.rollback();
+  } catch {
+    mysql.closeMysql(conn);
+    const holder = mysqlPools.get(mysqlPoolKey(target, address));
+    if (holder) holder.created = Math.max(0, holder.created - 1);
+    return;
+  }
+  const holder = mysqlPools.get(mysqlPoolKey(target, address));
+  if (!holder) {
+    mysql.closeMysql(conn);
+    return;
+  }
+  const waiter = holder.waiters.shift();
+  if (waiter) waiter(conn);
+  else holder.idle.push(conn);
+}
+
+async function closeIdlePools(): Promise<void> {
+  const pg = [...pgPools.values()];
+  pgPools.clear();
+  await Promise.all(pg.map(async (pool) => {
+    await pool.ready.catch(() => {});
+    await pool.client?.end({ timeout: 1 }).catch(() => {});
+  }));
+  const mysql = await import("./mysql.ts");
+  for (const holder of mysqlPools.values()) {
+    for (const conn of holder.idle) mysql.closeMysql(conn);
+    holder.idle.length = 0;
+    holder.waiters.length = 0;
+    holder.created = 0;
+  }
+  mysqlPools.clear();
+}
 
 // Every open customer-database connection, so shutdown can drain and close them.
 const openSessions = new Set<{ close: () => void | Promise<void>; done: Promise<void> }>();
@@ -300,21 +493,23 @@ function track(close: () => void | Promise<void>): () => void {
  */
 export async function closeAllTargets(options: { drainMs?: number } = {}): Promise<void> {
   const pending = [...openSessions];
-  if (pending.length === 0) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    Promise.all(pending.map((entry) => entry.done)),
-    new Promise<void>((resolve) => { timer = setTimeout(resolve, options.drainMs ?? 5_000); }),
-  ]);
-  clearTimeout(timer);
-  await Promise.all([...openSessions].map(async (entry) => {
-    openSessions.delete(entry);
-    try {
-      await entry.close();
-    } catch {
-      // Already closed.
-    }
-  }));
+  if (pending.length > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(pending.map((entry) => entry.done)),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, options.drainMs ?? 5_000); }),
+    ]);
+    clearTimeout(timer);
+    await Promise.all([...openSessions].map(async (entry) => {
+      openSessions.delete(entry);
+      try {
+        await entry.close();
+      } catch {
+        // Already closed.
+      }
+    }));
+  }
+  await closeIdlePools();
 }
 
 /** COMMIT (or a script that contains it) was sent: from here a lost connection leaves the outcome unknown. */
@@ -415,15 +610,19 @@ async function withPostgresDedicated<T>(
   if (target.settings.engine !== "postgres") fail("host_not_allowed");
   const address = await resolveAddress(target);
   const postgres = (await import("postgres")).default;
-  const client = postgres(postgresOptions(target, address, application, 1, 0)) as unknown as PgClient;
-  const untrack = track(() => client.end({ timeout: 0 }));
+  const reused = persistentPools;
+  const client = reused
+    ? await acquirePgPool(target, address, "write")
+    : postgres(postgresOptions(target, address, application, 1, 0)) as unknown as PgClient;
+  const untrack = track(() => reused ? dropPgPool(target, address, "write") : client.end({ timeout: 0 }));
   const gate: CommitGate = { sent: false };
   let reserved: PgReserved | undefined;
+  let dirty = false;
   try {
     // postgres.js 3.4 never resolves reserve() on a fresh client with fetch_types
     // off; opening the single connection with a query first avoids that.
     reserved = await withBudget((async () => {
-      await client.unsafe("select 1");
+      if (!reused) await client.unsafe("select 1");
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
     for (const statement of pgWriteSetup(target, statementMs)) await reserved.unsafe(statement);
@@ -436,16 +635,33 @@ async function withPostgresDedicated<T>(
         throw commitFailure(gate, error);
       }
     };
-    return await withWriteBudget(gate, () => client.end({ timeout: 0 }), work(run, gate));
+    return await withWriteBudget(gate, () => reused ? dropPgPool(target, address, "write") : client.end({ timeout: 0 }), work(run, gate));
   } finally {
     // An unreleased reserve() keeps the socket checked out, so end() waits the
     // full timeout (1s) on every execute_on_allow / rollback apply.
+    if (reserved && reused) {
+      try {
+        await reserved.unsafe("rollback");
+      } catch {
+        // COMMIT already ended the transaction, or the connection is gone.
+      }
+      try {
+        // Session SETs from the write path must not leak into the next borrower.
+        await reserved.unsafe("discard all");
+      } catch {
+        dirty = true;
+      }
+    }
     try {
       reserved?.release();
     } catch {
-      // Already released or the connection is gone.
+      dirty = true;
     }
-    await client.end({ timeout: 1 }).catch(() => {});
+    if (reused) {
+      if (dirty) await dropPgPool(target, address, "write");
+    } else {
+      await client.end({ timeout: 1 }).catch(() => {});
+    }
     untrack();
   }
 }
@@ -471,18 +687,10 @@ export async function withMysqlWrite<T>(target: Target, work: (conn: MysqlConnec
   const address = await resolveAddress(target);
   const settings = target.settings;
   const mysql = await import("./mysql.ts");
-  const conn = await mysql.openMysql({
-    host: settings.host,
-    address,
-    port: settings.port,
-    database: settings.database,
-    username: settings.user,
-    password: settings.password,
-    ssl: settings.ssl,
-    ca: settings.ca,
-  });
+  const conn = await borrowMysql(target, address);
   const untrack = track(() => mysql.closeMysql(conn));
   const gate: CommitGate = { sent: false };
+  let dirty = false;
   const guarded = <A extends unknown[], R>(send: (sql: string, ...rest: A) => Promise<R>) =>
     async (sql: string, ...rest: A): Promise<R> => {
       noteCommit(gate, sql);
@@ -513,8 +721,12 @@ export async function withMysqlWrite<T>(target: Target, work: (conn: MysqlConnec
     await conn.query(`set session innodb_lock_wait_timeout = ${Math.max(1, Math.trunc(WRITE_LOCK_TIMEOUT_MS / 1000))}`);
     await conn.query(`set session lock_wait_timeout = ${Math.max(1, Math.trunc(WRITE_LOCK_TIMEOUT_MS / 1000))}`);
     return await withWriteBudget(gate, () => mysql.closeMysql(conn), work(wrapped));
+  } catch (error) {
+    const code = error instanceof DbError ? error.code : String((error as { code?: unknown })?.code ?? "");
+    dirty = code === "write_timeout" || code === "outcome_unknown" || code === "BUDGET";
+    throw error;
   } finally {
-    mysql.closeMysql(conn);
+    await releaseMysql(target, address, conn, dirty || !persistentPools);
     untrack();
   }
 }
