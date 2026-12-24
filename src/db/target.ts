@@ -646,8 +646,10 @@ async function withPostgresDedicated<T>(
         // COMMIT already ended the transaction, or the connection is gone.
       }
       try {
-        // Session SETs from the write path must not leak into the next borrower.
-        await reserved.unsafe("discard all");
+        // Write/apply still SET session GUCs so timeouts apply outside BEGIN.
+        // RESET ALL restores those GUCs without DEALLOCATE ALL, which would
+        // desync postgres.js prepared statements and break transaction poolers.
+        await reserved.unsafe("reset all");
       } catch {
         dirty = true;
       }

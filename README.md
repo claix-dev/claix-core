@@ -121,6 +121,27 @@ npx @claix-dev/core doctor
 npx @claix-dev/core test
 ```
 
+## Performance
+
+Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node v24.18.1: PostgreSQL 17.12 in Docker, **10,000** indexed `orders` rows, **50** tenants, 1,000 iterations after warmup. Claix Retrieve, Guard and Rollback reuse the same live pool as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client.
+
+| Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Direct SELECT | 1000 | 1.01 | 1.95 | 2.27 | — |
+| Claix Retrieve | 1000 | 4.44 | 6.98 | 9.02 | 3.43 / 5.03 |
+| Direct UPDATE (txn) | 1000 | 2.22 | 3.74 | 4.41 | — |
+| Claix Guard allow (cold cache) | 1000 | 20.59 | 25.45 | 34.53 | 18.38 / 21.72 |
+| Claix Guard allow (warm cache) | 1000 | 16.63 | 22.40 | 31.35 | 14.41 / 18.66 |
+| Claix Guard deny (blast radius) | 1000 | 10.28 | 13.12 | 17.73 | 8.06 / 9.38 |
+| Claix Guard execute + rollback capture | 1000 | 35.76 | 45.79 | 62.18 | 33.55 / 42.05 |
+| Claix Rollback verify + apply | 1000 | 21.18 | 26.07 | 38.78 | — |
+
+```sh
+npm run bench
+```
+
+PostgreSQL clients use `prepare: false`. Read sessions only `SET LOCAL` inside `BEGIN … COMMIT/ROLLBACK`. Write sessions `RESET ALL` before the connection returns to the pool. Details: [bench/README.md](bench/README.md).
+
 ## Architecture
 
 ```mermaid
