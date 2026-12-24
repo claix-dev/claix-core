@@ -57,9 +57,10 @@ export function isSqliteFile(filePath: string): boolean {
 
 function assertReadable(sql: string, mode: "select" | "internal") {
   const text = sql.trim().replace(/^\(+/, "").trim();
+  const explainPlan = /^explain\s+query\s+plan\s+(select|with)\b/i.test(text) && !/\banalyze\b/i.test(text);
   const head = /^(select|with|pragma)\b/i.exec(text)?.[1]?.toLowerCase() ?? "";
-  if (mode === "select" && head !== "select" && head !== "with") throw withCode(new Error("write"), "SQLITE_WRITE");
-  if (mode === "internal" && head !== "select" && head !== "with" && head !== "pragma") throw withCode(new Error("write"), "SQLITE_WRITE");
+  if (mode === "select" && head !== "select" && head !== "with" && !explainPlan) throw withCode(new Error("write"), "SQLITE_WRITE");
+  if (mode === "internal" && head !== "select" && head !== "with" && head !== "pragma" && !explainPlan) throw withCode(new Error("write"), "SQLITE_WRITE");
   if (/\b(attach|detach|load_extension|vacuum|reindex)\b/i.test(text)) throw withCode(new Error("attach"), "SQLITE_WRITE");
 }
 

@@ -199,7 +199,7 @@ test("UPDATE execute_on_allow errors when the role has UPDATE on no column of th
 
 test("the portable doctor core never imports the filesystem or a Node driver", () => {
   const dir = path.resolve("src/doctor");
-  const files = ["types.ts", "engine.ts", "remediation.ts", "policies.ts", "format.ts",
+  const files = ["types.ts", "engine.ts", "remediation.ts", "policies.ts", "format.ts", "fk-indexes.ts",
     ...readdirSync(path.join(dir, "dialects")).map((name) => `dialects/${name}`)];
   for (const file of files) {
     const source = readFileSync(path.join(dir, file), "utf8");

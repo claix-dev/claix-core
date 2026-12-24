@@ -231,6 +231,19 @@ export async function retrieve(
       return (call) => completeJson(llm, call);
     },
     catalog: (route) => routeCatalog(ctx, target, route),
+    liveColumns: async (route) => {
+      const live = await describeTables(target, route.tables.map((table) => {
+        const [schema, name] = table.name.split(".");
+        return { schema, name };
+      }));
+      const map = new Map<string, string[]>();
+      for (const table of live) {
+        const names = table.columns.map((column) => column.name);
+        map.set(`${table.schema}.${table.name}`.toLowerCase(), names);
+        map.set(table.name.toLowerCase(), names);
+      }
+      return map;
+    },
   };
   const incoming = request.kind === "direct" ? 1 : request.questions.length;
   assertCallLimit(ctx, scopedAgent, incoming);

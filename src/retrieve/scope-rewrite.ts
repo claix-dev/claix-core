@@ -463,10 +463,9 @@ export function applyMaskProjection(
 
 function quoteIdent(name: string, engine: ScopeEngine): string {
   if (!COLUMN_RE.test(name)) return '""';
-  const ident = engine === "postgresql" ? name.toLowerCase() : name;
-  if (engine === "postgresql" || engine === "sqlite") return `"${ident.replace(/"/g, '""')}"`;
-  if (engine === "sqlserver") return `[${ident.replace(/]/g, "]]")}]`;
-  return `\`${ident.replace(/`/g, "``")}\``;
+  if (engine === "postgresql" || engine === "sqlite") return `"${name.replace(/"/g, '""')}"`;
+  if (engine === "sqlserver") return `[${name.replace(/]/g, "]]")}]`;
+  return `\`${name.replace(/`/g, "``")}\``;
 }
 
 function sqlLiteral(value: ScopeLiteral, engine: ScopeEngine): string | null {

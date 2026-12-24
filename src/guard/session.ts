@@ -28,6 +28,8 @@ export type Session = {
   rollbackRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
   /** Inbound FKs and user triggers for Guard preflight. Read-only catalog. */
   sideEffects?(schema: string, table: string): Promise<SideEffects>;
+  /** EXPLAIN of a SELECT, or a catalog SELECT that returns several rows. Never ANALYZE. */
+  planRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
 };
 
 const PG_CATALOG = `
@@ -95,6 +97,10 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
       return rows[0] ?? {};
     },
     rollbackRead: (sql, params) => query(sql, params.map((value, i) => pgParam(value, i))),
+    planRead: (sql, params) => {
+      assertPlanRead(sql);
+      return query(sql, params.map((value, i) => pgParam(value, i)));
+    },
     async sideEffects(schema, table) {
       const fks = await query(
         `select n.nspname as schema, c.relname as table, fk.confdeltype as on_delete, fk.confupdtype as on_update
@@ -217,6 +223,10 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
       assertSelect(sql);
       return (await db.query(sql, params))[0];
     },
+    async planRead(sql, params) {
+      assertPlanRead(sql);
+      return (await db.query(sql, params))[0];
+    },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
         `select k.table_schema as s, k.table_name as t, r.delete_rule as on_delete, r.update_rule as on_update
@@ -257,6 +267,16 @@ export function dialectOf(engine: Target["settings"]["engine"]): Dialect {
 function sqlLiteral(value: string, national: boolean): string {
   const quoted = `'${value.replace(/'/g, "''")}'`;
   return national ? `N${quoted}` : quoted;
+}
+
+function assertPlanRead(sql: string) {
+  const head = sql.trim().replace(/^\(+/, "").trim();
+  if (/\banalyze\b/i.test(head)) throw new DbError("not_select", "Guard never runs EXPLAIN ANALYZE.");
+  if (/^explain\b/i.test(head)) {
+    if (!/\bselect\b/i.test(head)) throw new DbError("not_select", "Guard only explains a SELECT.");
+    return;
+  }
+  assertSelect(sql);
 }
 
 function assertSelect(sql: string) {
@@ -409,6 +429,10 @@ export function sqlServerSession(db: Pick<SqlServerConnection, "query">): Sessio
       assertSqlServerRollbackRead(sql);
       return (await db.query(sqlServerBound(sql, params, "qmark")))[0];
     },
+    async planRead(sql, params) {
+      assertPlanRead(sql);
+      return (await db.query(sqlServerBound(sql, params, "qmark")))[0];
+    },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
         `SELECT sch.name AS s, tab.name AS t, fk.delete_referential_action AS on_delete, fk.update_referential_action AS on_update
@@ -497,6 +521,11 @@ export function sqliteSession(db: SqliteReader, schema: string): Session {
     },
     async rollbackRead(sql, params) {
       assertSelect(sql);
+      const bound = sqliteBound(sql, params, "qmark");
+      return (await db.query(bound.sql, bound.params, "select"))[0];
+    },
+    async planRead(sql, params) {
+      assertPlanRead(sql);
       const bound = sqliteBound(sql, params, "qmark");
       return (await db.query(bound.sql, bound.params, "select"))[0];
     },

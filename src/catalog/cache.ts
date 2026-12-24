@@ -196,6 +196,16 @@ export function wrapCatalogSession(session: Session, target: Target): Session {
       }
     };
   }
+  if (session.planRead) {
+    wrapped.planRead = async (sql, params) => {
+      try {
+        return await session.planRead!(sql, params);
+      } catch (error) {
+        if (isStaleCatalogError(error)) dropSeen();
+        throw error;
+      }
+    };
+  }
   if (session.sideEffects) {
     wrapped.sideEffects = async (schema, table) => {
       const hit = lookup(identity, dialect, schema, table);

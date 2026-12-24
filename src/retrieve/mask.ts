@@ -16,10 +16,9 @@ export function maskPresetList(): string {
 }
 
 function quoteIdent(name: string, engine: ScopeEngine): string {
-  const ident = engine === "postgresql" ? name.toLowerCase() : name;
-  if (engine === "postgresql" || engine === "sqlite") return `"${ident.replace(/"/g, '""')}"`;
-  if (engine === "sqlserver") return `[${ident.replace(/]/g, "]]")}]`;
-  return `\`${ident.replace(/`/g, "``")}\``;
+  if (engine === "postgresql" || engine === "sqlite") return `"${name.replace(/"/g, '""')}"`;
+  if (engine === "sqlserver") return `[${name.replace(/]/g, "]]")}]`;
+  return `\`${name.replace(/`/g, "``")}\``;
 }
 
 function textCast(expr: string, engine: ScopeEngine): string {

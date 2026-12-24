@@ -1,6 +1,7 @@
 // `claix doctor` engine: crosses the loaded policies with the live catalog and the
 // effective privileges of the connected role. Pure: it only calls the injected
 // READ ONLY query (and the optional SQLite file check), so Claix Cloud can reuse it.
+import { unindexedFkWarnings } from "./fk-indexes.ts";
 import { mysqlDriver } from "./dialects/mysql.ts";
 import { postgresDriver } from "./dialects/postgres.ts";
 import { sqliteDriver } from "./dialects/sqlite.ts";
@@ -318,6 +319,12 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
         }
       }
     }
+  }
+
+  try {
+    findings.push(...await unindexedFkWarnings(input.query, input.dialect, input.defaultSchema, guards));
+  } catch {
+    // Catalog visibility for inbound foreign keys is optional.
   }
 
   // Sensitive tables outside every policy.

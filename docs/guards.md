@@ -22,6 +22,21 @@ rules:
     deny_message: Orders above 10000 need a person.
 ```
 
+```yaml
+operation: update
+plan_guard:
+  block_full_table_scan: true
+  full_scan_min_rows: 1000
+  max_estimated_rows: 50000
+  max_plan_cost: 1000
+  require_fk_indexes: true
+rules:
+  - title: Open order amounts may change
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: This update is not permitted.
+```
+
 | Construct | Role |
 | --- | --- |
 | `col` (`new` / `old`) | Incoming or current row |
@@ -33,6 +48,7 @@ rules:
 | `row_count`, `batch`, `recent_actions` | Batch size and rate. `recent_actions` accepts optional `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. |
 | `allow_cascade`, `allow_triggers` | Opt in to inbound `CASCADE` / `SET NULL` / `SET DEFAULT` and user triggers. Default is deny. |
 | `rollback`, `rollback_scope` | Guard-level. `rollback: true` captures reverse SQL on allow, including after a `needs_approval` redeem. `rollback_scope` is `strict` (default) or `rows_only`. `strict` rejects `allow_cascade` / `allow_triggers` on the same guard. |
+| `plan_guard` | Guard-level, DML only, opt-in. `block_full_table_scan`, `full_scan_min_rows` (default 1000), `max_estimated_rows`, `max_plan_cost`, `require_fk_indexes`. Preflight stays `READ ONLY` and explains a `SELECT` with the same `WHERE`, never `EXPLAIN ANALYZE`. Size checks use a bounded stopkey probe (`TOP` / `LIMIT` of the threshold + 1). An `OR` is covered only when every branch has a SARGable indexed predicate; `LOWER(col)` and `LIKE '%…'` count as scans. `require_fk_indexes` blocks `DELETE` and `UPDATE` of a referenced parent column when the child FK has no supporting index. Deny codes: `full_table_scan_blocked`, `estimated_rows_exceeded`, `plan_cost_exceeded`, `unindexed_foreign_key_blocked`. |
 | `execute_on_allow` | Guard-level, DML only. Default `false`. When true, an `allow` verdict runs the approved INSERT/UPDATE/DELETE in a write transaction after rollback capture. The response then includes `executed: true` and `affected_row_count`. If the live row count differs, Core rolls back and returns `execution_row_count_mismatch`. A missing write privilege returns `db_permission_denied`. The stored rollback stays on disk and is marked `not_applied`. `needs_approval` still pauses: the write runs only after the operator approves the `decision_id` and the agent redeems it. |
 
 Unqualified tables resolve to `public` (Postgres), `dbo` (SQL Server), `main` (SQLite), or `CLAIX_DB_NAME` (MySQL/MariaDB). Set `CLAIX_DB_SCHEMA` to use another schema, such as `sales` or `app`. `on_unknown: deny` is the safe default when a value is NULL. `claix validate` checks every rule against the live catalog.

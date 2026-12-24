@@ -337,6 +337,20 @@ test("CHAR padding is trimmed before prefix, last4 and phone measure the value",
   db.close();
 });
 
+test("mask rewrite keeps a Prisma-style camelCase catalog name", () => {
+  const rewritten = applyMaskProjection(
+    'select "customerEmail" from public.claix_camel_probe',
+    "postgresql",
+    "public",
+    new Map([["public.claix_camel_probe", ["id", "customerEmail"]]]),
+    new Map([["public.claix_camel_probe", new Map([["customeremail", "email"]])]]),
+  );
+  assert.equal(rewritten.ok, true, rewritten.ok ? "" : rewritten.reason);
+  if (!rewritten.ok) return;
+  assert.match(rewritten.sql, /"customerEmail"/);
+  assert.equal(rewritten.sql.includes('"customeremail"'), false);
+});
+
 test("YAML masks match mixed-case column names", () => {
   const dir = configWith(`
 kind: open

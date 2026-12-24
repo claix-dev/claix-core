@@ -20,6 +20,8 @@ import { denyTenantMismatch, tenantColumns } from "./tenant.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
 import type { CompiledScope } from "../retrieve/scope-rewrite.ts";
 import type { ActionReservation, ActionScope, ActionWindowStore } from "./action-window.ts";
+import { inspectPlanGuard } from "./plan/inspect.ts";
+import { mergePlanGuards, planGuardActive } from "./plan/types.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -38,6 +40,7 @@ export type StoredRule = {
   allowLossy?: boolean;
   /** When true, an allow verdict may execute the approved DML. */
   executeOnAllow?: boolean;
+  planGuard?: import("./plan/types.ts").PlanGuardConfig;
 };
 
 export type Violation = {
@@ -67,6 +70,7 @@ export type Decision = {
   approvalRuleIds?: string[];
   /** recent_actions counts observed by the first check, reused by the write recheck. */
   recentCounts?: Record<string, number>;
+  planSummary?: import("./plan/types.ts").PlanSummary | null;
 };
 
 export type CheckInput = {
@@ -979,7 +983,14 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     const pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);
     const ambiguous = found.filter((item) => item.code === "ambiguous_update_join");
     const violations = [...ambiguous, ...stale, ...found.filter((item) => item.code !== "ambiguous_update_join")];
-    const checked = {
+    const checked: Partial<Decision> & {
+      rowCount: number;
+      pksHash: string | null;
+      actionSums: Record<string, number>;
+      violations: Violation[];
+      rulesChecked: number;
+      recentCounts: Record<string, number>;
+    } = {
       ...extra,
       rowCount,
       pksHash,
@@ -989,6 +1000,27 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       recentCounts: Object.fromEntries(mainWindow.recent),
     };
     if (violations.length > 0) return decision(false, violations[0].code, violations[0].message, checked);
+    const mergedPlan = mergePlanGuards(covering.flatMap((rule) => rule.planGuard ? [rule.planGuard] : []));
+    if (planGuardActive(mergedPlan)) {
+      const verdict = await inspectPlanGuard({
+        session,
+        dialect,
+        sql: input.sql,
+        operation,
+        table: liveTarget,
+        rows,
+        written: writtenColumns(dialect, analysis.plan),
+        guard: mergedPlan,
+        targetKey: input.targetKey,
+      });
+      if (verdict.summary) checked.planSummary = verdict.summary;
+      if (verdict.deny) {
+        return decision(false, verdict.deny.code, verdict.deny.reason, {
+          ...checked,
+          violations: [statementViolation(verdict.deny.code, verdict.deny.reason)],
+        });
+      }
+    }
     if (approvals.length > 0) {
       const approvalRuleIds = [...new Set(approvals.flatMap((item) => item.rule_id === null ? [] : [item.rule_id]))];
       return decision(false, "needs_approval", approvals[0].message, { ...checked, needsApproval: true, violations: approvals, approvalRuleIds });

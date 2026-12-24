@@ -118,11 +118,12 @@ function memoryReader(memory: MemoryDb) {
       const params = Array.isArray(paramsOrMode) ? paramsOrMode : [];
       const resolved = Array.isArray(paramsOrMode) ? mode : paramsOrMode;
       const text = sql.trim().replace(/^\(+/, "").trim();
+      const explainPlan = /^explain\s+query\s+plan\s+(select|with)\b/i.test(text) && !/\banalyze\b/i.test(text);
       const head = /^(select|with|pragma)\b/i.exec(text)?.[1]?.toLowerCase() ?? "";
-      if (resolved === "select" && head !== "select" && head !== "with") {
+      if (resolved === "select" && head !== "select" && head !== "with" && !explainPlan) {
         throw Object.assign(new Error("write"), { code: "SQLITE_WRITE" });
       }
-      if (resolved === "internal" && head !== "select" && head !== "with" && head !== "pragma") {
+      if (resolved === "internal" && head !== "select" && head !== "with" && head !== "pragma" && !explainPlan) {
         throw Object.assign(new Error("write"), { code: "SQLITE_WRITE" });
       }
       return [memory.query(sql, params)] as [Record<string, unknown>[]];

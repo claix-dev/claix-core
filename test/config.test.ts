@@ -190,6 +190,69 @@ test("structural guard mistakes are reported clearly", () => {
   assert.match(issues, /actions-on-dml\.yaml: .*actions only apply to structural/);
 });
 
+test("plan_guard loads as opt-in and rejects invalid ranges", () => {
+  const ok = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+plan_guard:
+  block_full_table_scan: true
+  full_scan_min_rows: 1000
+  max_estimated_rows: 5000
+  max_plan_cost: 100.5
+  require_fk_indexes: true
+rules:${RULE}
+`,
+  });
+  const loaded = loadConfig(ok);
+  assert.equal(loaded.guards[0].planGuard?.block_full_table_scan, true);
+  assert.equal(loaded.guards[0].planGuard?.full_scan_min_rows, 1000);
+  assert.equal(loaded.guards[0].rules[0].planGuard?.require_fk_indexes, true);
+
+  const defaults = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+plan_guard:
+  block_full_table_scan: true
+rules:${RULE}
+`,
+  });
+  assert.equal(loadConfig(defaults).guards[0].planGuard?.full_scan_min_rows, 1000);
+
+  const negative = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+plan_guard:
+  full_scan_min_rows: -1
+rules:${RULE}
+`,
+  });
+  assert.match(issuesOf(negative).join("\n"), /full_scan_min_rows/);
+
+  const zeroCost = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+plan_guard:
+  max_plan_cost: 0
+rules:${RULE}
+`,
+  });
+  assert.match(issuesOf(zeroCost).join("\n"), /max_plan_cost/);
+
+  const structural = configWith({
+    "guards/orders-drop.yaml": `
+operation: drop
+plan_guard:
+  block_full_table_scan: true
+rules:
+  - title: Drop orders
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.match(issuesOf(structural).join("\n"), /plan_guard is only valid/);
+});
+
 test("duplicate rule ids and names across extensions are rejected", () => {
   const dir = configWith({
     "guards/dupe.yaml": `operation: insert\nrules:${RULE}\n    id: same${RULE}\n    id: same`,

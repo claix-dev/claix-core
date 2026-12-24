@@ -98,7 +98,7 @@ tables:
       card_number: last4
 ```
 
-Presets: `redact`, `email`, `last4`, `phone`, `prefix`. A mask must name an exposed column. `tenant_id` cannot be masked. Column names match case-insensitively. `email` fails closed to `[REDACTED]` when the value has more than one `@`, a space, or a line break.
+Presets: `redact`, `email`, `last4`, `phone`, `prefix`. A mask must name an exposed column. `tenant_id` cannot be masked. Column names match case-insensitively, and the rewriter quotes the live catalog name so a Prisma-style `"customerEmail"` column is preserved. `email` fails closed to `[REDACTED]` when the value has more than one `@`, a space, or a line break.
 
 When a raw response used a mask, `POST /retrieve/:agent` adds `masked_columns`: the masked source names referenced by that query, including aliases (`customer_email` for `select customer_email as contact`). The field is omitted when the query does not reference a masked column.
 

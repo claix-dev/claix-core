@@ -41,6 +41,8 @@ export type RetrieveDeps = {
   model: () => Model;
   /** Route tables with column types filled in from the live catalog when the YAML omits them. */
   catalog: (route: RouteConfig) => Promise<CatalogTable[]>;
+  /** Live catalog column names, keyed by lowercase schema.table. Used so quoted camelCase survives rewrite. */
+  liveColumns?: (route: RouteConfig) => Promise<Map<string, string[]>>;
 };
 
 export type QuestionTrace = {
@@ -179,14 +181,33 @@ function routeHasMasks(route: RouteConfig): boolean {
   return route.tables.some((table) => table.columns.some((column) => column.mask));
 }
 
+export function resolveLiveColumnNames(
+  columns: Map<string, string[]>,
+  live: ReadonlyMap<string, readonly string[]> | undefined,
+): Map<string, string[]> {
+  if (!live) return columns;
+  const resolved = new Map<string, string[]>();
+  for (const [table, names] of columns) {
+    const bare = table.includes(".") ? table.slice(table.lastIndexOf(".") + 1) : table;
+    const catalog = live.get(table) ?? live.get(table.toLowerCase()) ?? live.get(bare) ?? live.get(bare.toLowerCase());
+    resolved.set(table, names.map((name) => {
+      if (!catalog) return name;
+      const hits = catalog.filter((item) => item.toLowerCase() === name.toLowerCase());
+      return hits.length === 1 ? hits[0] : name;
+    }));
+  }
+  return resolved;
+}
+
 export function enforceScope(
   sql: string,
   agent: AgentConfig,
   engine: PromptEngine,
   defaultSchema: string,
   route: RouteConfig,
+  liveColumns?: ReadonlyMap<string, readonly string[]>,
 ): { ok: true; sql: string } | { ok: false; reason: string } {
-  const columns = columnsByTableOf(route, ...agent.routes);
+  const columns = resolveLiveColumnNames(columnsByTableOf(route, ...agent.routes), liveColumns);
   const masks = masksByTableOf(route, ...agent.routes);
   if (agent.scope) {
     return applyRowScope(sql, scopeEngine(engine), agent.scope, defaultSchema, columns, masks);
@@ -286,6 +307,15 @@ export class Retriever {
     return this.agent.scope?.note ?? "";
   }
 
+  private async liveColumns(route: RouteConfig): Promise<Map<string, string[]> | undefined> {
+    if (!this.deps.liveColumns) return undefined;
+    try {
+      return await this.deps.liveColumns(route);
+    } catch {
+      return undefined;
+    }
+  }
+
   private async planner(): Promise<string> {
     if (this.plannerPrompt) return this.plannerPrompt;
     const routes = await Promise.all(this.open.map(async (route) => ({ route, tables: await this.deps.catalog(route) })));
@@ -377,7 +407,7 @@ export class Retriever {
     const trace: QuestionTrace = { route: route.name, mode: "fixed", sql: null, reasoning: null, rows: null, error: null, value: null, masked_columns: [] };
     const bound = bindFixedSql(route.fixedSql, route.variables.map((item) => item.name), variables);
     if (!bound.ok) throw new HttpError(400, "invalid_variables", bound.reason);
-    const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
+    const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route, await this.liveColumns(route));
     if (!scoped.ok) throw new HttpError(400, "scope_failed", scoped.reason);
     trace.sql = scoped.sql;
     trace.masked_columns = maskedColumnsInQuery(bound.sql, route);
@@ -433,7 +463,7 @@ export class Retriever {
           feedback = bound.reason;
           continue;
         }
-        const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
+        const scoped = enforceScope(bound.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route, await this.liveColumns(route));
         if (!scoped.ok) {
           feedback = scoped.reason;
           continue;
@@ -502,7 +532,7 @@ export class Retriever {
         feedback = checked.reason;
         continue;
       }
-      const scoped = enforceScope(checked.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route);
+      const scoped = enforceScope(checked.sql, this.agent, this.deps.engine, this.deps.defaultSchema, route, await this.liveColumns(route));
       if (!scoped.ok) {
         feedback = scoped.reason;
         continue;

@@ -78,6 +78,7 @@ export type CheckResponse = {
     stored?: boolean;
     pushed?: boolean;
   };
+  plan_summary?: { scan_type: string; index_used: string | null; estimated_rows: number | null; total_cost: number | null };
 };
 
 const APPROVAL_MESSAGES = {
@@ -504,6 +505,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     ...(rollbackMeta ? { rollback: rollbackMeta } : {}),
     ...(approvalMeta && result.needsApproval ? { approval: approvalMeta } : {}),
     ...(result.cascadeTables?.length ? { cascade_tables: result.cascadeTables } : {}),
+    ...(result.planSummary ? { plan_summary: result.planSummary } : {}),
   };
   } finally {
     // A reservation that never reached tracer.write would otherwise occupy the

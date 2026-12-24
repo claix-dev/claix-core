@@ -6,6 +6,7 @@ import { GUARD_OPERATIONS, rollbackSideEffectIssue, type GuardOperation, type Po
 import { resolveRuleConditionFields, TRUE_LIT } from "../guard/rule-fields.ts";
 import { ACTIONS, isDml, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
 import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
+import { DEFAULT_FULL_SCAN_MIN_ROWS, type PlanGuardConfig } from "../guard/plan/types.ts";
 
 export const MAX_RULES_PER_GUARD = 20;
 
@@ -22,8 +23,17 @@ export type GuardConfig = {
   rollbackScope: RollbackScopeMode;
   /** When true, an allow verdict runs the approved DML in a write transaction. */
   executeOnAllow: boolean;
+  planGuard?: PlanGuardConfig;
   rules: StoredRule[];
 };
+
+const planGuardSchema = z.object({
+  block_full_table_scan: z.boolean().optional(),
+  full_scan_min_rows: z.number().int().min(0).max(1_000_000_000).optional(),
+  max_estimated_rows: z.number().int().min(1).max(1_000_000_000).optional(),
+  max_plan_cost: z.number().positive().max(1_000_000_000).optional(),
+  require_fk_indexes: z.boolean().optional(),
+}).strict();
 
 const ruleSchema = z.object({
   id: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,39}$/).optional(),
@@ -64,6 +74,7 @@ const guardSchema = z.object({
   allow_lossy: z.boolean().optional(),
   /** Run the approved DML after allow. Default false. DML only. */
   execute_on_allow: z.boolean().optional(),
+  plan_guard: planGuardSchema.optional(),
   prompt: z.string().max(2000).optional(),
   needs_approval_prompt: z.string().max(2000).nullable().optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),
@@ -158,6 +169,19 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
     const rollbackMaxRows = parsed.data.rollback_max_rows ?? null;
     const rollbackScope: RollbackScopeMode = parsed.data.rollback_scope ?? "strict";
     const executeOnAllow = parsed.data.execute_on_allow === true;
+    const planGuard = parsed.data.plan_guard
+      ? {
+        block_full_table_scan: parsed.data.plan_guard.block_full_table_scan === true,
+        full_scan_min_rows: parsed.data.plan_guard.full_scan_min_rows ?? DEFAULT_FULL_SCAN_MIN_ROWS,
+        max_estimated_rows: parsed.data.plan_guard.max_estimated_rows ?? null,
+        max_plan_cost: parsed.data.plan_guard.max_plan_cost ?? null,
+        require_fk_indexes: parsed.data.plan_guard.require_fk_indexes === true,
+      }
+      : undefined;
+    if (planGuard && !isDml(parsed.data.operation)) {
+      issues.push({ file: doc.file, message: "plan_guard is only valid on insert, update, or delete guards." });
+      continue;
+    }
     if (executeOnAllow && !isDml(parsed.data.operation)) {
       issues.push({
         file: doc.file,
@@ -230,6 +254,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
         allowLossy: rollbackEnabled && parsed.data.allow_lossy === true ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
+        planGuard,
         rule: storedRule,
       });
     });
@@ -248,6 +273,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       rollbackMaxRows,
       rollbackScope,
       executeOnAllow,
+      planGuard,
       rules,
     });
   }
