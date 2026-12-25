@@ -379,6 +379,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           expectedRowCount: result.rowCount ?? artifact.rowCount,
           pksHash: result.pksHash ?? null,
           tenant: tenant.tenantKey,
+          tenantId: prepared.artifact.tenantId ?? null,
           actor: call.actorId ?? null,
         });
         rollbackMeta = {

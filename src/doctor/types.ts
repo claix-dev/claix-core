@@ -29,6 +29,8 @@ export type DoctorGuardPolicy = {
   suggestedUpdateColumns?: string[];
   executeOnAllow: boolean;
   rollback: boolean;
+  /** Sibling tables named by rollback invariants; doctor checks SELECT on them. */
+  invariantTables?: string[];
 };
 
 export type DoctorPolicies = {
@@ -105,6 +107,8 @@ export type TableFacts = {
   /** Inbound foreign keys whose ON DELETE / ON UPDATE is CASCADE, SET NULL or SET DEFAULT. */
   cascadingRefs: string[];
   triggers: string[];
+  inboundFks?: { table: string; onDelete: string; onUpdate: string }[];
+  triggerEvents?: { name: string; events: string[] }[];
   rowSecurity: boolean;
   /** PostgreSQL sequences behind serial defaults the role cannot use. */
   sequencesWithoutUsage: string[];

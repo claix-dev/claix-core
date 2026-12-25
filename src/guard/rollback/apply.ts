@@ -25,6 +25,8 @@ import {
 } from "./store.ts";
 import { applyMysqlRollback, mysqlPlanFromProbes } from "./mysql.ts";
 import { RollbackApplyRefused, type RollbackVerifyPlan } from "./types.ts";
+import { isExpired } from "./age.ts";
+import { probeInvariants } from "./invariants.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
 
@@ -41,7 +43,8 @@ export type ApplyFail = {
   status: number;
   code: string;
   message: string;
-  drifted?: (string | null)[][];
+  drifted?: (string | null)[][] | string[];
+  failed_invariants?: { name: string; pk: string }[];
   /** Raw database detail for server-side logs. Never send it to API callers. */
   detail?: string;
 };
@@ -262,7 +265,7 @@ export async function applyRollback(
       message: "Core rolled back the original write, so there is nothing to undo.",
     };
   }
-  if (record.expiresAt && !(Date.parse(record.expiresAt) > Date.now())) {
+  if (isExpired(record.expiresAt)) {
     return {
       ok: false,
       status: 409,
@@ -284,8 +287,23 @@ export async function applyRollback(
   }
   const probes = record.probes;
   let verified: Awaited<ReturnType<typeof verifyRollbackPlan>>;
+  let invariantFail: Awaited<ReturnType<typeof probeInvariants>> | null = null;
   try {
-    verified = await withGuardSession(target, (session) => verifyRollbackPlan(session, probes));
+    const checked = await withGuardSession(target, async (session) => {
+      const verifiedPlan = await verifyRollbackPlan(session, probes);
+      if (verifiedPlan.status !== "ready_to_revert" || !record.invariants?.length) {
+        return { verifiedPlan, invariants: null };
+      }
+      const invariants = await probeInvariants({
+        session,
+        plan: probes,
+        invariants: record.invariants,
+        tenantId: record.tenantId,
+      });
+      return { verifiedPlan, invariants };
+    });
+    verified = checked.verifiedPlan;
+    invariantFail = checked.invariants;
   } catch (error) {
     ctx.log.warn("rollback.verify_failed", { decision_id: record.decisionId, detail: oneLine(error) });
     if (isDbPermissionError(error)) {
@@ -328,6 +346,25 @@ export async function applyRollback(
       message: "The original write is not present, so the rollback was not applied.",
     };
   }
+  if (invariantFail && !invariantFail.ok) {
+    if (invariantFail.error) {
+      return {
+        ok: false,
+        status: 500,
+        code: "rollback_verify_failed",
+        message: "Core could not read the live invariant probes.",
+        detail: invariantFail.error,
+      };
+    }
+    return {
+      ok: false,
+      status: 409,
+      code: "rollback_invariant_drifted",
+      message: "A rollback invariant no longer holds on a sibling table.",
+      drifted: invariantFail.drifted,
+      failed_invariants: invariantFail.failed,
+    };
+  }
   if (!record.preimageVerified) {
     return {
       ok: false,
@@ -339,12 +376,73 @@ export async function applyRollback(
     };
   }
   if (!claimRollbackApply(root, record.decisionId)) {
+    const latest = findRollback(root, record.decisionId, { prefix: false });
+    if (latest && isExpired(latest.expiresAt)) {
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_expired",
+        message: "That rollback is past its retention period and is no longer applied automatically.",
+      };
+    }
     return {
       ok: false,
       status: 409,
       code: "rollback_already_applied",
       message: "That rollback was already applied or is being applied.",
     };
+  }
+  if (isExpired(record.expiresAt)) {
+    unclaimRollbackApply(root, record.decisionId);
+    return {
+      ok: false,
+      status: 409,
+      code: "rollback_expired",
+      message: "That rollback is past its retention period and is no longer applied automatically.",
+    };
+  }
+  if (record.invariants?.length) {
+    try {
+      const again = await withGuardSession(target, (session) => probeInvariants({
+        session,
+        plan: probes,
+        invariants: record.invariants!,
+        tenantId: record.tenantId,
+      }));
+      if (!again.ok) {
+        unclaimRollbackApply(root, record.decisionId);
+        if (again.error) {
+          return {
+            ok: false,
+            status: 500,
+            code: "rollback_verify_failed",
+            message: "Core could not read the live invariant probes.",
+            detail: again.error,
+          };
+        }
+        return {
+          ok: false,
+          status: 409,
+          code: "rollback_invariant_drifted",
+          message: "A rollback invariant no longer holds on a sibling table.",
+          drifted: again.drifted,
+          failed_invariants: again.failed,
+        };
+      }
+    } catch (error) {
+      unclaimRollbackApply(root, record.decisionId);
+      ctx.log.warn("rollback.verify_failed", { decision_id: record.decisionId, detail: oneLine(error) });
+      if (isDbPermissionError(error)) {
+        return { ok: false, status: 403, code: "db_permission_denied", message: DB_PERMISSION_DENIED };
+      }
+      return {
+        ok: false,
+        status: 500,
+        code: "rollback_verify_failed",
+        message: "Core could not read the live invariant probes.",
+        detail: oneLine(error),
+      };
+    }
   }
   const applied = (): ApplyOk => {
     markRollbackApplied(root, record.decisionId, new Date().toISOString());

@@ -367,6 +367,9 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     const record = lookup(id);
     if (!record) fatal("not found", [`no rollback matches "${id}"`]);
     const sql = await store.readRollbackSql(root, record);
+    const captured = !record.appliedAt && record.executionStatus !== "not_applied";
+    const expired = captured && !!record.expiresAt && Date.now() > Date.parse(record.expiresAt);
+    process.stdout.write(`expires_at: ${record.expiresAt ?? "null"}\nexpired: ${expired}\n`);
     process.stdout.write(sql.endsWith("\n") ? sql : `${sql}\n`);
     return;
   }
@@ -399,6 +402,9 @@ async function rollbackCommand(cwd: string, argv: string[]) {
         rows: result.rows,
         table: result.table,
         scope: result.scope,
+        ...(result.code ? { code: result.code } : {}),
+        ...(result.can_revert !== undefined ? { can_revert: result.can_revert } : {}),
+        ...(result.failed_invariants ? { failed_invariants: result.failed_invariants } : {}),
       }) + "\n");
       return;
     }

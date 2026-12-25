@@ -17,8 +17,9 @@ const STATEMENT_TIMEOUT_MS = 5_000;
 const SESSION_BUDGET_MS = 25_000;
 
 export type SideEffects = {
-  cascade: { schema: string; table: string; on_delete: string; on_update: string }[];
+  cascade: { schema: string; table: string; constraint?: string; referenced?: string[]; on_delete: string; on_update: string }[];
   triggers: string[];
+  triggerEvents?: { name: string; events: string[] }[];
 };
 
 export type Session = {
@@ -103,17 +104,21 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
     },
     async sideEffects(schema, table) {
       const fks = await query(
-        `select n.nspname as schema, c.relname as table, fk.confdeltype as on_delete, fk.confupdtype as on_update
+        `select n.nspname as schema, c.relname as table, fk.conname as cname, af.attname as refcol,
+                fk.confdeltype as on_delete, fk.confupdtype as on_update, u.n as ord
          from pg_catalog.pg_constraint fk
          join pg_catalog.pg_class c on c.oid = fk.conrelid
          join pg_catalog.pg_namespace n on n.oid = c.relnamespace
          join pg_catalog.pg_class p on p.oid = fk.confrelid
          join pg_catalog.pg_namespace pn on pn.oid = p.relnamespace
-         where fk.contype = 'f' and pn.nspname = $1 and p.relname = $2`,
+         join lateral unnest(fk.confkey) with ordinality as u(attnum, n) on true
+         join pg_catalog.pg_attribute af on af.attrelid = p.oid and af.attnum = u.attnum
+         where fk.contype = 'f' and pn.nspname = $1 and p.relname = $2
+         order by n.nspname, c.relname, fk.conname, u.n`,
         [schema, table],
       );
       const triggers = await query(
-        `select t.tgname as name
+        `select t.tgname as name, t.tgtype as typ
          from pg_catalog.pg_trigger t
          join pg_catalog.pg_class c on c.oid = t.tgrelid
          join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -124,14 +129,33 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
         const value = String(code ?? "");
         return value === "c" ? "cascade" : value === "n" ? "set_null" : value === "d" ? "set_default" : value === "r" ? "restrict" : "no_action";
       };
-      return {
-        cascade: fks.map((row) => ({
+      const grouped = new Map<string, { schema: string; table: string; constraint: string; referenced: string[]; on_delete: string; on_update: string }>();
+      for (const row of fks) {
+        const key = `${row.schema}.${row.table}.${row.cname}`;
+        const current = grouped.get(key) ?? {
           schema: String(row.schema),
           table: String(row.table),
+          constraint: String(row.cname),
+          referenced: [],
           on_delete: action(row.on_delete),
           on_update: action(row.on_update),
-        })),
+        };
+        const ref = String(row.refcol ?? "");
+        if (ref && !current.referenced.includes(ref)) current.referenced.push(ref);
+        grouped.set(key, current);
+      }
+      const eventsOf = (typ: unknown) => {
+        const bits = Number(typ);
+        const events: string[] = [];
+        if (bits & 4) events.push("insert");
+        if (bits & 8) events.push("delete");
+        if (bits & 16) events.push("update");
+        return events;
+      };
+      return {
+        cascade: [...grouped.values()],
         triggers: triggers.map((row) => String(row.name)),
+        triggerEvents: triggers.map((row) => ({ name: String(row.name), events: eventsOf(row.typ) })),
       };
     },
   };
@@ -229,28 +253,40 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
     },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
-        `select k.table_schema as s, k.table_name as t, r.delete_rule as on_delete, r.update_rule as on_update
+        `select k.table_schema as s, k.table_name as t, k.constraint_name as cname,
+                k.referenced_column_name as refcol, r.delete_rule as on_delete, r.update_rule as on_update
          from information_schema.referential_constraints r
          join information_schema.key_column_usage k
            on k.constraint_schema = r.constraint_schema and k.constraint_name = r.constraint_name
          where r.unique_constraint_schema = ? and r.referenced_table_name = ?
-         group by k.table_schema, k.table_name, r.delete_rule, r.update_rule`,
+         order by k.table_schema, k.table_name, k.constraint_name, k.ordinal_position`,
         [schema || database, table],
       );
       const [triggers] = await db.query(
-        `select trigger_name as name from information_schema.triggers
+        `select trigger_name as name, event_manipulation as ev from information_schema.triggers
          where event_object_schema = ? and event_object_table = ?`,
         [schema || database, table],
       );
       const action = (value: unknown) => String(value ?? "RESTRICT").toLowerCase().replace(/ /g, "_");
-      return {
-        cascade: fks.map((row) => ({
+      const grouped = new Map<string, { schema: string; table: string; constraint: string; referenced: string[]; on_delete: string; on_update: string }>();
+      for (const row of fks) {
+        const key = `${row.s}.${row.t}.${row.cname}`;
+        const current = grouped.get(key) ?? {
           schema: String(row.s),
           table: String(row.t),
+          constraint: String(row.cname),
+          referenced: [],
           on_delete: action(row.on_delete),
           on_update: action(row.on_update),
-        })),
-        triggers: triggers.map((row) => String(row.name)),
+        };
+        const ref = String(row.refcol ?? "");
+        if (ref && !current.referenced.includes(ref)) current.referenced.push(ref);
+        grouped.set(key, current);
+      }
+      return {
+        cascade: [...grouped.values()],
+        triggers: [...new Set(triggers.map((row) => String(row.name)))],
+        triggerEvents: triggers.map((row) => ({ name: String(row.name), events: [String(row.ev ?? "").toLowerCase()] })),
       };
     },
   };
@@ -435,33 +471,53 @@ export function sqlServerSession(db: Pick<SqlServerConnection, "query">): Sessio
     },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
-        `SELECT sch.name AS s, tab.name AS t, fk.delete_referential_action AS on_delete, fk.update_referential_action AS on_update
+        `SELECT sch.name AS s, tab.name AS t, fk.name AS cname, refcol.name AS refcol,
+                fk.delete_referential_action AS on_delete, fk.update_referential_action AS on_update
          FROM sys.foreign_keys fk
+         JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
          JOIN sys.tables tab ON tab.object_id = fk.parent_object_id
          JOIN sys.schemas sch ON sch.schema_id = tab.schema_id
          JOIN sys.tables ref ON ref.object_id = fk.referenced_object_id
          JOIN sys.schemas rsch ON rsch.schema_id = ref.schema_id
-         WHERE rsch.name = ${sqlLiteral(schema, true)} AND ref.name = ${sqlLiteral(table, true)}`,
+         JOIN sys.columns refcol ON refcol.object_id = ref.object_id AND refcol.column_id = fkc.referenced_column_id
+         WHERE rsch.name = ${sqlLiteral(schema, true)} AND ref.name = ${sqlLiteral(table, true)}
+         ORDER BY sch.name, tab.name, fk.name, fkc.constraint_column_id`,
       );
       const [triggers] = await db.query(
-        `SELECT tr.name AS name
+        `SELECT tr.name AS name, te.type_desc AS ev
          FROM sys.triggers tr
          JOIN sys.tables tab ON tab.object_id = tr.parent_id
          JOIN sys.schemas sch ON sch.schema_id = tab.schema_id
+         JOIN sys.trigger_events te ON te.object_id = tr.object_id
          WHERE sch.name = ${sqlLiteral(schema, true)} AND tab.name = ${sqlLiteral(table, true)} AND tr.is_disabled = 0`,
       );
       const action = (code: unknown) => {
         const n = Number(code);
         return n === 1 ? "cascade" : n === 2 ? "set_null" : n === 3 ? "set_default" : "no_action";
       };
-      return {
-        cascade: fks.map((row) => ({
+      const grouped = new Map<string, { schema: string; table: string; constraint: string; referenced: string[]; on_delete: string; on_update: string }>();
+      for (const row of fks) {
+        const key = `${cell(row, "s")}.${cell(row, "t")}.${cell(row, "cname")}`;
+        const current = grouped.get(key) ?? {
           schema: String(cell(row, "s") ?? ""),
           table: String(cell(row, "t") ?? ""),
+          constraint: String(cell(row, "cname") ?? ""),
+          referenced: [],
           on_delete: action(cell(row, "on_delete")),
           on_update: action(cell(row, "on_update")),
-        })),
-        triggers: triggers.map((row) => String(cell(row, "name") ?? "")),
+        };
+        const ref = String(cell(row, "refcol") ?? "");
+        if (ref && !current.referenced.includes(ref)) current.referenced.push(ref);
+        grouped.set(key, current);
+      }
+      const triggerEvents = triggers.map((row) => ({
+        name: String(cell(row, "name") ?? ""),
+        events: [String(cell(row, "ev") ?? "").toLowerCase()],
+      }));
+      return {
+        cascade: [...grouped.values()],
+        triggers: [...new Set(triggerEvents.map((item) => item.name))],
+        triggerEvents,
       };
     },
   };
@@ -535,22 +591,42 @@ export function sqliteSession(db: SqliteReader, schema: string): Session {
       for (const row of master) {
         const child = String(cell(row, "name") ?? "");
         const [fks] = await db.query(`PRAGMA foreign_key_list(${quoteSqlite(child)})`, "internal");
+        const grouped = new Map<string, { schema: string; table: string; constraint: string; referenced: string[]; on_delete: string; on_update: string }>();
         for (const fk of fks) {
           if (String(cell(fk, "table") ?? "").toLowerCase() !== table.toLowerCase()) continue;
-          cascade.push({
+          const id = String(cell(fk, "id") ?? "0");
+          const current = grouped.get(id) ?? {
             schema,
             table: child,
+            constraint: `fk_${child}_${id}`,
+            referenced: [],
             on_delete: String(cell(fk, "on_delete") ?? "NO ACTION").toLowerCase().replace(/ /g, "_"),
             on_update: String(cell(fk, "on_update") ?? "NO ACTION").toLowerCase().replace(/ /g, "_"),
-          });
+          };
+          const ref = String(cell(fk, "to") ?? "rowid");
+          if (ref && !current.referenced.includes(ref)) current.referenced.push(ref);
+          grouped.set(id, current);
         }
+        cascade.push(...grouped.values());
       }
       const [triggers] = await db.query(
-        `SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`,
+        `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`,
         [table],
         "internal",
       );
-      return { cascade, triggers: triggers.map((row) => String(cell(row, "name") ?? "")) };
+      const triggerEvents = triggers.map((row) => {
+        const sql = String(cell(row, "sql") ?? "");
+        const events: string[] = [];
+        const timing = /\b(?:before|after|instead\s+of)\s+(insert|update|delete)\b/i.exec(sql);
+        if (timing) events.push(timing[1].toLowerCase());
+        else {
+          if (/\binsert\b/i.test(sql)) events.push("insert");
+          if (/\bupdate\b/i.test(sql)) events.push("update");
+          if (/\bdelete\b/i.test(sql)) events.push("delete");
+        }
+        return { name: String(cell(row, "name") ?? ""), events: events.length ? events : ["insert", "update", "delete"] };
+      });
+      return { cascade, triggers: triggerEvents.map((item) => item.name), triggerEvents };
     },
   };
 }

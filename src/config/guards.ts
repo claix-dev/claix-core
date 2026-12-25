@@ -7,6 +7,8 @@ import { resolveRuleConditionFields, TRUE_LIT } from "../guard/rule-fields.ts";
 import { ACTIONS, isDml, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
 import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
 import { DEFAULT_FULL_SCAN_MIN_ROWS, type PlanGuardConfig } from "../guard/plan/types.ts";
+import { parseMaxAgeMs } from "../guard/rollback/age.ts";
+import { parseInvariant, type RollbackInvariant } from "../guard/rollback/invariants.ts";
 
 export const MAX_RULES_PER_GUARD = 20;
 
@@ -24,7 +26,19 @@ export type GuardConfig = {
   /** When true, an allow verdict runs the approved DML in a write transaction. */
   executeOnAllow: boolean;
   planGuard?: PlanGuardConfig;
+  rollbackMaxAgeMs: number | null;
+  rollbackInvariants: RollbackInvariant[];
+  rollbackAllowTriggers: boolean;
+  rollbackAllowCascade: boolean;
   rules: StoredRule[];
+};
+
+export type GuardRollbackOptions = {
+  enabled: boolean;
+  maxAgeMs: number | null;
+  invariants: RollbackInvariant[];
+  allowTriggers: boolean;
+  allowCascade: boolean;
 };
 
 const planGuardSchema = z.object({
@@ -65,10 +79,20 @@ const guardSchema = z.object({
   /** Informational, on hosted deployments. Each rule's applies_to decides what it watches. */
   tables: z.array(z.string().min(1).max(129)).max(50).optional(),
   enabled: z.boolean().optional(),
-  /** Capture reverse SQL for allowed checks of this guard. Alias: rollback_enabled. */
-  rollback: z.boolean().optional(),
+  /** Capture reverse SQL for allowed checks of this guard. Alias: rollback_enabled. Boolean or object. */
+  rollback: z.union([z.boolean(), z.object({
+    enabled: z.boolean().optional(),
+    max_age: z.union([z.number(), z.string()]).optional(),
+    invariants: z.array(z.unknown()).max(20).optional(),
+    allow_triggers: z.boolean().optional(),
+    allow_cascade: z.boolean().optional(),
+  }).strict()]).optional(),
   rollback_enabled: z.boolean().optional(),
   rollback_max_rows: z.number().int().min(1).max(25_000).optional(),
+  rollback_max_age: z.union([z.number(), z.string()]).optional(),
+  rollback_invariants: z.array(z.unknown()).max(20).optional(),
+  rollback_allow_triggers: z.boolean().optional(),
+  rollback_allow_cascade: z.boolean().optional(),
   rollback_scope: z.enum(["strict", "rows_only"]).optional(),
   /** Accept a structural rollback that cannot restore data (TRUNCATE, DROP TABLE). Default false. */
   allow_lossy: z.boolean().optional(),
@@ -160,14 +184,75 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       continue;
     }
     const enabled = parsed.data.enabled !== false;
-    if (parsed.data.rollback !== undefined && parsed.data.rollback_enabled !== undefined &&
-      parsed.data.rollback !== parsed.data.rollback_enabled) {
+    const rollbackObject = parsed.data.rollback && typeof parsed.data.rollback === "object" ? parsed.data.rollback : null;
+    const rollbackFlag = typeof parsed.data.rollback === "boolean" ? parsed.data.rollback : rollbackObject?.enabled;
+    if (rollbackFlag !== undefined && parsed.data.rollback_enabled !== undefined && rollbackFlag !== parsed.data.rollback_enabled) {
       issues.push({ file: doc.file, message: "rollback and rollback_enabled disagree." });
       continue;
     }
-    const rollbackEnabled = parsed.data.rollback ?? parsed.data.rollback_enabled ?? false;
+    const rollbackEnabled = rollbackFlag ?? parsed.data.rollback_enabled ?? false;
     const rollbackMaxRows = parsed.data.rollback_max_rows ?? null;
     const rollbackScope: RollbackScopeMode = parsed.data.rollback_scope ?? "strict";
+    let rollbackMaxAgeMs: number | null = null;
+    const maxAgeRaw = rollbackObject?.max_age ?? parsed.data.rollback_max_age;
+    if (rollbackObject?.max_age !== undefined && parsed.data.rollback_max_age !== undefined && rollbackObject.max_age !== parsed.data.rollback_max_age) {
+      issues.push({ file: doc.file, message: "rollback.max_age and rollback_max_age disagree." });
+      continue;
+    }
+    if (maxAgeRaw !== undefined) {
+      if (!rollbackEnabled) {
+        issues.push({ file: doc.file, message: "max_age requires rollback to be enabled." });
+        continue;
+      }
+      const parsedAge = parseMaxAgeMs(maxAgeRaw);
+      if (!parsedAge.ok) {
+        issues.push({ file: doc.file, message: parsedAge.message });
+        continue;
+      }
+      rollbackMaxAgeMs = parsedAge.ms;
+    }
+    const invariantRaw = rollbackObject?.invariants ?? parsed.data.rollback_invariants ?? [];
+    if (rollbackObject?.invariants && parsed.data.rollback_invariants) {
+      issues.push({ file: doc.file, message: "rollback.invariants and rollback_invariants disagree." });
+      continue;
+    }
+    const rollbackInvariants: RollbackInvariant[] = [];
+    const invariantNames = new Set<string>();
+    let invariantBroken = false;
+    invariantRaw.forEach((item, index) => {
+      const parsedInvariant = parseInvariant(item, index);
+      if (!parsedInvariant.ok) {
+        issues.push({ file: doc.file, message: parsedInvariant.message });
+        invariantBroken = true;
+        return;
+      }
+      if (invariantNames.has(parsedInvariant.value.name)) {
+        issues.push({ file: doc.file, message: `duplicate invariant name "${parsedInvariant.value.name}".` });
+        invariantBroken = true;
+        return;
+      }
+      invariantNames.add(parsedInvariant.value.name);
+      rollbackInvariants.push(parsedInvariant.value);
+    });
+    if (invariantBroken) continue;
+    if (rollbackInvariants.length > 0 && !rollbackEnabled) {
+      issues.push({ file: doc.file, message: "invariants require rollback to be enabled." });
+      continue;
+    }
+    if ((rollbackInvariants.length > 0 || rollbackMaxAgeMs != null) && !isDml(parsed.data.operation)) {
+      issues.push({ file: doc.file, message: "rollback max_age and invariants are only valid on insert, update, or delete guards." });
+      continue;
+    }
+    const rollbackAllowTriggers = rollbackObject?.allow_triggers === true || parsed.data.rollback_allow_triggers === true;
+    const rollbackAllowCascade = rollbackObject?.allow_cascade === true || parsed.data.rollback_allow_cascade === true;
+    if ((rollbackAllowTriggers || rollbackAllowCascade) && !rollbackEnabled) {
+      issues.push({ file: doc.file, message: "rollback allow_triggers / allow_cascade require rollback to be enabled." });
+      continue;
+    }
+    if ((rollbackAllowTriggers || rollbackAllowCascade) && rollbackScope !== "rows_only") {
+      issues.push({ file: doc.file, message: "rollback allow_triggers / allow_cascade restore only the parent rows. Set rollback_scope: rows_only." });
+      continue;
+    }
     const executeOnAllow = parsed.data.execute_on_allow === true;
     const planGuard = parsed.data.plan_guard
       ? {
@@ -255,6 +340,10 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         allowLossy: rollbackEnabled && parsed.data.allow_lossy === true ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
         planGuard,
+        rollbackMaxAgeMs: rollbackEnabled ? rollbackMaxAgeMs : undefined,
+        rollbackInvariants: rollbackEnabled && rollbackInvariants.length ? rollbackInvariants : undefined,
+        rollbackAllowTriggers: rollbackEnabled && rollbackAllowTriggers ? true : undefined,
+        rollbackAllowCascade: rollbackEnabled && rollbackAllowCascade ? true : undefined,
         rule: storedRule,
       });
     });
@@ -274,6 +363,10 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       rollbackScope,
       executeOnAllow,
       planGuard,
+      rollbackMaxAgeMs,
+      rollbackInvariants,
+      rollbackAllowTriggers,
+      rollbackAllowCascade,
       rules,
     });
   }

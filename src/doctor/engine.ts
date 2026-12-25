@@ -61,6 +61,7 @@ type Need = {
   writeReasons: Map<Privilege, string[]>;
   rollbackGuards: DoctorGuardPolicy[];
   executeGuards: DoctorGuardPolicy[];
+  invariantGuards: Set<string>;
 };
 
 export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
@@ -86,7 +87,7 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
     const id = key(schema, table);
     let need = needs.get(id);
     if (!need) {
-      need = { schema, table, readColumns: new Set(), retrieve: new Set(), guards: new Set(), writes: new Map(), writeReasons: new Map(), rollbackGuards: [], executeGuards: [] };
+      need = { schema, table, readColumns: new Set(), retrieve: new Set(), guards: new Set(), writes: new Map(), writeReasons: new Map(), rollbackGuards: [], executeGuards: [], invariantGuards: new Set() };
       needs.set(id, need);
     }
     return need;
@@ -123,6 +124,11 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
         const verb = guard.operation.toUpperCase() as Privilege;
         const pinned = guard.operation === "update" && guard.writtenColumns.length ? guard.writtenColumns : null;
         requireWrite(need, verb, pinned, `guard ${guard.id} runs ${guard.operation.toUpperCase()} (execute_on_allow)`);
+      }
+      for (const sibling of guard.invariantTables ?? []) {
+        const read = needOf(sibling.includes(".") ? sibling : `${input.defaultSchema}.${sibling}`);
+        read.guards.add(guard.id);
+        read.invariantGuards.add(guard.id);
       }
       if (guard.rollback && input.policies.rollback.allowApply) {
         need.rollbackGuards.push(guard);
@@ -202,6 +208,18 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
     const { facts, privs } = await load(need.schema, need.table);
     const policies = [...need.retrieve, ...need.guards].join(", ");
     if (!facts.exists || !privs) {
+      if (need.invariantGuards.size) {
+        const lines = [grantSql(who, "SELECT", need.schema, need.table, [])];
+        add({
+          code: "missing_rollback_invariant_select",
+          severity: "error",
+          category: "rollback",
+          target,
+          message: `Guard ${[...need.invariantGuards].join(", ")} runs a READ ONLY rollback invariant on ${label}, but the role cannot SELECT it.`,
+          remediation_sql: grant(lines),
+        });
+        continue;
+      }
       add({ code: "missing_target_table", severity: "error", category: need.retrieve.size ? "retrieve" : "guard", target, message: `Table ${label} (${policies}) does not exist or the role cannot see it.` });
       continue;
     }
@@ -224,7 +242,9 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       if (need.retrieve.size) {
         add({ code: "missing_retrieve_select", severity: "error", category: "retrieve", target, message: `Route ${[...need.retrieve].join(", ")} reads ${label}${whole ? "" : ` (${unreadable.join(", ")})`}, but the role cannot SELECT it.`, remediation_sql: grant(lines) });
       }
-      if (need.guards.size) {
+      if (need.invariantGuards.size) {
+        add({ code: "missing_rollback_invariant_select", severity: "error", category: "rollback", target, message: `Guard ${[...need.invariantGuards].join(", ")} runs a READ ONLY rollback invariant on ${label}, but the role cannot SELECT ${whole ? "it" : unreadable.join(", ")}.`, remediation_sql: grant(lines) });
+      } else if (need.guards.size) {
         add({ code: "missing_guard_preflight_select", severity: "error", category: "guard", target, message: `Guard ${[...need.guards].join(", ")} reads the current rows of ${label} in a READ ONLY preflight, but the role cannot SELECT ${whole ? "it" : unreadable.join(", ")}.`, remediation_sql: grant(lines) });
       }
     }
@@ -234,11 +254,22 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
     if (rollbackDml.length && facts.kind === "table" && facts.primaryKey.length === 0) {
       add({ code: "missing_rollback_pk", severity: "error", category: "rollback", target, message: `Table ${label} has no primary key, so guard ${rollbackDml.map((guard) => guard.id).join(", ")} with rollback: true fails closed (rollback_requires_pk). Add a primary key or turn rollback off.` });
     }
-    if (rollbackDml.length && facts.cascadingRefs.length) {
-      add({ code: "rollback_cascade_fk", severity: "warn", category: "rollback", target, message: `Tables ${facts.cascadingRefs.join(", ")} reference ${label} with CASCADE or SET NULL. Rollback restores only ${label} unless the guard sets rollback_scope: rows_only.` });
+    const risky = (action: string) => ["cascade", "set_null", "set_default", "set null", "set default"].includes(action.toLowerCase().replace(/ /g, "_")) || ["cascade", "set null", "set default"].includes(action.toLowerCase());
+    const inbound = facts.inboundFks ?? facts.cascadingRefs.map((table) => ({ table, onDelete: "cascade", onUpdate: "no_action" }));
+    const deleteCascade = inbound.filter((fk) => risky(fk.onDelete)).map((fk) => fk.table);
+    const updateCascade = inbound.filter((fk) => risky(fk.onUpdate)).map((fk) => fk.table);
+    if (rollbackDml.some((guard) => guard.operation === "delete" || guard.operation === "insert") && deleteCascade.length) {
+      add({ code: "rollback_cascade_fk", severity: "warn", category: "rollback", target, message: `Tables ${deleteCascade.join(", ")} reference ${label} with ON DELETE CASCADE, SET NULL or SET DEFAULT. A DELETE (or the reverse of an INSERT) is denied as rollback_unsafe_cascade.` });
     }
-    if (rollbackDml.length && facts.triggers.length) {
-      add({ code: "rollback_table_triggers", severity: "warn", category: "rollback", target, message: `Table ${label} has triggers (${facts.triggers.join(", ")}). Rollback restores only the parent rows unless the guard sets rollback_scope: rows_only.` });
+    if (rollbackDml.some((guard) => guard.operation === "update") && updateCascade.length) {
+      add({ code: "rollback_cascade_fk", severity: "warn", category: "rollback", target, message: `Tables ${updateCascade.join(", ")} reference ${label} with ON UPDATE CASCADE, SET NULL or SET DEFAULT. An UPDATE of a referenced parent column is denied as rollback_unsafe_cascade.` });
+    }
+    const events = facts.triggerEvents ?? facts.triggers.map((name) => ({ name, events: ["insert", "update", "delete"] }));
+    for (const guard of rollbackDml) {
+      const hits = events.filter((item) => item.events.includes(guard.operation) || (guard.operation === "insert" && item.events.includes("delete"))).map((item) => item.name);
+      if (hits.length) {
+        add({ code: "rollback_table_triggers", severity: "warn", category: "rollback", target, message: `Table ${label} has ${guard.operation.toUpperCase()} triggers (${hits.join(", ")}). Guard denies that write as rollback_unsafe_trigger unless rollback.allow_triggers is set with rollback_scope: rows_only.` });
+      }
     }
     if (facts.rowSecurity) {
       add({ code: "row_security_enabled", severity: "info", category: "guard", target, message: `Row-level security is enabled on ${label}. The role only sees and changes rows its policies allow.` });

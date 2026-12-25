@@ -88,13 +88,19 @@ async function table(query: DoctorQuery, schema: string, name: string): Promise<
     `select c.name from sys.indexes i join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id ` +
     `join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id where i.object_id = ${id} and i.is_primary_key = 1 order by ic.key_ordinal`);
   base.primaryKey = pk.map((row) => text(row.name));
+  const action = (code: unknown) => {
+    const n = Number(code);
+    return n === 1 ? "cascade" : n === 2 ? "set_null" : n === 3 ? "set_default" : "no_action";
+  };
   const refs = await rows(query,
-    `select OBJECT_SCHEMA_NAME(fk.parent_object_id) + '.' + OBJECT_NAME(fk.parent_object_id) as t from sys.foreign_keys fk ` +
-    `where fk.referenced_object_id = ${id} and (fk.delete_referential_action in (1,2,3) or fk.update_referential_action in (1,2,3))`);
-  base.cascadingRefs = [...new Set(refs.map((row) => text(row.t)))];
+    `select OBJECT_SCHEMA_NAME(fk.parent_object_id) + '.' + OBJECT_NAME(fk.parent_object_id) as t, fk.delete_referential_action as del, fk.update_referential_action as upd from sys.foreign_keys fk ` +
+    `where fk.referenced_object_id = ${id}`);
+  base.inboundFks = refs.map((row) => ({ table: text(row.t), onDelete: action(row.del), onUpdate: action(row.upd) }));
+  base.cascadingRefs = [...new Set(base.inboundFks.filter((fk) => ["cascade", "set_null", "set_default"].includes(fk.onDelete) || ["cascade", "set_null", "set_default"].includes(fk.onUpdate)).map((fk) => fk.table))];
   try {
-    const triggers = await rows(query, `select name from sys.triggers where parent_id = ${id} and is_disabled = 0`);
-    base.triggers = triggers.map((row) => text(row.name));
+    const triggers = await rows(query, `select tr.name as name, te.type_desc as ev from sys.triggers tr join sys.trigger_events te on te.object_id = tr.object_id where tr.parent_id = ${id} and tr.is_disabled = 0`);
+    base.triggerEvents = triggers.map((row) => ({ name: text(row.name), events: [text(row.ev).toLowerCase()] }));
+    base.triggers = [...new Set(base.triggerEvents.map((item) => item.name))];
   } catch {
     base.triggers = [];
   }

@@ -4,6 +4,7 @@ import type { GuardConfig } from "../config/guards.ts";
 import type { Target } from "../db/target.ts";
 import { describeTables } from "../retrieve/run.ts";
 import { checkPolicyRule, rollbackSideEffectIssue, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
+import { invariantPlaceholderIssue, invariantTables } from "./rollback/invariants.ts";
 import { withGuardSession } from "./session.ts";
 import type { TableName } from "./types.ts";
 
@@ -21,6 +22,12 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
       stored.rule.applies_to.filter((name) => name !== "*").forEach((name) => names.add(name));
       referencedTables(stored.rule.deny_when).forEach((name) => names.add(name));
       if (stored.rule.needs_approval_when) referencedTables(stored.rule.needs_approval_when).forEach((name) => names.add(name));
+      for (const invariant of guard.rollbackInvariants) {
+        const schema = stored.rule.applies_to.find((name) => name !== "*" && name.includes("."))?.split(".")[0];
+        for (const table of invariantTables(invariant.sql)) {
+          names.add(table.includes(".") || !schema ? table : `${schema}.${table}`);
+        }
+      }
     }
   }
   const qualified = [...names].map(split);
@@ -47,6 +54,21 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
       if (sideEffects) issues.push({ path: "rollback_scope", code: sideEffects });
       if (guard.executeOnAllow && guard.operation !== "insert" && guard.operation !== "update" && guard.operation !== "delete") {
         issues.push({ path: "execute_on_allow", code: "execute_on_allow_unsupported_operation" });
+      }
+      for (const tableName of stored.rule.applies_to) {
+        const columns = schema.get(tableName);
+        if (!columns) continue;
+        const pk = [...columns.values()].filter((column) => column.isPrimaryKey).map((column) => column.name);
+        for (const invariant of guard.rollbackInvariants) {
+          const placeholder = invariantPlaceholderIssue(invariant.sql, pk);
+          if (placeholder) issues.push({ path: `invariants.${invariant.name}`, code: placeholder });
+          for (const sibling of invariantTables(invariant.sql)) {
+            const qualified = sibling.includes(".") ? sibling : `${tableName.split(".")[0]}.${sibling}`;
+            if (![...schema.keys()].some((name) => name.toLowerCase() === qualified.toLowerCase() || name.toLowerCase().endsWith(`.${sibling.toLowerCase()}`))) {
+              issues.push({ path: `invariants.${invariant.name}`, code: `unknown_table:${sibling}` });
+            }
+          }
+        }
       }
       reports.push({ guard: guard.name, rule: stored.id, ok: issues.length === 0, issues: issues.map((issue) => `${issue.path}: ${issue.code}`) });
     }

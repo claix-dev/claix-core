@@ -374,7 +374,7 @@ function parseWrite(
 function catalog(schema: string, name: string, rowsOnly = false): string {
   const sideEffects = rowsOnly ? "" : `
   AND OBJECTPROPERTY(t.object_id, 'TableHasForeignRef') = 0
-  AND NOT EXISTS (SELECT 1 FROM sys.triggers AS tr WHERE tr.parent_id = t.object_id)
+  AND NOT EXISTS (SELECT 1 FROM sys.triggers AS tr WHERE tr.parent_id = t.object_id AND tr.is_disabled = 0)
   AND NOT EXISTS (SELECT 1 FROM sys.foreign_keys AS fk WHERE fk.referenced_object_id = t.object_id)`;
   return `SELECT m.doc, CONVERT(varchar(64), HASHBYTES('SHA2_256', m.doc), 2) AS signature
 FROM sys.tables AS t

@@ -11,6 +11,8 @@ import {
   ROLLBACK_ID_PATTERN,
   type RollbackRecord,
 } from "./store.ts";
+import { isExpired } from "./age.ts";
+import { probeInvariants, type FailedInvariant } from "./invariants.ts";
 import { verifyRollbackPlan, type RollbackVerifyResult } from "./verify.ts";
 
 export type RollbackPublicStatus = "captured" | "not_applied" | "applied";
@@ -26,6 +28,7 @@ export type RollbackShowOk = {
   expected_row_count: number | null;
   created_at: string;
   expires_at: string | null;
+  expired: boolean;
   applied_at: string | null;
   sql_available: boolean;
   sql: string | null;
@@ -35,11 +38,14 @@ export type RollbackVerifyOk = {
   ok: true;
   id: string;
   decision_id: string;
-  status: RollbackVerifyResult["status"] | "not_applied" | "applied";
-  drifted: (string | null)[][];
+  status: RollbackVerifyResult["status"] | "not_applied" | "applied" | "expired" | "invariant_drifted";
+  drifted: (string | null)[][] | string[];
   rows: number;
   table: string;
   scope: string;
+  code?: string;
+  can_revert?: boolean;
+  failed_invariants?: FailedInvariant[];
 };
 
 export type RollbackInspectFail = {
@@ -112,6 +118,7 @@ export async function showRollback(ctx: CoreContext, rawId: string): Promise<Rol
     expected_row_count: record.expectedRowCount,
     created_at: record.createdAt,
     expires_at: record.expiresAt,
+    expired: rollbackPublicStatus(record) === "captured" && isExpired(record.expiresAt),
     applied_at: record.appliedAt,
     sql_available: sql !== null,
     sql,
@@ -150,20 +157,63 @@ export async function verifyStoredRollback(ctx: CoreContext, rawId: string): Pro
   if (!record.probes) {
     return { ok: false, status: 400, code: "rollback_no_probes", message: `Rollback "${record.decisionId}" has no stored row probes to verify.` };
   }
-  if (!ctx.target) {
-    return { ok: false, status: 503, code: "database_not_configured", message: ctx.env.dbIssues.join(" ") };
-  }
-  try {
-    const result = await withGuardSession(ctx.target, (session) => verifyRollbackPlan(session, record.probes!));
+  if (isExpired(record.expiresAt)) {
     return {
       ok: true,
       id: record.id,
       decision_id: record.decisionId,
-      status: result.status,
-      drifted: result.drifted,
-      rows: result.rows,
+      status: "expired",
+      drifted: [],
+      rows: record.rowCount,
       table: record.tableName,
       scope: record.scope,
+      code: "rollback_expired",
+      can_revert: false,
+    };
+  }
+  if (!ctx.target) {
+    return { ok: false, status: 503, code: "database_not_configured", message: ctx.env.dbIssues.join(" ") };
+  }
+  try {
+    const result = await withGuardSession(ctx.target, async (session) => {
+      const verified = await verifyRollbackPlan(session, record.probes!);
+      if (verified.status !== "ready_to_revert" || !record.invariants?.length) return { verified, invariants: null };
+      const invariants = await probeInvariants({
+        session,
+        plan: record.probes!,
+        invariants: record.invariants,
+        tenantId: record.tenantId,
+      });
+      return { verified, invariants };
+    });
+    if (result.invariants && !result.invariants.ok) {
+      if (result.invariants.error) {
+        return { ok: false, status: 500, code: "rollback_verify_failed", message: "Core could not read the live invariant probes." };
+      }
+      return {
+        ok: true,
+        id: record.id,
+        decision_id: record.decisionId,
+        status: "invariant_drifted",
+        drifted: result.invariants.drifted,
+        rows: result.verified.rows,
+        table: record.tableName,
+        scope: record.scope,
+        code: "rollback_invariant_drifted",
+        can_revert: false,
+        failed_invariants: result.invariants.failed,
+      };
+    }
+    return {
+      ok: true,
+      id: record.id,
+      decision_id: record.decisionId,
+      status: result.verified.status,
+      drifted: result.verified.drifted,
+      rows: result.verified.rows,
+      table: record.tableName,
+      scope: record.scope,
+      can_revert: result.verified.status === "ready_to_revert",
     };
   } catch (error) {
     ctx.log.warn("rollback.verify_failed", { decision_id: record.decisionId, detail: oneLine(error) });

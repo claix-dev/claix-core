@@ -227,6 +227,7 @@ export function createApp(ctx: CoreContext) {
         error: result.code,
         message: result.message,
         ...(result.drifted ? { drifted: result.drifted } : {}),
+        ...(result.failed_invariants ? { failed_invariants: result.failed_invariants } : {}),
       }, result.status as 400);
     }
     return c.json(result);

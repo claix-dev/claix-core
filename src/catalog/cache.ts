@@ -2,7 +2,7 @@
 // reports and introspect drafts never enter this cache.
 import { createHash } from "node:crypto";
 import type { Target } from "../db/target.ts";
-import type { Session, SideEffects } from "../guard/session.ts";
+import type { Session } from "../guard/session.ts";
 import type { LiveTable, TableName } from "../guard/types.ts";
 
 export const DEFAULT_CATALOG_CACHE_TTL_MS = 15_000;
@@ -11,7 +11,6 @@ export const DEFAULT_CATALOG_CACHE_MAX_ENTRIES = 256;
 type CatalogEntry = {
   at: number;
   table: LiveTable;
-  sideEffects?: SideEffects;
 };
 
 type CacheConfig = {
@@ -124,11 +123,10 @@ function lookup(identity: string, dialect: string, schema: string, table: string
   return hit;
 }
 
-function store(identity: string, dialect: string, table: LiveTable, sideEffects?: SideEffects) {
+function store(identity: string, dialect: string, table: LiveTable) {
   if (config.ttlMs <= 0) return;
   const key = tableKey(identity, dialect, table.schema, table.name);
-  const previous = entries.get(key);
-  touch(key, { at: config.now(), table, sideEffects: sideEffects ?? previous?.sideEffects });
+  touch(key, { at: config.now(), table });
   evict();
 }
 
@@ -208,13 +206,8 @@ export function wrapCatalogSession(session: Session, target: Target): Session {
   }
   if (session.sideEffects) {
     wrapped.sideEffects = async (schema, table) => {
-      const hit = lookup(identity, dialect, schema, table);
-      if (hit?.sideEffects) return hit.sideEffects;
-      loads += 1;
       try {
-        const value = await session.sideEffects!(schema, table);
-        if (hit) store(identity, dialect, hit.table, value);
-        return value;
+        return await session.sideEffects!(schema, table);
       } catch (error) {
         invalidateCatalogTable(identity, dialect, schema, table);
         throw error;

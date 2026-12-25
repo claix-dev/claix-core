@@ -75,6 +75,8 @@ export type RollbackRecord = {
   appliedAt: string | null;
   executionStatus: string | null;
   expiresAt: string | null;
+  invariants: import("./invariants.ts").RollbackInvariant[] | null;
+  tenantId: string | null;
   /** True only after Core executed the write itself and re-verified the pre-image under lock. */
   preimageVerified: boolean;
   /** "missing" for rows written before the index carried a MAC. */
@@ -111,7 +113,9 @@ create table if not exists rollbacks (
   applying_at text,
   expires_at text,
   preimage_verified text,
-  mac text
+  mac text,
+  invariants_json text,
+  tenant_id text
 );
 create index if not exists rollbacks_created_at on rollbacks (created_at);
 create index if not exists rollbacks_table on rollbacks (table_name);
@@ -218,9 +222,12 @@ const MAC_FIELDS = [
   "tenant", "actor", "probes_json", "expires_at",
 ] as const;
 
-function macOf(key: Buffer, raw: Record<string, unknown>): string {
-  const fields = MAC_FIELDS.map((name) => raw[name] == null ? null : String(raw[name]));
-  return createHmac("sha256", key).update(JSON.stringify(["claix-rollback-v1", ...fields])).digest("hex");
+const MAC_FIELDS_V2 = [...MAC_FIELDS, "invariants_json", "tenant_id"] as const;
+
+function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 = 1): string {
+  const names = version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
+  const fields = names.map((name) => raw[name] == null ? null : String(raw[name]));
+  return createHmac("sha256", key).update(JSON.stringify([version === 2 ? "claix-rollback-v2" : "claix-rollback-v1", ...fields])).digest("hex");
 }
 
 function preimageToken(key: Buffer, decisionId: string): string {
@@ -240,7 +247,7 @@ function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
 function ensureApplyColumns(db: DatabaseSync) {
   const names = new Set(tableColumns(db).map((column) => column.name));
   if (names.size === 0) return;
-  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac"]) {
+  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id"]) {
     if (!names.has(name)) db.exec(`alter table rollbacks add column ${name} text`);
   }
 }
@@ -298,7 +305,9 @@ function migrateIndex(db: DatabaseSync) {
       applying_at text,
       expires_at text,
       preimage_verified text,
-      mac text
+      mac text,
+      invariants_json text,
+      tenant_id text
     );
   `);
   const short = names.has("id") ? "id" : "substr(replace(decision_id, '-', ''), 1, 8)";
@@ -398,10 +407,24 @@ function parseProbes(raw: unknown): RollbackVerifyPlan | null {
   }
 }
 
+function parseInvariants(raw: unknown): import("./invariants.ts").RollbackInvariant[] | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed as import("./invariants.ts").RollbackInvariant[] : null;
+  } catch {
+    return null;
+  }
+}
+
 function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
   const decisionId = String(raw.decision_id);
   const mac = typeof raw.mac === "string" ? raw.mac : null;
-  const integrity = mac === null ? "missing" : sameHex(mac, macOf(key, raw)) ? "ok" : "invalid";
+  const integrity = mac === null
+    ? "missing"
+    : sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
+      ? "ok"
+      : "invalid";
   const verified = typeof raw.preimage_verified === "string" &&
     integrity === "ok" && sameHex(raw.preimage_verified, preimageToken(key, decisionId));
   return {
@@ -425,6 +448,8 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
     appliedAt: raw.applied_at == null ? null : String(raw.applied_at),
     executionStatus: raw.execution_status == null ? null : String(raw.execution_status),
     expiresAt: raw.expires_at == null ? null : String(raw.expires_at),
+    invariants: integrity === "invalid" ? null : parseInvariants(raw.invariants_json),
+    tenantId: raw.tenant_id == null ? null : String(raw.tenant_id),
     preimageVerified: verified,
     integrity,
   };
@@ -457,6 +482,7 @@ export async function saveRollback(input: {
   expectedRowCount?: number | null;
   pksHash?: string | null;
   tenant?: string | null;
+  tenantId?: string | null;
   actor?: string | null;
   expiresAt?: string | null;
 }): Promise<RollbackRecord> {
@@ -499,10 +525,13 @@ export async function saveRollback(input: {
     appliedAt: null,
     executionStatus: null,
     expiresAt: input.expiresAt ?? input.artifact.expiresAt ?? null,
+    invariants: input.artifact.invariants ?? null,
+    tenantId: input.tenantId ?? input.artifact.tenantId ?? null,
     preimageVerified: false,
     integrity: "ok",
   };
   const probesJson = record.probes ? JSON.stringify(record.probes) : null;
+  const invariantsJson = record.invariants ? JSON.stringify(record.invariants) : null;
   const mac = macOf(key, {
     decision_id: record.decisionId,
     id: record.id,
@@ -522,7 +551,9 @@ export async function saveRollback(input: {
     actor: record.actor,
     probes_json: probesJson,
     expires_at: record.expiresAt,
-  });
+    invariants_json: invariantsJson,
+    tenant_id: record.tenantId,
+  }, 2);
 
   try {
     const db = openIndex(root);
@@ -531,8 +562,8 @@ export async function saveRollback(input: {
         decision_id, id, created_at, operation, table_name, scope,
         row_count, bytes, dialect, sha256, relative_path,
         statement_hash, expected_row_count, pks_hash, tenant, actor, probes_json,
-        expires_at, mac
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        expires_at, mac, invariants_json, tenant_id
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       on conflict(decision_id) do update set
         id=excluded.id,
         created_at=excluded.created_at,
@@ -552,6 +583,8 @@ export async function saveRollback(input: {
         probes_json=excluded.probes_json,
         expires_at=excluded.expires_at,
         mac=excluded.mac,
+        invariants_json=excluded.invariants_json,
+        tenant_id=excluded.tenant_id,
         preimage_verified=null,
         execution_status=null,
         applied_at=null,
@@ -576,6 +609,8 @@ export async function saveRollback(input: {
       probesJson,
       record.expiresAt,
       mac,
+      invariantsJson,
+      record.tenantId,
     );
   } catch (error) {
     try {

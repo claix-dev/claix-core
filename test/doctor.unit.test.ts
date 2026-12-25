@@ -201,6 +201,7 @@ test("the portable doctor core never imports the filesystem or a Node driver", (
   const dir = path.resolve("src/doctor");
   const files = ["types.ts", "engine.ts", "remediation.ts", "policies.ts", "format.ts", "fk-indexes.ts",
     ...readdirSync(path.join(dir, "dialects")).map((name) => `dialects/${name}`)];
+  assert.ok(files.includes("dialects/mysql-grants.ts"));
   for (const file of files) {
     const source = readFileSync(path.join(dir, file), "utf8");
     for (const match of source.matchAll(/from\s+["']([^"']+)["']/g)) {

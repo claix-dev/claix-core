@@ -75,6 +75,8 @@ export type RollbackArtifact = {
   probes?: RollbackVerifyPlan;
   /** End of retention; apply refuses the rollback afterwards. */
   expiresAt?: string;
+  invariants?: import("./invariants.ts").RollbackInvariant[];
+  tenantId?: string | null;
 };
 
 /** A safety check refused the automatic apply. The message is safe to return to API callers. */

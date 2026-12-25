@@ -123,6 +123,89 @@ rules:
   assert.deepEqual(issuesOf(allowed), []);
 });
 
+test("rollback object form keeps boolean rollback and rejects a bad max_age or invariant", () => {
+  const ok = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+rollback:
+  enabled: true
+  max_age: 15m
+  invariants:
+    - name: no_refund_issued
+      sql: SELECT 1 FROM refunds WHERE order_id = :pk
+      expect: empty
+rules:
+  - title: Update status
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.deepEqual(issuesOf(ok), []);
+  const loaded = loadConfig(ok);
+  assert.equal(loaded.guards[0].rollbackEnabled, true);
+  assert.equal(loaded.guards[0].rollbackMaxAgeMs, 15 * 60_000);
+  assert.equal(loaded.guards[0].rollbackInvariants[0]?.name, "no_refund_issued");
+
+  const sibling = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+rollback: true
+rollback_max_age: 1800
+rules:
+  - title: Update status
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.deepEqual(issuesOf(sibling), []);
+  assert.equal(loadConfig(sibling).guards[0].rollbackMaxAgeMs, 1_800_000);
+
+  const badAge = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+rollback: { enabled: true, max_age: 0 }
+rules:
+  - title: Update status
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.match(issuesOf(badAge).join("\n"), /max_age/);
+
+  const badUnit = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+rollback: { enabled: true, max_age: "2w" }
+rules:
+  - title: Update status
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.match(issuesOf(badUnit).join("\n"), /max_age/);
+
+  const badSql = configWith({
+    "guards/orders-update.yaml": `
+operation: update
+rollback:
+  enabled: true
+  invariants:
+    - name: bad
+      sql: SELECT 1 FROM refunds; DELETE FROM refunds
+rules:
+  - title: Update status
+    applies_to: orders
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`,
+  });
+  assert.match(issuesOf(badSql).join("\n"), /single SELECT/);
+});
+
 test("allow_when and when are YAML aliases for permissions", () => {
   const permitDir = configWith({
     "guards/permit.yaml": `operation: insert\nrules:

@@ -2,6 +2,7 @@ import { buildPgRows, parsePg, type PgPlan } from "../pg.ts";
 import type { Session } from "../session.ts";
 import type { Analysis, LiveTable } from "../types.ts";
 import { ident, withPgRollbackFormat } from "./emit-sql.ts";
+import { pgTableSignature, plainPgTable, safePgTable } from "./pg-catalog.ts";
 import { type Cell, failRollback, MAX_CAPTURE_BYTES, type RollbackCapture } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -73,9 +74,29 @@ function conflictSpec(conflict: unknown, columns: LiveTable["columns"]): { actio
   return { action: "update", written };
 }
 
+async function livePgSignatures(session: Session, table: LiveTable): Promise<{ safe?: string; plain?: string }> {
+  if (!session.rollbackRead) return {};
+  const rows = await session.rollbackRead(
+    `select case when ${safePgTable} then ${pgTableSignature} end as rollback_signature,
+            case when ${plainPgTable} then ${pgTableSignature} end as rollback_plain_signature
+     from pg_catalog.pg_class c
+     join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = $1 and c.relname = $2
+     limit 1`,
+    [table.schema, table.name],
+  );
+  const row = rows[0];
+  return {
+    safe: typeof row?.rollback_signature === "string" ? row.rollback_signature : undefined,
+    plain: typeof row?.rollback_plain_signature === "string" ? row.rollback_plain_signature : undefined,
+  };
+}
+
 export async function capturePg(session: Session, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false): Promise<RollbackCapture> {
-  const signature = rowsOnly ? (table.pgRollbackPlainSignature ?? table.pgRollbackSignature) : table.pgRollbackSignature;
-  if (!session.rollbackRead || !signature || !/^[0-9a-f]{32}$/.test(signature)) ambiguous();
+  if (!session.rollbackRead) ambiguous();
+  const live = await livePgSignatures(session, table);
+  const signature = rowsOnly ? (live.plain ?? live.safe) : live.safe;
+  if (!signature || !/^[0-9a-f]{32}$/.test(signature)) ambiguous();
   let stored = table.columns.filter((c) => !c.generated);
   if (!stored.some((c) => c.isPrimaryKey) || table.columns.some((c) => c.generated && c.isPrimaryKey)) {
     failRollback("rollback_requires_pk", "Rollback needs a primary key that can be identified before the statement runs.");

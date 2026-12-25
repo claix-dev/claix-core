@@ -31,10 +31,10 @@ function formatKey(key: (string | null)[]): string {
   return key.map((part) => part ?? "NULL").join(",");
 }
 
-export function formatRollbackVerify(result: { status: string; drifted: (string | null)[][] }): string {
-  if (result.status === "drifted") {
-    const keys = result.drifted.map(formatKey).join("; ") || "(none)";
-    return `drifted\n${keys}\n`;
+export function formatRollbackVerify(result: { status: string; drifted: (string | null)[][] | string[] }): string {
+  if (result.status === "drifted" || result.status === "invariant_drifted") {
+    const keys = result.drifted.map((item) => Array.isArray(item) ? formatKey(item) : String(item)).join("; ") || "(none)";
+    return `${result.status}\n${keys}\n`;
   }
   return `${result.status}\n`;
 }

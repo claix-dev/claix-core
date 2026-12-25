@@ -64,13 +64,28 @@ async function table(query: DoctorQuery, schema: string, name: string): Promise<
   base.primaryKey = pk.sort((a, b) => a.order - b.order).map((item) => item.name);
   try {
     const refs = await rows(query,
-      `select m.name as t from sqlite_master m where m.type = 'table' and exists (select 1 from pragma_foreign_key_list(m.name) f where f."table" = ${lit(tableName)} and (upper(f.on_delete) in ('CASCADE','SET NULL','SET DEFAULT') or upper(f.on_update) in ('CASCADE','SET NULL','SET DEFAULT')))`);
-    base.cascadingRefs = refs.map((row) => `main.${text(row.t)}`);
+      `select m.name as t, f.on_delete as del, f.on_update as upd from sqlite_master m join pragma_foreign_key_list(m.name) f where m.type = 'table' and f."table" = ${lit(tableName)}`);
+    const grouped = new Map<string, { table: string; onDelete: string; onUpdate: string }>();
+    for (const row of refs) {
+      const table = `main.${text(row.t)}`;
+      grouped.set(table, {
+        table,
+        onDelete: text(row.del).toLowerCase().replace(/ /g, "_") || "no_action",
+        onUpdate: text(row.upd).toLowerCase().replace(/ /g, "_") || "no_action",
+      });
+    }
+    base.inboundFks = [...grouped.values()];
+    base.cascadingRefs = base.inboundFks.filter((fk) => ["cascade", "set_null", "set_default"].includes(fk.onDelete) || ["cascade", "set_null", "set_default"].includes(fk.onUpdate)).map((fk) => fk.table);
   } catch {
     base.cascadingRefs = [];
   }
-  const triggers = await rows(query, `select name from sqlite_master where type = 'trigger' and tbl_name = ${lit(tableName)}`);
-  base.triggers = triggers.map((row) => text(row.name));
+  const triggers = await rows(query, `select name, sql from sqlite_master where type = 'trigger' and tbl_name = ${lit(tableName)}`);
+  base.triggerEvents = triggers.map((row) => {
+    const sql = text(row.sql);
+    const timing = /\b(?:before|after|instead\s+of)\s+(insert|update|delete)\b/i.exec(sql);
+    return { name: text(row.name), events: timing ? [timing[1].toLowerCase()] : ["insert", "update", "delete"] };
+  });
+  base.triggers = base.triggerEvents.map((item) => item.name);
   return base;
 }
 

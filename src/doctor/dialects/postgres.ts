@@ -109,16 +109,34 @@ async function table(query: DoctorQuery, schema: string, name: string): Promise<
     "select a.attname from pg_index i join lateral unnest(i.indkey) with ordinality as u(attnum, ord) on true " +
     "join pg_attribute a on a.attrelid = i.indrelid and a.attnum = u.attnum where i.indrelid = $1 and i.indisprimary order by u.ord", [hit.oid]);
   base.primaryKey = pk.map((row) => text(row.attname));
+  const action = (code: unknown) => {
+    const value = text(code);
+    return value === "c" ? "cascade" : value === "n" ? "set_null" : value === "d" ? "set_default" : value === "r" ? "restrict" : "no_action";
+  };
   const refs = await rows(query,
-    "select n.nspname || '.' || c.relname as t from pg_constraint con join pg_class c on c.oid = con.conrelid " +
-    "join pg_namespace n on n.oid = c.relnamespace where con.contype = 'f' and con.confrelid = $1 " +
-    "and (con.confdeltype in ('c','n','d') or con.confupdtype in ('c','n','d'))", [hit.oid]);
-  base.cascadingRefs = [...new Set(refs.map((row) => text(row.t)))];
+    "select n.nspname || '.' || c.relname as t, con.confdeltype as del, con.confupdtype as upd from pg_constraint con join pg_class c on c.oid = con.conrelid " +
+    "join pg_namespace n on n.oid = c.relnamespace where con.contype = 'f' and con.confrelid = $1", [hit.oid]);
+  base.inboundFks = refs.map((row) => ({ table: text(row.t), onDelete: action(row.del), onUpdate: action(row.upd) }));
+  base.cascadingRefs = [...new Set(base.inboundFks.filter((fk) => ["cascade", "set_null", "set_default"].includes(fk.onDelete) || ["cascade", "set_null", "set_default"].includes(fk.onUpdate)).map((fk) => fk.table))];
   try {
     const triggers = await rows(query,
-      "select tgname from pg_trigger where tgrelid = $1 and not tgisinternal union all " +
-      "select rulename from pg_rewrite where ev_class = $1 and rulename <> '_RETURN'", [hit.oid]);
-    base.triggers = triggers.map((row) => text(row.tgname));
+      "select tgname, tgtype from pg_trigger where tgrelid = $1 and not tgisinternal and tgenabled <> 'D'", [hit.oid]);
+    const eventsOf = (typ: unknown) => {
+      const bits = Number(typ);
+      const events: string[] = [];
+      if (bits & 4) events.push("insert");
+      if (bits & 8) events.push("delete");
+      if (bits & 16) events.push("update");
+      return events;
+    };
+    base.triggerEvents = triggers.map((row) => ({ name: text(row.tgname), events: eventsOf(row.tgtype) }));
+    const rules = await rows(query, "select rulename, ev_type from pg_rewrite where ev_class = $1 and rulename <> '_RETURN'", [hit.oid]);
+    for (const row of rules) {
+      const ev = text(row.ev_type);
+      const events = ev === "2" ? ["update"] : ev === "3" ? ["insert"] : ev === "4" ? ["delete"] : ["insert", "update", "delete"];
+      base.triggerEvents.push({ name: text(row.rulename), events });
+    }
+    base.triggers = base.triggerEvents.map((item) => item.name);
   } catch {
     base.triggers = [];
   }

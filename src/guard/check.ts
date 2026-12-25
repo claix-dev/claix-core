@@ -15,7 +15,7 @@ import { analyzeSqlServer } from "./sqlserver.ts";
 import { analyzeSqlite } from "./sqlite.ts";
 import type { Session } from "./session.ts";
 import { readPksHash } from "./approval.ts";
-import { readSideEffects, readUniqueKeys, riskyFkAction } from "./side-effects.ts";
+import { readSideEffects, readUniqueKeys, riskyFkAction, triggerEventsOf } from "./side-effects.ts";
 import { denyTenantMismatch, tenantColumns } from "./tenant.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
 import type { CompiledScope } from "../retrieve/scope-rewrite.ts";
@@ -41,6 +41,10 @@ export type StoredRule = {
   /** When true, an allow verdict may execute the approved DML. */
   executeOnAllow?: boolean;
   planGuard?: import("./plan/types.ts").PlanGuardConfig;
+  rollbackMaxAgeMs?: number | null;
+  rollbackInvariants?: import("./rollback/invariants.ts").RollbackInvariant[];
+  rollbackAllowTriggers?: boolean;
+  rollbackAllowCascade?: boolean;
 };
 
 export type Violation = {
@@ -157,6 +161,9 @@ async function attachRollback(
   const rollbackRules = matching.filter((rule) => rule.rollbackMaxRows !== undefined);
   const rowsOnly = rollbackRules.length > 0 && rollbackRules.every((rule) => rule.rollbackScope === "rows_only");
   const allowLossy = rollbackRules.length > 0 && rollbackRules.every((rule) => rule.allowLossy === true);
+  const ages = rollbackRules.flatMap((rule) => rule.rollbackMaxAgeMs ? [rule.rollbackMaxAgeMs] : []);
+  const maxAgeMs = ages.length ? Math.min(...ages) : null;
+  const invariants = rollbackRules.flatMap((rule) => rule.rollbackInvariants ?? []);
   try {
     const rollback = await prepareRollback({
       dialect: input.dialect,
@@ -171,6 +178,9 @@ async function attachRollback(
       open: input.open,
       rowsOnly,
       allowLossy,
+      maxAgeMs,
+      invariants: invariants.length ? invariants : undefined,
+      tenantId: tenantIdOf(input.tenant),
     });
     return { ...result, rollback };
   } catch (error) {
@@ -442,6 +452,27 @@ function writtenColumns(dialect: Dialect, plan: unknown): string[] {
   if (mysql.kind === "update") return mysql.sets.map((item) => item.column);
   if (mysql.kind === "insert") return mysql.cols ?? [];
   return [];
+}
+
+function writtenOf(dialect: Dialect, plan: unknown): string[] {
+  if (dialect === "sqlite" || dialect === "sqlserver") return writtenColumns("mysql", plan);
+  return writtenColumns(dialect, plan);
+}
+
+function tenantIdOf(scope: CheckInput["tenant"]): string | null {
+  if (!scope) return null;
+  const fallback: string[] = [];
+  for (const conjunctions of scope.tables.values()) {
+    for (const conjunction of conjunctions) {
+      for (const predicate of conjunction) {
+        if (predicate.values.length !== 1) continue;
+        const value = String(predicate.values[0]);
+        if (predicate.column.toLowerCase() === "tenant_id") return value;
+        fallback.push(value);
+      }
+    }
+  }
+  return fallback.length === 1 ? fallback[0] : null;
 }
 
 type Outcome = { total: number; violations: Violation[]; approvals: Violation[] };
@@ -807,23 +838,61 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
 
     const effects = await readSideEffects(session, dialect, liveTarget.schema, liveTarget.name, input.targetKey);
     const covering = [...candidates, ...updateOnConflict, ...crossOps].filter(applies);
-    if (effects.triggers.length > 0 && !covering.some((rule) => rule.rule.allow_triggers === true)) {
-      const reason = `${table} has user triggers or rewrite rules (${effects.triggers.slice(0, 3).join(", ")}). Guard denies the write unless a rule sets allow_triggers: true.`;
-      return decision(false, "untracked_write_trigger", reason, { ...extra, violations: [statementViolation("untracked_write_trigger", reason)] });
-    }
-    // REPLACE deletes the colliding row; an upsert that hits a row updates it.
-    const fkDelete = operation === "delete" || analysis.replace === true;
-    const fkUpdate = operation === "update" || analysis.conflictUpdate === true;
-    if (fkDelete || fkUpdate) {
-      const risky = effects.cascade.filter((fk) => (fkDelete && riskyFkAction(fk.on_delete)) || (fkUpdate && riskyFkAction(fk.on_update)));
-      if (risky.length > 0 && !covering.some((rule) => rule.rule.allow_cascade === true)) {
+    const rollbackOn = covering.some((rule) => rule.rollbackMaxRows !== undefined);
+    const writtenCols = writtenOf(dialect, analysis.plan).map((name) => name.toLowerCase());
+    const triggerEvents = triggerEventsOf(effects);
+    const triggerHits = (event: string) => triggerEvents.filter((item) => item.events.includes(event)).map((item) => item.name);
+    if (rollbackOn) {
+      const allowTriggers = covering.some((rule) => rule.rule.allow_triggers === true || rule.rollbackAllowTriggers === true);
+      const hits = [
+        ...triggerHits(operation),
+        ...(operation === "insert" ? triggerHits("delete") : []),
+      ];
+      const uniqueHits = [...new Set(hits)];
+      if (uniqueHits.length > 0 && !allowTriggers) {
+        const reason = `${table} has an active ${operation.toUpperCase()} trigger (${uniqueHits.slice(0, 3).join(", ")}). Rollback cannot restore trigger side effects.`;
+        return decision(false, "rollback_unsafe_trigger", reason, { ...extra, violations: [statementViolation("rollback_unsafe_trigger", reason)] });
+      }
+      const allowCascade = covering.some((rule) => rule.rule.allow_cascade === true || rule.rollbackAllowCascade === true);
+      const risky = effects.cascade.filter((fk) => {
+        if (operation === "delete" || analysis.replace === true || operation === "insert") return riskyFkAction(fk.on_delete);
+        if (operation === "update" || analysis.conflictUpdate === true) {
+          if (!riskyFkAction(fk.on_update)) return false;
+          const referenced = (fk.referenced ?? []).map((name) => name.toLowerCase());
+          if (referenced.length === 0) return true;
+          return writtenCols.some((column) => referenced.includes(column));
+        }
+        return false;
+      });
+      if (risky.length > 0 && !allowCascade) {
+        const detail = risky.map((fk) => `${fk.schema}.${fk.table}${fk.constraint ? ` (${fk.constraint} ON ${operation === "update" ? "UPDATE" : "DELETE"} ${fk.on_update && operation === "update" ? fk.on_update : fk.on_delete})` : ""}`).slice(0, 4);
         const cascadeTables = risky.map((fk) => `${fk.schema}.${fk.table}`);
-        const reason = `${table} has inbound foreign keys that ${fkDelete && fkUpdate ? "delete or update" : fkDelete ? "delete" : "update"} related rows (${cascadeTables.slice(0, 4).join(", ")}). Guard denies the write unless a rule sets allow_cascade: true.`;
-        return decision(false, "untracked_fk_cascade", reason, {
+        const reason = `${table} has inbound foreign keys that ${operation === "update" ? "update" : "delete"} related rows (${detail.join(", ")}). Rollback cannot restore those child rows.`;
+        return decision(false, "rollback_unsafe_cascade", reason, {
           ...extra,
           cascadeTables,
-          violations: [statementViolation("untracked_fk_cascade", reason)],
+          violations: [statementViolation("rollback_unsafe_cascade", reason)],
         });
+      }
+    } else {
+      if (effects.triggers.length > 0 && !covering.some((rule) => rule.rule.allow_triggers === true)) {
+        const reason = `${table} has user triggers or rewrite rules (${effects.triggers.slice(0, 3).join(", ")}). Guard denies the write unless a rule sets allow_triggers: true.`;
+        return decision(false, "untracked_write_trigger", reason, { ...extra, violations: [statementViolation("untracked_write_trigger", reason)] });
+      }
+      // REPLACE deletes the colliding row; an upsert that hits a row updates it.
+      const fkDelete = operation === "delete" || analysis.replace === true;
+      const fkUpdate = operation === "update" || analysis.conflictUpdate === true;
+      if (fkDelete || fkUpdate) {
+        const risky = effects.cascade.filter((fk) => (fkDelete && riskyFkAction(fk.on_delete)) || (fkUpdate && riskyFkAction(fk.on_update)));
+        if (risky.length > 0 && !covering.some((rule) => rule.rule.allow_cascade === true)) {
+          const cascadeTables = risky.map((fk) => `${fk.schema}.${fk.table}`);
+          const reason = `${table} has inbound foreign keys that ${fkDelete && fkUpdate ? "delete or update" : fkDelete ? "delete" : "update"} related rows (${cascadeTables.slice(0, 4).join(", ")}). Guard denies the write unless a rule sets allow_cascade: true.`;
+          return decision(false, "untracked_fk_cascade", reason, {
+            ...extra,
+            cascadeTables,
+            violations: [statementViolation("untracked_fk_cascade", reason)],
+          });
+        }
       }
     }
 
@@ -870,7 +939,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
 
     let rows: RowSet;
     try {
-      const needed = neededColumns(main.usable, liveTarget, input.tenant, writtenColumns(dialect, analysis.plan));
+      const needed = neededColumns(main.usable, liveTarget, input.tenant, writtenOf(dialect, analysis.plan));
       rows = dialect === "postgres"
         ? await buildPgRows(analysis.plan as PgPlan, liveTarget, needed, input.params)
         : buildMysqlRows(analysis.plan as MysqlPlan, liveTarget, needed, input.params, engine);
@@ -913,7 +982,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       stale.push(...fit.stale);
       let branchRows: RowSet;
       try {
-        branchRows = await build(neededColumns(fit.usable, liveTarget, input.tenant, writtenColumns(dialect, analysis.plan)));
+        branchRows = await build(neededColumns(fit.usable, liveTarget, input.tenant, writtenOf(dialect, analysis.plan)));
       } catch (error) {
         if (!(error instanceof Denied)) throw error;
         return deny(denyCode === "" ? error.code : denyCode, error.reason);
@@ -1009,7 +1078,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
         operation,
         table: liveTarget,
         rows,
-        written: writtenColumns(dialect, analysis.plan),
+        written: writtenOf(dialect, analysis.plan),
         guard: mergedPlan,
         targetKey: input.targetKey,
       });

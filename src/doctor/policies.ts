@@ -28,6 +28,7 @@ export type LoadedGuard = {
   enabled: boolean;
   executeOnAllow: boolean;
   rollbackEnabled: boolean;
+  rollbackInvariants?: { sql: string }[];
   rules: { rule: { applies_to: string[]; deny_when: unknown; needs_approval_when?: unknown; effect?: "allow" | "deny" } }[];
 };
 
@@ -100,7 +101,37 @@ function guardPolicy(guard: LoadedGuard): DoctorGuardPolicy {
     suggestedUpdateColumns: writtenColumns,
     executeOnAllow: guard.executeOnAllow,
     rollback: guard.rollbackEnabled,
+    invariantTables: [...new Set((guard.rollbackInvariants ?? []).flatMap((item) => tablesInSelect(item.sql)))],
   };
+}
+
+/** CTE aliases in a WITH clause. Kept local so doctor stays portable. */
+function cteNames(sql: string): Set<string> {
+  const names = new Set<string>();
+  if (!/^\s*with\b/i.test(sql)) return names;
+  const re = /(?:\bwith\b(?:\s+recursive)?|,)\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][\w$]*))\s+as\s*\(/gi;
+  for (const match of sql.matchAll(re)) {
+    const name = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").toLowerCase();
+    if (name) names.add(name);
+  }
+  return names;
+}
+
+/** Tables named after FROM / JOIN in an invariant SELECT. Kept local so doctor stays portable. */
+function tablesInSelect(sql: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const ctes = cteNames(sql);
+  const re = /\b(?:from|join)\s+((?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*))?)/gi;
+  for (const match of sql.matchAll(re)) {
+    const name = match[1].replace(/\s+/g, "").replace(/["`\[\]]/g, "");
+    const key = name.toLowerCase();
+    if (!name || seen.has(key)) continue;
+    if (!name.includes(".") && ctes.has(key)) continue;
+    seen.add(key);
+    found.push(name);
+  }
+  return found;
 }
 
 export function doctorPolicies(config: {

@@ -6,7 +6,7 @@ import type { LiveTable, Dialect } from "./types.ts";
 import type { Session, SideEffects } from "./session.ts";
 import type { UniqueKey } from "./mysql.ts";
 
-const TTL_MS = 5_000;
+const TTL_MS = 0;
 const cache = new Map<string, { at: number; value: SideEffects }>();
 
 const RISKY = new Set(["cascade", "set_null", "set_default", "c", "n", "d", "CASCADE", "SET NULL", "SET DEFAULT"]);
@@ -15,18 +15,40 @@ export function riskyFkAction(action: string): boolean {
   return RISKY.has(action) || RISKY.has(action.toLowerCase().replace(/ /g, "_"));
 }
 
+/** Unknown or empty trigger events deny every DML operation. */
+export function triggerEventsOf(effects: SideEffects): { name: string; events: string[] }[] {
+  const listed = effects.triggerEvents;
+  if (!listed || (listed.length === 0 && effects.triggers.length > 0)) {
+    return effects.triggers.map((name) => ({ name, events: ["insert", "update", "delete"] }));
+  }
+  return listed.map((item) => ({
+    name: item.name,
+    events: item.events.length ? item.events : ["insert", "update", "delete"],
+  }));
+}
+
 /** PostgreSQL rewrite rules (CREATE RULE ... DO ALSO / INSTEAD) run extra statements like triggers do. */
-async function pgRules(session: Session, schema: string, table: string): Promise<string[]> {
-  const row = await session.run(
-    `select coalesce(string_agg(r.rulename, ',' order by r.rulename), '') as rules
-     from pg_catalog.pg_rewrite r
-     join pg_catalog.pg_class c on c.oid = r.ev_class
-     join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-     where n.nspname = $1 and c.relname = $2 and r.rulename <> '_RETURN'`,
-    [schema, table],
-  );
-  const text = String(row.rules ?? "");
-  return text ? text.split(",").map((name) => `rule ${name}`) : [];
+async function pgRules(session: Session, schema: string, table: string): Promise<{ name: string; events: string[] }[]> {
+  const read = session.rollbackRead?.bind(session) ?? session.planRead?.bind(session);
+  const rows = read
+    ? await read(
+      `select r.rulename as name, r.ev_type as ev
+       from pg_catalog.pg_rewrite r
+       join pg_catalog.pg_class c on c.oid = r.ev_class
+       join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = $1 and c.relname = $2 and r.rulename <> '_RETURN'
+       order by r.rulename`,
+      [schema, table],
+    )
+    : [];
+  const eventOf = (code: unknown) => {
+    const value = String(code ?? "");
+    return value === "2" ? "update" : value === "3" ? "insert" : value === "4" ? "delete" : "";
+  };
+  return rows.map((row) => {
+    const event = eventOf(row.ev);
+    return { name: `rule ${String(row.name)}`, events: event ? [event] : ["insert", "update", "delete"] };
+  });
 }
 
 export async function readSideEffects(
@@ -43,8 +65,13 @@ export async function readSideEffects(
     return { cascade: [], triggers: [] };
   }
   const read = await session.sideEffects(schema, table);
+  const rules = dialect === "postgres" ? await pgRules(session, schema, table) : [];
   const value = dialect === "postgres"
-    ? { ...read, triggers: [...read.triggers, ...await pgRules(session, schema, table)] }
+    ? {
+      ...read,
+      triggers: [...read.triggers, ...rules.map((rule) => rule.name)],
+      triggerEvents: [...(read.triggerEvents ?? []), ...rules],
+    }
     : read;
   if (key) cache.set(key, { at: Date.now(), value });
   return value;

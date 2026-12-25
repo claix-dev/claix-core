@@ -158,18 +158,34 @@ async function table(query: DoctorQuery, schema: string, name: string, input: Do
   base.primaryKey = pk.map((row) => text(field(row, "column_name")));
   try {
     const refs = await rows(query,
-      "select k.table_schema as s, k.table_name as t from information_schema.referential_constraints r " +
+      "select k.table_schema as s, k.table_name as t, r.delete_rule as del, r.update_rule as upd from information_schema.referential_constraints r " +
       "join information_schema.key_column_usage k on k.constraint_schema = r.constraint_schema and k.constraint_name = r.constraint_name " +
-      "where r.referenced_table_name = ? and k.referenced_table_schema = ? and (r.delete_rule in ('CASCADE','SET NULL') or r.update_rule in ('CASCADE','SET NULL'))",
+      "where r.referenced_table_name = ? and k.referenced_table_schema = ?",
       [name, db]);
-    base.cascadingRefs = [...new Set(refs.map((row) => `${text(row.s)}.${text(row.t)}`))];
+    const seen = new Set<string>();
+    base.inboundFks = [];
+    for (const row of refs) {
+      const table = `${text(field(row, "s"))}.${text(field(row, "t"))}`;
+      if (seen.has(table)) continue;
+      seen.add(table);
+      base.inboundFks.push({
+        table,
+        onDelete: text(field(row, "del")).toLowerCase().replace(/ /g, "_"),
+        onUpdate: text(field(row, "upd")).toLowerCase().replace(/ /g, "_"),
+      });
+    }
+    base.cascadingRefs = [...new Set(base.inboundFks.filter((fk) => ["cascade", "set_null", "set_default"].includes(fk.onDelete) || ["cascade", "set_null", "set_default"].includes(fk.onUpdate)).map((fk) => fk.table))];
   } catch {
     base.cascadingRefs = [];
   }
   try {
     const triggers = await rows(query,
-      "select trigger_name from information_schema.triggers where event_object_schema = ? and event_object_table = ?", [db, name]);
-    base.triggers = triggers.map((row) => text(field(row, "trigger_name")));
+      "select trigger_name, event_manipulation from information_schema.triggers where event_object_schema = ? and event_object_table = ?", [db, name]);
+    base.triggerEvents = triggers.map((row) => ({
+      name: text(field(row, "trigger_name")),
+      events: [text(field(row, "event_manipulation")).toLowerCase()],
+    }));
+    base.triggers = [...new Set(base.triggerEvents.map((item) => item.name))];
   } catch {
     base.triggers = [];
   }

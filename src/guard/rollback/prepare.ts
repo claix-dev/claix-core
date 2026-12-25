@@ -8,9 +8,11 @@ import { emitRollbackSql, ident } from "./emit-sql.ts";
 import { captureMysql, emitMysqlRollbackSql } from "./mysql.ts";
 import { captureSqlite, emitSqliteRollbackSql } from "./sqlite.ts";
 import { prepareSqlServerRollback } from "./sqlserver.ts";
+import { expiresAtFrom } from "./age.ts";
 import { failRollback, type RollbackArtifact, type RollbackPreparation } from "./types.ts";
 import { probesFromMysql, probesFromPg, probesFromSqlite } from "./probes.ts";
 import { analyzePg } from "../pg.ts";
+import { readSideEffects, riskyFkAction, triggerEventsOf } from "../side-effects.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
 type Structural = Extract<Analysis, { kind: "structural" }>;
@@ -29,6 +31,9 @@ export type PrepareRollbackInput = {
   rowsOnly?: boolean;
   /** Guard allow_lossy: accept a structural inverse that cannot restore data (TRUNCATE, DROP TABLE). */
   allowLossy?: boolean;
+  maxAgeMs?: number | null;
+  invariants?: import("./invariants.ts").RollbackInvariant[];
+  tenantId?: string | null;
 };
 
 function rollbackDenied(error: unknown): never {
@@ -46,7 +51,7 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
     capturedAt: capturedAt.toISOString(),
     maxRows: input.maxRows,
   };
-  const expiresAt = new Date(capturedAt.getTime() + input.retentionDays * 86_400_000).toISOString();
+  const expiresAt = expiresAtFrom(capturedAt.toISOString(), input.maxAgeMs, input.retentionDays);
   try {
     let artifact: RollbackArtifact;
     if (input.analysis.kind === "structural") {
@@ -87,7 +92,27 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
       if (!input.session || !input.table) {
         failRollback("rollback_capture_failed", "Missing the read session or target table for rollback capture.");
       }
-      const rowsOnly = input.rowsOnly === true;
+      const explicitRowsOnly = input.rowsOnly === true;
+      let rowsOnly = explicitRowsOnly;
+      // Guard already denied CASCADE / triggers that fire for this operation.
+      // Strict capture still refuses any inbound FK or trigger, so an UPDATE of a
+      // non-key column would fail even when ON DELETE CASCADE cannot run. Capture
+      // the parent rows alone in that case, and keep scope "rows" so apply can
+      // restore the parent image. Explicit rollback_scope: rows_only stays rows_only.
+      if (!rowsOnly && input.session && input.table && input.analysis.kind === "dml") {
+        const dml = input.analysis;
+        const effects = await readSideEffects(input.session, input.dialect, input.table.schema, input.table.name);
+        const operation = dml.operation;
+        const triggerEvents = triggerEventsOf(effects);
+        const triggerHit = triggerEvents.some((item) => item.events.includes(operation) || (operation === "insert" && item.events.includes("delete")));
+        const cascadeHit = effects.cascade.some((fk) => {
+          if (operation === "delete" || operation === "insert" || dml.replace === true) return riskyFkAction(fk.on_delete);
+          if (operation === "update" || dml.conflictUpdate === true) return riskyFkAction(fk.on_update);
+          return false;
+        });
+        const pgUnsafe = input.dialect === "postgres" && !input.table.pgRollbackSignature;
+        if ((effects.triggers.length > 0 || effects.cascade.length > 0 || pgUnsafe) && !triggerHit && !cascadeHit) rowsOnly = true;
+      }
       if (input.dialect === "postgres") {
         const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
         artifact = { ...emitRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromPg(capture) };
@@ -110,7 +135,8 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
           rowsOnly,
         );
       }
-      if (rowsOnly && artifact.scope === "rows") artifact = { ...artifact, scope: "rows_only" };
+      if (explicitRowsOnly && artifact.scope === "rows") artifact = { ...artifact, scope: "rows_only" };
+      if (!explicitRowsOnly && artifact.scope === "rows_only") artifact = { ...artifact, scope: "rows" };
     }
     if (artifact.scope === "schema_lossy" && input.allowLossy !== true) {
       failRollback(
@@ -118,7 +144,12 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
         "The only inverse for this statement restores the schema but not the data (schema_lossy). Set allow_lossy: true on the guard to accept that.",
       );
     }
-    artifact = { ...artifact, expiresAt };
+    artifact = {
+      ...artifact,
+      expiresAt,
+      invariants: input.invariants,
+      tenantId: input.tenantId ?? null,
+    };
     return { status: "ready", artifact, capturedAt: context.capturedAt, expiresAt };
   } catch (error) {
     return rollbackDenied(error);
