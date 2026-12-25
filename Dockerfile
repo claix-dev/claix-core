@@ -3,7 +3,7 @@
 # as the unprivileged `node` user. WASM and node:sqlite ship with the official image.
 
 # The tag is kept for readability; the digest is what is built (Dependabot bumps both weekly).
-FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -15,7 +15,7 @@ RUN npm run build \
   && npm cache clean --force \
   && rm -rf /root/.npm /tmp/*
 
-FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
 LABEL org.opencontainers.image.source="https://github.com/claix-dev/claix-core" \
       org.opencontainers.image.description="Claix Core: Guard, Rollback and Retrieve for AI agents, with PII masks, plan_guard, dry_run preview and CAS rollback" \
       org.opencontainers.image.licenses="Apache-2.0" \
