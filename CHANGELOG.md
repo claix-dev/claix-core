@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- Retrieve column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL projection, so an outer `WHERE` / `LIKE` cannot probe the raw value. `email` fails closed to `[REDACTED]` on a second `@`, a space or a line break. Raw responses list `masked_columns` when a mask was used.
+- Guard `plan_guard` (opt-in, DML) explains a `SELECT` with the same `WHERE` in READ ONLY (`EXPLAIN`, never `EXPLAIN ANALYZE`). It can deny a full table scan, a high estimated row count or plan cost, and an unindexed child FK on `DELETE` / parent-key `UPDATE`. Size checks use a bounded stop-key probe. Deny codes: `full_table_scan_blocked`, `estimated_rows_exceeded`, `plan_cost_exceeded`, `unindexed_foreign_key_blocked`.
+- On DML allow or `needs_approval`, Guard returns `changes_preview`: up to 10 redacted rows, `before` → `after`, only columns whose value changes. Retrieve masks apply; credential-like names (`password`, `api_key`, `ssn`, …) become `[REDACTED]`. `/approvals` stores that already-redacted preview. `traces.jsonl` keeps counts and column names, never row values.
+- `dry_run: true` on `POST /check-sql`, `claix check --dry-run`, MCP `claix_guard_check` and MCP `claix_preview_write` runs the same READ ONLY preflight and returns the verdict plus `changes_preview`. It never writes, captures rollback, consumes `recent_actions` or opens an approval. Combining it with `decision_id` is `400 dry_run_decision_conflict`.
+- Rollback `max_age` (`30s`, `15m`, `2h`, `1d`) expires verify and apply with `rollback_expired`. Each invariant is a READ ONLY `SELECT` with `:pk`, `:pk_<col>` or `:tenant_id`; a sibling mismatch yields `rollback_invariant_drifted` and apply stays all-or-nothing. With rollback on, `DELETE` is `rollback_unsafe_cascade` when an inbound FK is `ON DELETE CASCADE` / `SET NULL` / `SET DEFAULT`, and `rollback_unsafe_trigger` when an active trigger matches the operation. An `UPDATE` of a non-referenced column stays allowed under `ON DELETE CASCADE`.
+- `GET /rollback/:id` and `POST /rollback/:id/verify` accept the agent or operator key. SQLite drifted primary keys print as readable values.
+- Persistent processes (`claix serve`, `claix mcp`) reuse a live database pool. Catalog cache (15 s) stores table metadata plus inbound FK, trigger and rewrite-rule side effects. The write-transaction recheck skips rebuilding `changes_preview`.
+- Guard fail-closed hardening: TDS `DATE` drift, Unicode comment bypasses, concurrent `recent_actions` rechecks, `FOR KEY SHARE` / `HOLDLOCK` / `TABLOCKX`, and `:pk` inside Postgres dollar quotes. `claix doctor` fails closed when MySQL lists a table but hides its columns.
+- Honest live-pool latency bench: `npm run bench` (PostgreSQL 17, 10,000 rows, 1,000 iterations). See the Performance table in the README.
+
 ## 0.3.0
 
 - `claix demo [--keep <dir>] [--force] [--serve] [--port <number>] [--mcp] [--json]`: zero-config SQLite sandbox with no model calls and no Docker. It writes a real project, runs Retrieve, Guard, `execute_on_allow` and Rollback against the live engines, and can keep the workspace or serve it over HTTP or MCP stdio. Scene 2 shows the blast-radius deny (`matched=4`) on tenant-scoped pending rows. Scene 4 prints the real short rollback ids. `--json` prints one `DemoReport`. `--mcp` keeps stdout for JSON-RPC only.

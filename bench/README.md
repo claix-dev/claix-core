@@ -19,6 +19,19 @@ After a warmup it times each operation with `process.hrtime.bigint()` and report
 
 Catalog cache stores table metadata plus inbound FK, trigger and rewrite-rule side effects. Live row reads still hit the database on every call.
 
+Measured on Windows x64, 12th Gen Intel Core i7-1255U, Node v24.18.1, PostgreSQL 17.12, 10,000 rows, 1,000 iterations (commit `42e6885`):
+
+| Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Direct SELECT | 1000 | 1.02 | 2.74 | 3.27 | — |
+| Claix Retrieve | 1000 | 4.47 | 7.30 | 10.54 | 3.45 / 4.56 |
+| Direct UPDATE (txn) | 1000 | 2.21 | 4.39 | 5.41 | — |
+| Claix Guard allow (cold cache) | 1000 | 32.08 | 38.07 | 52.63 | 29.87 / 33.67 |
+| Claix Guard allow (warm cache) | 1000 | 22.54 | 36.79 | 50.46 | 20.34 / 32.39 |
+| Claix Guard deny (blast radius) | 1000 | 10.68 | 13.40 | 19.75 | 8.48 / 9.01 |
+| Claix Guard execute + rollback capture | 1000 | 41.87 | 51.84 | 72.38 | 39.66 / 47.44 |
+| Claix Rollback verify + apply | 1000 | 21.61 | 25.18 | 36.76 | — |
+
 Claix Retrieve, Guard and Rollback are timed with a live connection pool, the same condition as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client. One-shot CLI commands still open and close a connection per call.
 
 ## Run

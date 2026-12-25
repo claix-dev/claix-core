@@ -1,12 +1,22 @@
 # Claix Core
 
-> **Guard first. Rollback second. Retrieve third.** Self-hosted SQL firewall, undo scripts, and scoped reads for AI agents.
+> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow.
 
-Claix Core sits between your database and AI agents. Cite and configure the layers **in this order**:
+```sh
+npx @claix-dev/core demo
+```
 
-1. **Guard** — decides whether a write (or DDL) may run. Parses the statement with the database AST, rebuilds the rows it would touch, and evaluates YAML permissions you keep in Git. No model call at check time. Optional `plan_guard` explains the write. `changes_preview` shows a redacted `before` → `after` diff. `dry_run: true` runs that preflight with no write, no rollback file and no approval. Endpoint: `POST /check-sql`.
-2. **Rollback** — when a guard opts in (`rollback: true`), builds reverse SQL *before* the write runs, stores it locally and/or POSTs it to your webhook under the same `decision_id` / `log_id` as the audit trace. Apply is optional (`allow_apply: true` or `claix rollback apply <id> --yes`) and only after verify reports `ready_to_revert`. `max_age` expires the artifact. Cross-table `invariants` re-check sibling rows. CASCADE and triggers are blocked per operation unless the guard opts in with `rollback_scope: rows_only`.
-3. **Retrieve** — scoped reads: agents and routes with `scope`, so a portal cannot see another tenant’s rows. Column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite the projection so outer `WHERE` / `LIKE` cannot probe the raw value. Fixed SQL needs no model; open questions use your own `USER_LLM_KEY`. Endpoint: `POST /retrieve/{agent}`.
+Node 22.13+. No Docker and no model key. The sandbox runs Retrieve, Guard, `execute_on_allow` and Rollback on SQLite.
+
+## Architecture in 15 seconds
+
+The agent talks to Claix. Claix talks to your database.
+
+1. **Retrieve** — `POST /retrieve/{agent}` runs scoped reads. Column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL, so an outer `WHERE` / `LIKE` cannot probe the raw value.
+2. **Guard** — `POST /check-sql` parses the statement with the database AST, rebuilds the rows it would touch, and allows only YAML permissions in Git. Optional `plan_guard` runs `EXPLAIN` (never `EXPLAIN ANALYZE`) and can require FK indexes. Allow and `needs_approval` return a redacted `changes_preview`. `dry_run: true` and MCP `claix_preview_write` run that preflight with no write, no rollback file and no approval.
+3. **Rollback** — opt-in reverse SQL captured *before* the write, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. `max_age` expires the artifact. Cross-table `invariants` re-check sibling rows in READ ONLY. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
+
+`claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
 
 Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
@@ -30,8 +40,6 @@ Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.cl
 - **Retrieve** keeps reads in a scoped agent file so a portal cannot see another customer’s rows. Masks sit in the derived table, so a `LIKE` on `customer_email` cannot recover the address.
 
 ## 60 seconds
-
-Try the live sandbox first. It needs Node 22.13+, no Docker and no model key:
 
 ```sh
 npx @claix-dev/core demo
@@ -342,7 +350,7 @@ Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core:0.3.0
+    image: ghcr.io/claix-dev/claix-core:0.4.0
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}
