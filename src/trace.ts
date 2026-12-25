@@ -21,6 +21,9 @@ export type TraceEvent =
     sums?: Record<string, number>;
     executed?: boolean;
     affected_row_count?: number;
+    dry_run?: boolean;
+    preview_rows?: number;
+    preview_columns?: string[];
   }
   | {
     kind: "rollback.apply";
@@ -141,7 +144,7 @@ export class Tracer {
     const stamped: Stamped = { id, at: new Date().toISOString(), ...event };
     // A check that reserved its recent_actions slot under this decision id is
     // already counted: keep it when allowed, drop it otherwise, and do not count twice.
-    const reserved = event.kind === "guard.check" && this.actions.settle?.(id, event.allowed) === true;
+    const reserved = event.kind === "guard.check" && this.actions.settle?.(id, event.allowed === true && event.dry_run !== true) === true;
     if (!reserved) this.remember(event, Date.now());
     this.prune();
     if (this.file) {

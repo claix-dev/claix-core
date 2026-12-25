@@ -9,6 +9,7 @@ import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
 import { DEFAULT_FULL_SCAN_MIN_ROWS, type PlanGuardConfig } from "../guard/plan/types.ts";
 import { parseMaxAgeMs } from "../guard/rollback/age.ts";
 import { parseInvariant, type RollbackInvariant } from "../guard/rollback/invariants.ts";
+import { parsePreviewConfig, type PreviewConfig } from "../guard/preview.ts";
 
 export const MAX_RULES_PER_GUARD = 20;
 
@@ -30,6 +31,7 @@ export type GuardConfig = {
   rollbackInvariants: RollbackInvariant[];
   rollbackAllowTriggers: boolean;
   rollbackAllowCascade: boolean;
+  preview: PreviewConfig;
   rules: StoredRule[];
 };
 
@@ -99,6 +101,7 @@ const guardSchema = z.object({
   /** Run the approved DML after allow. Default false. DML only. */
   execute_on_allow: z.boolean().optional(),
   plan_guard: planGuardSchema.optional(),
+  preview: z.unknown().optional(),
   prompt: z.string().max(2000).optional(),
   needs_approval_prompt: z.string().max(2000).nullable().optional(),
   rules: z.array(z.unknown()).max(MAX_RULES_PER_GUARD),
@@ -267,6 +270,16 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       issues.push({ file: doc.file, message: "plan_guard is only valid on insert, update, or delete guards." });
       continue;
     }
+    const previewParsed = parsePreviewConfig(parsed.data.preview);
+    if (!previewParsed.ok) {
+      issues.push({ file: doc.file, message: previewParsed.message });
+      continue;
+    }
+    if (parsed.data.preview !== undefined && !isDml(parsed.data.operation)) {
+      issues.push({ file: doc.file, message: "preview is only valid on insert, update, or delete guards." });
+      continue;
+    }
+    const preview = previewParsed.value;
     if (executeOnAllow && !isDml(parsed.data.operation)) {
       issues.push({
         file: doc.file,
@@ -344,6 +357,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         rollbackInvariants: rollbackEnabled && rollbackInvariants.length ? rollbackInvariants : undefined,
         rollbackAllowTriggers: rollbackEnabled && rollbackAllowTriggers ? true : undefined,
         rollbackAllowCascade: rollbackEnabled && rollbackAllowCascade ? true : undefined,
+        preview,
         rule: storedRule,
       });
     });
@@ -367,6 +381,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       rollbackInvariants,
       rollbackAllowTriggers,
       rollbackAllowCascade,
+      preview,
       rules,
     });
   }

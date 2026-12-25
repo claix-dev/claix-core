@@ -10,7 +10,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { loadConfig } from "../../src/config/index.ts";
 import { check, type StoredRule } from "../../src/guard/check.ts";
 import { parseMaxAgeMs } from "../../src/guard/rollback/age.ts";
-import { invariantPlaceholderIssue, invariantSqlIssue } from "../../src/guard/rollback/invariants.ts";
+import { bindInvariantSql, invariantPlaceholderIssue, invariantSqlIssue } from "../../src/guard/rollback/invariants.ts";
 import {
   closeRollbackStore,
   findRollback,
@@ -47,13 +47,23 @@ test("invariant SQL is a single SELECT with named PK placeholders", () => {
   assert.match(invariantSqlIssue("SELECT 1 INTO tmp FROM refunds") ?? "", /read-only/);
   assert.match(invariantSqlIssue("SELECT pg_sleep(1)") ?? "", /read-only/);
   assert.match(invariantSqlIssue("SELECT 1 FROM refunds WHERE order_id = :pk FOR NO KEY UPDATE") ?? "", /lock/);
+  assert.match(invariantSqlIssue("SELECT 1 FROM refunds WHERE order_id = :pk FOR KEY SHARE") ?? "", /lock/);
   assert.match(invariantSqlIssue("SELECT 1 FROM refunds WITH (UPDLOCK) WHERE order_id = :pk") ?? "", /lock/);
+  assert.match(invariantSqlIssue("SELECT 1 FROM refunds WITH (HOLDLOCK) WHERE order_id = :pk") ?? "", /lock/);
+  assert.match(invariantSqlIssue("SELECT 1 FROM refunds WITH (TABLOCKX) WHERE order_id = :pk") ?? "", /lock/);
+  assert.equal(invariantSqlIssue("SELECT 1 FROM refunds WHERE note = $$:pk$$ AND order_id = :pk"), null);
+  assert.equal(invariantSqlIssue("SELECT 1 FROM refunds WHERE note = $tag$:pk$tag$ AND order_id = :pk"), null);
   assert.equal(invariantPlaceholderIssue("SELECT 1 FROM refunds WHERE order_id = :pk_id AND note != ':pk'", ["id"]), null);
   assert.match(invariantSqlIssue("SELECT 1 FROM refunds WHERE order_id = $1") ?? "", /named placeholders/);
   assert.match(invariantSqlIssue("SELECT 1 FROM refunds WHERE order_id = :order") ?? "", /unknown placeholder/);
   assert.equal(invariantPlaceholderIssue("SELECT 1 FROM refunds WHERE order_id = :pk", ["id"]), null);
   assert.match(invariantPlaceholderIssue("SELECT 1 FROM refunds WHERE order_id = :pk", ["id", "tenant_id"]) ?? "", /single-column/);
   assert.equal(invariantPlaceholderIssue("SELECT 1 FROM refunds WHERE order_id = :pk_id", ["id", "tenant_id"]), null);
+  const dollar = bindInvariantSql("postgres", "SELECT 1 FROM refunds WHERE note = $$:pk$$ AND tag = $tag$:pk$tag$ AND order_id = :pk", [102]);
+  assert.equal(dollar.sql.includes("$$:pk$$"), true);
+  assert.equal(dollar.sql.includes("$tag$:pk$tag$"), true);
+  assert.equal(dollar.sql.includes("$1"), true);
+  assert.deepEqual(dollar.params, [102]);
 });
 
 function qty(file: string, id: number): number | null {

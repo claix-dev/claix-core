@@ -17,6 +17,7 @@ export type JsonRpcResponse = { jsonrpc: "2.0"; id: JsonRpcId; result?: unknown;
 
 const RETRIEVE_TOOL = "claix_retrieve_ask";
 const GUARD_TOOL = "claix_guard_check";
+const PREVIEW_TOOL = "claix_preview_write";
 function tools(ctx: CoreContext) {
   const agents = ctx.config.agents.filter((agent) => agent.active);
   const catalog = agents.map((agent) => {
@@ -78,6 +79,7 @@ function tools(ctx: CoreContext) {
           sql: { type: "string", description: "The exact statement you intend to run." },
           params: { type: "array", items: {}, description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
           decision_id: { type: "string", description: "Redeem a needs_approval decision_id AFTER a person approved it (the agent cannot approve it). Pending or rejected ids are denied." },
+          dry_run: { type: "boolean", description: "When true, run the full READ ONLY preflight and return changes_preview without writing, capturing rollback, consuming recent_actions, or opening an approval." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -86,6 +88,21 @@ function tools(ctx: CoreContext) {
         readOnlyHint: !ctx.config.guards.some((guard) => guard.enabled && guard.executeOnAllow),
         openWorldHint: false,
       },
+    },
+    {
+      name: PREVIEW_TOOL,
+      title: "Preview a write without running it",
+      description: "READ ONLY preview of an INSERT, UPDATE or DELETE. Runs the same Guard preflight as claix_guard_check with dry_run true: verdict, expected_row_count, plan_summary and a redacted changes_preview. Never writes, never captures rollback, never consumes recent_actions, and never opens an approval.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          sql: { type: "string", description: "The exact statement you intend to run." },
+          params: { type: "array", items: {}, description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
+        },
+        required: ["sql"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
   ];
 }
@@ -142,7 +159,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
       const agent = findAgent(ctx, input.agent);
       const { agent: _agent, ...body } = input;
       result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenantFor() ?? {});
-    } else if (name === GUARD_TOOL) {
+    } else if (name === GUARD_TOOL || name === PREVIEW_TOOL) {
       if ("tenant_conf" in input || "tenant_vars" in input) {
         throw new HttpError(
           400,
@@ -150,7 +167,8 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
           "Do not pass tenant_conf or tenant_vars in MCP tool arguments. Use headers x-claix-tenant-conf / x-claix-tenant-vars (or CLAIX_TENANT_CONF / CLAIX_TENANT_VARS for stdio).",
         );
       }
-      result = await checkSql(ctx, parseCheckRequest(input), { tenant: tenantFor(), actorId: options.actorId ?? null }) as Record<string, unknown>;
+      const body = name === PREVIEW_TOOL ? { ...input, dry_run: true } : input;
+      result = await checkSql(ctx, parseCheckRequest(body), { tenant: tenantFor(), actorId: options.actorId ?? null }) as Record<string, unknown>;
     } else {
       return null;
     }
@@ -180,7 +198,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message, tenan
             protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "claix-core", title: "Claix Core", version: VERSION },
-            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. If the check returns executed: true, the write already ran. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
+            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_preview_write or claix_guard_check with dry_run true to preview a write without side effects. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. If the check returns executed: true, the write already ran. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
           },
         };
       }

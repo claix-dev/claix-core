@@ -85,6 +85,7 @@ function pendingApproval(ctx: ReturnType<typeof testApp>["ctx"], id: string, ove
     reason: "needs a person",
     sql: "delete from orders where id = 1",
     params: "[]",
+    preview: null,
     ...over,
   });
 }

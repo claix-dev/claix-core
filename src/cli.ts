@@ -21,6 +21,8 @@ Usage:
   claix init              Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
   claix init --introspect [--database-url <url>] [--tables a,b] [--schema s] [--dry-run] [--force] [--json]
                           Read the live catalog and draft Retrieve routes, Guard policies and rollback.yaml
+  claix check --sql <statement> [--params <json>] [--dry-run] [--json]
+                          Run Guard on one statement (READ ONLY unless execute_on_allow)
   claix serve             Start the HTTP server
   claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
   claix validate          Check config files, then every route and guard rule against the live database
@@ -533,6 +535,55 @@ async function start() {
   process.on("SIGTERM", stop);
 }
 
+async function checkCommand(argv: string[]) {
+  const args = parseArgs({
+    args: argv,
+    options: {
+      sql: { type: "string" },
+      params: { type: "string" },
+      "dry-run": { type: "boolean" },
+      json: { type: "boolean" },
+    },
+    allowPositionals: false,
+  });
+  const sql = args.values.sql?.trim() ?? "";
+  if (!sql) fatal("missing --sql", ["usage: claix check --sql <statement> [--params <json>] [--dry-run] [--json]"]);
+  let params: unknown[] = [];
+  if (args.values.params) {
+    try {
+      const parsed = JSON.parse(args.values.params);
+      if (!Array.isArray(parsed)) fatal("invalid --params", ["--params must be a JSON array"]);
+      params = parsed;
+    } catch {
+      fatal("invalid --params", ["--params must be a JSON array"]);
+    }
+  }
+  const { env, config } = boot();
+  if (!env.db) fatal("database_not_configured", env.dbIssues);
+  const log = createLogger(env.logLevel);
+  const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
+  const ctx = createContext(env, config, tracer, log);
+  try {
+    const { checkSql, parseCheckRequest } = await import("./guard/handler.ts");
+    const result = await checkSql(ctx, parseCheckRequest({
+      sql,
+      params,
+      dry_run: args.values["dry-run"] === true,
+    }));
+    if (args.values.json) process.stdout.write(`${JSON.stringify(result)}\n`);
+    else {
+      process.stdout.write(`${result.verdict}  ${result.code}  executed=${result.executed}${result.dry_run ? "  dry_run=true" : ""}\n`);
+      if (result.changes_preview) process.stdout.write(`${JSON.stringify(result.changes_preview, null, 2)}\n`);
+    }
+    if (!result.allowed && !result.needs_approval) process.exitCode = 2;
+  } finally {
+    await tracer.close();
+    ctx.approvals.close();
+    const { closeRollbackStores } = await import("./guard/rollback/store.ts");
+    closeRollbackStores();
+  }
+}
+
 async function approvalsCommand(argv: string[]) {
   const action = argv[0];
   if (!action || action === "help" || action === "--help" || action === "-h") {
@@ -765,6 +816,7 @@ async function main(argv: string[]) {
     if (argv[1] === "help" || argv[1] === "--help" || argv[1] === "-h") return void process.stdout.write(HELP + "\n");
     return startMcp();
   }
+  if (command === "check") return await checkCommand(argv.slice(1));
   if (command === "validate") return await validate();
   if (command === "doctor") return await doctor(argv.slice(1));
   if (command === "test") return await policyTest(cwd, argv.slice(1));

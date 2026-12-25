@@ -17,7 +17,7 @@ RUN npm run build \
 
 FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 LABEL org.opencontainers.image.source="https://github.com/claix-dev/claix-core" \
-      org.opencontainers.image.description="Claix Core: controlled database access for AI agents" \
+      org.opencontainers.image.description="Claix Core: Guard, Rollback and Retrieve for AI agents, with PII masks, plan_guard, dry_run preview and CAS rollback" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.title="claix-core" \
       io.modelcontextprotocol.server.name="io.github.claix-dev/claix-core"

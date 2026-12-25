@@ -24,12 +24,14 @@ import { describeDbError, dialectOf, withGuardSession } from "./session.ts";
 import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
 import { markRollbackExecution } from "./rollback/store.ts";
 import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
+import { previewTraceMeta, retrieveMasksFor } from "./preview.ts";
+import type { MaskPreset } from "../retrieve/mask.ts";
 
 const MAX_SQL_CHARS = 200_000;
 const MAX_PARAMS = 5_000;
 export const CHECK_MAX_BODY_BYTES = 1_048_576;
 
-export type CheckRequest = { sql: string; params: unknown[]; decisionId: string | null };
+export type CheckRequest = { sql: string; params: unknown[]; decisionId: string | null; dryRun?: boolean };
 
 export type GuardCallContext = {
   tenant?: GuardTenantInput;
@@ -46,14 +48,21 @@ export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
   const params = (raw.params as unknown[] | undefined | null) ?? [];
   if (params.length > MAX_PARAMS) throw new HttpError(413, "too_many_params", `At most ${MAX_PARAMS} parameters.`);
   const decisionId = typeof raw.decision_id === "string" && raw.decision_id.trim() ? raw.decision_id.trim() : null;
-  return { sql, params, decisionId };
+  if (raw.dry_run !== undefined && raw.dry_run !== null && typeof raw.dry_run !== "boolean") {
+    throw new HttpError(400, "invalid_dry_run", "\"dry_run\" must be a boolean.");
+  }
+  const dryRun = raw.dry_run === true;
+  if (dryRun && decisionId) {
+    throw new HttpError(400, "dry_run_decision_conflict", "dry_run cannot be combined with decision_id. Preview the write, or redeem the approval, not both.");
+  }
+  return { sql, params, decisionId, dryRun };
 }
 
 export type CheckResponse = {
   allowed: boolean;
   needs_approval: boolean;
   verdict: "allow" | "deny" | "needs_approval";
-  decision_id: string;
+  decision_id: string | null;
   code: string;
   reason: string;
   operation: string;
@@ -79,6 +88,8 @@ export type CheckResponse = {
     pushed?: boolean;
   };
   plan_summary?: { scan_type: string; index_used: string | null; estimated_rows: number | null; total_cost: number | null };
+  dry_run?: boolean;
+  changes_preview?: import("./preview.ts").ChangesPreview;
 };
 
 const APPROVAL_MESSAGES = {
@@ -89,6 +100,22 @@ const APPROVAL_MESSAGES = {
 
 function ruleIdsOf(result: Decision): string[] {
   return [...new Set(result.violations.map((violation) => violation.rule_id).filter((id): id is string => typeof id === "string"))].sort();
+}
+
+function retrieveMaskMap(ctx: CoreContext): Record<string, Record<string, MaskPreset>> {
+  const tables = new Set<string>();
+  for (const route of ctx.config.routes) {
+    for (const table of route.tables) tables.add(table.name);
+  }
+  const out: Record<string, Record<string, MaskPreset>> = {};
+  for (const table of tables) {
+    const masks = retrieveMasksFor(ctx.config.routes, table);
+    if (Object.keys(masks).length === 0) continue;
+    out[table.toLowerCase()] = masks;
+    const bare = table.split(".").pop();
+    if (bare) out[bare.toLowerCase()] = { ...(out[bare.toLowerCase()] ?? {}), ...masks };
+  }
+  return out;
 }
 
 function targetKeyOf(settings: DbSettings): string {
@@ -127,6 +154,7 @@ function denyRollback(result: Decision, code: string, reason: string): Decision 
 export async function checkSql(ctx: CoreContext, request: CheckRequest, call: GuardCallContext = {}): Promise<CheckResponse> {
   const started = Date.now();
   const decisionId = randomUUID();
+  const dryRun = request.dryRun === true;
   const rules = activeRules(ctx.config.guards);
   const target = ctx.target;
   const dialect = target ? dialectOf(target.settings.engine) : "postgres";
@@ -210,6 +238,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       actorId: call.actorId ?? null,
       tenantKey: tenant.tenantKey,
       targetKey: target ? targetKeyOf(target.settings) : undefined,
+      retrieveMasks: retrieveMaskMap(ctx),
     });
   } catch (error) {
     // Raw database text can carry data from any table the statement reads
@@ -259,7 +288,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         };
       }
     }
-  } else if (result.needsApproval) {
+  } else if (result.needsApproval && !dryRun) {
     const queued = ctx.approvals.create(decisionId, {
       statementHash: hashStatement(request.sql, request.params),
       rowCount: result.rowCount ?? 0,
@@ -274,6 +303,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       reason: result.reason,
       sql: request.sql,
       params: safeJson(request.params),
+      preview: result.changesPreview ?? null,
     });
     if (!queued) {
       result = denyRollback(result, "approval_queue_full", "Too many approvals are waiting for a person. Ask the operator to review them, then retry.");
@@ -282,7 +312,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     }
   }
 
-  if (claimed && result.allowed && !result.rollback) {
+  if (claimed && result.allowed && !result.rollback && !dryRun) {
     try {
       result = await captureRollbackIfNeeded({
         dialect,
@@ -317,7 +347,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
 
   const statementHash = hashStatement(request.sql, request.params);
   let rollbackMeta: CheckResponse["rollback"];
-  if (result.rollback?.status === "plan_disabled") {
+  if (dryRun) {
+    rollbackMeta = undefined;
+  } else if (result.rollback?.status === "plan_disabled") {
     rollbackMeta = { status: "plan_disabled" };
   } else if (result.rollback?.status === "ready" && result.allowed) {
     const prepared = result.rollback;
@@ -416,7 +448,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
   let executed = false;
   let affectedRowCount: number | undefined;
   let actualRowCount: number | undefined;
-  if (result.allowed && target && executeOnAllowFor(rules, dialect, result.operation, result.table)) {
+  if (!dryRun && result.allowed && target && executeOnAllowFor(rules, dialect, result.operation, result.table)) {
     const writeTarget = target;
     const outcome = await executeApprovedWrite(writeTarget, {
       sql: request.sql,
@@ -476,6 +508,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     sums: result.actionSums,
     executed,
     ...(affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),
+    ...(dryRun ? { dry_run: true } : {}),
+    ...previewTraceMeta(result.changesPreview),
   }, decisionId);
   traced = true;
   ctx.log.info("guard.decided", {
@@ -490,13 +524,13 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     allowed: result.allowed,
     needs_approval: result.needsApproval,
     verdict: result.needsApproval ? "needs_approval" : result.allowed ? "allow" : "deny",
-    decision_id: decisionId,
+    decision_id: dryRun && result.needsApproval ? null : decisionId,
     code: result.code,
     reason: result.reason,
     operation: result.operation,
     table: result.table,
     affected_rows: result.rowCount,
-    ...(result.allowed || result.code === "execution_row_count_mismatch" ? { expected_row_count: result.rowCount ?? 0 } : {}),
+    ...(result.allowed || result.needsApproval || result.code === "execution_row_count_mismatch" ? { expected_row_count: result.rowCount ?? 0 } : {}),
     ...(actualRowCount !== undefined ? { actual_row_count: actualRowCount } : {}),
     executed,
     ...(executed && affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),
@@ -507,6 +541,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     ...(approvalMeta && result.needsApproval ? { approval: approvalMeta } : {}),
     ...(result.cascadeTables?.length ? { cascade_tables: result.cascadeTables } : {}),
     ...(result.planSummary ? { plan_summary: result.planSummary } : {}),
+    ...(dryRun ? { dry_run: true } : {}),
+    ...(result.changesPreview ? { changes_preview: result.changesPreview } : {}),
   };
   } finally {
     // A reservation that never reached tracer.write would otherwise occupy the

@@ -36,6 +36,8 @@ claix init --introspect  draft routes, guards and rollback.yaml from the live ca
 claix serve             HTTP server (the CLI default; the image default is mcp)
 claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
+claix check --sql <statement> [--params <json>] [--dry-run] [--json]
+                          Guard preflight; --dry-run returns changes_preview with no write
 claix doctor [--json] [--strict]   audit the database role's real privileges against routes, guards and rollback
 claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
                           run declarative Retrieve and Guard policy tests
@@ -89,7 +91,7 @@ A `needs_approval` verdict opens a pending approval (at most 500 pending; then `
 | Action | HTTP (operator key) | CLI on the host |
 | --- | --- | --- |
 | List | `GET /approvals?status=pending` | `claix approvals list` |
-| Review the SQL, rows and rules | `GET /approvals/:id` | `claix approvals show <id>` |
+| Review the SQL, rows, `changes_preview` and rules | `GET /approvals/:id` | `claix approvals show <id>` |
 | Approve | `POST /approvals/:id/approve` `{ "note"? }`, optional header `x-claix-approver` | `claix approvals approve <id>` |
 | Reject | `POST /approvals/:id/reject` | `claix approvals reject <id>` |
 
@@ -99,7 +101,7 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 | --- | --- | --- |
 | `GET` | `/health` | No key |
 | `GET` | `/status` | Either key. What is configured. No secrets. |
-| `POST` | `/check-sql` | Agent key. `{ sql, params?, decision_id? }`. Returns `executed`. Headers `x-claix-tenant-vars`, `x-claix-actor-id`. |
+| `POST` | `/check-sql` | Agent key. `{ sql, params?, decision_id?, dry_run? }`. Returns `executed`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-actor-id`. |
 | `POST` | `/retrieve/<agent>` | Agent key. A route, questions, or both |
 | `POST` | `/mcp` | Agent key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. |
 | `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Operator key |

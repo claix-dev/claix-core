@@ -1,6 +1,6 @@
 # Operator CLI
 
-These four commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI.
+These commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI.
 
 | Command | What it does |
 | --- | --- |
@@ -8,6 +8,7 @@ These four commands sit on top of Guard, Rollback and Retrieve. They call no mod
 | [`claix init --introspect`](#claix-init---introspect) | Reads the live catalog and drafts fail-closed routes, guards and `rollback.yaml`. |
 | [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
 | [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
+| `claix check --sql <statement> [--params <json>] [--dry-run] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. |
 
 A typical first hour:
 
@@ -98,7 +99,7 @@ claix doctor [--json] [--strict]
 
 Findings are grouped as connection, hygiene, retrieve, guard and rollback:
 
-- **Errors** break at runtime: a missing table or column, missing `SELECT` for a route or a Guard preflight, missing `INSERT` / `UPDATE` / `DELETE` for `execute_on_allow`, a missing PostgreSQL sequence `USAGE`, a rollback table without a primary key, missing inverse privileges for `allow_apply`, SQL Server `ALTER` for `IDENTITY_INSERT`, a read-only server while writes are enabled, and an unwritable SQLite file or directory.
+- **Errors** break at runtime: a missing table or column, missing `SELECT` for a route, a Guard preflight or a rollback invariant sibling table, missing `INSERT` / `UPDATE` / `DELETE` for `execute_on_allow`, a missing PostgreSQL sequence `USAGE`, a rollback table without a primary key, missing inverse privileges for `allow_apply`, SQL Server `ALTER` for `IDENTITY_INSERT`, a read-only server while writes are enabled, and an unwritable SQLite file or directory.
 - An `UPDATE` guard with `execute_on_allow: true` accepts table-level `UPDATE` or column-level `UPDATE` on the write columns the rules name (`written` and `new.col`). Predicate-only columns need `SELECT`. If those write columns already have `UPDATE`, doctor reports `0` errors and an info `column_scoped_update_privilege`. Remediation then suggests `GRANT UPDATE (col, ...)`.
 - **Warnings** are excess privilege: superuser or admin roles, RLS bypass, DDL rights, write grants no policy needs, and `SELECT` on sensitive-looking tables outside every route and guard.
 - **Info**: row-level security on a target table, a read-only server in check-only mode, column-level `UPDATE`, and a broad table-level `UPDATE` when the rules only name a few write columns.
@@ -161,3 +162,11 @@ claix test
 claix test claix/tests/orders.test.yaml --bail
 claix test --database-url "$DATABASE_URL" --json
 ```
+
+## `claix check`
+
+```text
+claix check --sql <statement> [--params <json>] [--dry-run] [--json]
+```
+
+Same Guard path as `POST /check-sql`. `--dry-run` returns the verdict and `changes_preview` without writing, capturing rollback, consuming `recent_actions`, or opening an approval.

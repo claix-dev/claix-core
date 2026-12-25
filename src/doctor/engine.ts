@@ -224,6 +224,30 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
       continue;
     }
     const known = new Set(facts.columns.map((column) => column.name.toLowerCase()));
+    // MySQL TRIGGER (and similar catalog rights) can list a table while hiding its
+    // columns. An existing table with no visible columns is treated as unreadable.
+    if (!sqlite && facts.columns.length === 0) {
+      const lines = [grantSql(who, "SELECT", need.schema, need.table, [])];
+      if (need.invariantGuards.size) {
+        add({
+          code: "missing_rollback_invariant_select",
+          severity: "error",
+          category: "rollback",
+          target,
+          message: `Guard ${[...need.invariantGuards].join(", ")} runs a READ ONLY rollback invariant on ${label}, but the role cannot SELECT it.`,
+          remediation_sql: grant(lines),
+        });
+        continue;
+      }
+      if (need.retrieve.size) {
+        add({ code: "missing_retrieve_select", severity: "error", category: "retrieve", target, message: `Route ${[...need.retrieve].join(", ")} reads ${label}, but the role cannot SELECT it.`, remediation_sql: grant(lines) });
+      } else if (need.guards.size) {
+        add({ code: "missing_guard_preflight_select", severity: "error", category: "guard", target, message: `Guard ${[...need.guards].join(", ")} reads the current rows of ${label} in a READ ONLY preflight, but the role cannot SELECT it.`, remediation_sql: grant(lines) });
+      } else {
+        add({ code: "missing_target_table", severity: "error", category: "guard", target, message: `Table ${label} (${policies}) does not exist or the role cannot see it.` });
+      }
+      continue;
+    }
     const missingColumns = [...need.readColumns].filter((column) => !known.has(column));
     if (missingColumns.length) {
       add({ code: "missing_target_column", severity: "error", category: need.retrieve.size ? "retrieve" : "guard", target, message: `Table ${label} has no column ${missingColumns.join(", ")} (${policies}).` });

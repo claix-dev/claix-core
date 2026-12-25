@@ -22,6 +22,7 @@ import type { CompiledScope } from "../retrieve/scope-rewrite.ts";
 import type { ActionReservation, ActionScope, ActionWindowStore } from "./action-window.ts";
 import { inspectPlanGuard } from "./plan/inspect.ts";
 import { mergePlanGuards, planGuardActive } from "./plan/types.ts";
+import { buildChangesPreview, mergePreview } from "./preview.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -45,6 +46,7 @@ export type StoredRule = {
   rollbackInvariants?: import("./rollback/invariants.ts").RollbackInvariant[];
   rollbackAllowTriggers?: boolean;
   rollbackAllowCascade?: boolean;
+  preview?: import("./preview.ts").PreviewConfig;
 };
 
 export type Violation = {
@@ -75,6 +77,7 @@ export type Decision = {
   /** recent_actions counts observed by the first check, reused by the write recheck. */
   recentCounts?: Record<string, number>;
   planSummary?: import("./plan/types.ts").PlanSummary | null;
+  changesPreview?: import("./preview.ts").ChangesPreview | null;
 };
 
 export type CheckInput = {
@@ -111,6 +114,8 @@ export type CheckInput = {
   targetKey?: string;
   /** Compiled tenant scope from x-claix-tenant-conf / x-claix-tenant-vars. Null means no tenant filter. */
   tenant?: CompiledScope | null;
+  /** Retrieve masks keyed by table, applied to changes_preview. */
+  retrieveMasks?: Record<string, Record<string, import("../retrieve/mask.ts").MaskPreset>>;
 };
 
 const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
@@ -1092,7 +1097,8 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     }
     if (approvals.length > 0) {
       const approvalRuleIds = [...new Set(approvals.flatMap((item) => item.rule_id === null ? [] : [item.rule_id]))];
-      return decision(false, "needs_approval", approvals[0].message, { ...checked, needsApproval: true, violations: approvals, approvalRuleIds });
+      const pending = decision(false, "needs_approval", approvals[0].message, { ...checked, needsApproval: true, violations: approvals, approvalRuleIds });
+      return await attachPreview(input, pending, session, liveTarget, analysis, covering, rows);
     }
     const allowed = decision(
       true,
@@ -1101,8 +1107,47 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       checked,
     );
     const rollbackRules = [...active, ...upsertRollback.filter(applies)].filter((rule) => rule.rollbackMaxRows !== undefined);
-    return await attachRollback(input, allowed, rollbackRules, analysis, session, liveTarget);
+    const captured = await attachRollback(input, allowed, rollbackRules, analysis, session, liveTarget);
+    return await attachPreview(input, captured, session, liveTarget, analysis, covering, rows);
   });
+}
+
+async function attachPreview(
+  input: CheckInput,
+  result: Decision,
+  session: Session,
+  live: LiveTable,
+  analysis: Dml,
+  covering: StoredRule[],
+  rows: RowSet,
+): Promise<Decision> {
+  if (!result.allowed && !result.needsApproval) return result;
+  if (result.operation !== "insert" && result.operation !== "update" && result.operation !== "delete") return result;
+  const config = mergePreview(covering.map((rule) => rule.preview));
+  if (!config.enabled) return result;
+  const tableKey = `${live.schema}.${live.name}`.toLowerCase();
+  const retrieveMasks = input.retrieveMasks?.[tableKey]
+    ?? input.retrieveMasks?.[live.name.toLowerCase()]
+    ?? {};
+  try {
+    const preview = await buildChangesPreview({
+      session,
+      dialect: input.dialect,
+      live,
+      table: result.table ?? `${live.schema}.${live.name}`,
+      operation: result.operation,
+      plan: analysis.plan,
+      params: input.params,
+      written: writtenOf(input.dialect, analysis.plan),
+      totalRows: result.rowCount ?? 0,
+      config,
+      retrieveMasks,
+      rows,
+    });
+    return preview ? { ...result, changesPreview: preview } : result;
+  } catch {
+    return result;
+  }
 }
 
 function requireRollbackArtifact(input: CheckInput, matching: StoredRule[], result: Decision): Decision {

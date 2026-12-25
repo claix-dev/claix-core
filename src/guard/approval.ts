@@ -40,6 +40,7 @@ export type ApprovalSnapshot = {
   /** What the approver reviews. Truncated; parameters are JSON. */
   sql: string;
   params: string;
+  preview?: import("./preview.ts").ChangesPreview | null;
 };
 
 export type ApprovalRecord = ApprovalSnapshot & {
@@ -62,6 +63,7 @@ export type ApprovalView = {
   actor: string | null;
   sql: string;
   params: string;
+  changes_preview?: import("./preview.ts").ChangesPreview;
   created_at: string;
   expires_at: string;
   decided_by: string | null;
@@ -116,9 +118,14 @@ export class ApprovalStore {
       decided_by TEXT,
       decided_at INTEGER,
       note TEXT,
-      redeemed_at INTEGER
+      redeemed_at INTEGER,
+      preview_json TEXT
     )`);
     db.exec("CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, created_at)");
+    const columns = db.prepare("PRAGMA table_info(approvals)").all() as { name: string }[];
+    if (!columns.some((column) => column.name === "preview_json")) {
+      db.exec("ALTER TABLE approvals ADD COLUMN preview_json TEXT");
+    }
     this.db = db;
     this.persistent = persistent;
   }
@@ -137,8 +144,8 @@ export class ApprovalStore {
     const pending = Number((this.db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'").get() as Row).n ?? 0);
     if (pending >= MAX_PENDING_APPROVALS) return false;
     this.db.prepare(`INSERT INTO approvals
-      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text)
-      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json)
+      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       id,
       snapshot.statementHash,
       snapshot.rowCount,
@@ -153,6 +160,7 @@ export class ApprovalStore {
       snapshot.reason.slice(0, 500),
       snapshot.sql.slice(0, STATEMENT_KEEP),
       snapshot.params.slice(0, STATEMENT_KEEP),
+      snapshot.preview ? JSON.stringify(snapshot.preview).slice(0, 32_000) : null,
     );
     return true;
   }
@@ -213,6 +221,17 @@ export class ApprovalStore {
   }
 }
 
+function parsePreview(raw: unknown): ApprovalRecord["preview"] {
+  if (raw == null || raw === "") return null;
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.rows)) return parsed;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function toRecord(row: Row): ApprovalRecord {
   let ruleIds: string[] = [];
   try {
@@ -237,6 +256,7 @@ function toRecord(row: Row): ApprovalRecord {
     reason: String(row.reason),
     sql: String(row.sql_text),
     params: String(row.params_text),
+    preview: parsePreview(row.preview_json),
     decidedBy: row.decided_by === null || row.decided_by === undefined ? null : String(row.decided_by),
     decidedAt: row.decided_at === null || row.decided_at === undefined ? null : Number(row.decided_at),
     note: row.note === null || row.note === undefined ? null : String(row.note),
@@ -257,6 +277,7 @@ export function approvalView(record: ApprovalRecord): ApprovalView {
     actor: record.actorId,
     sql: record.sql,
     params: record.params,
+    ...(record.preview ? { changes_preview: record.preview } : {}),
     created_at: new Date(record.createdAt).toISOString(),
     expires_at: new Date(record.createdAt + TTL_MS).toISOString(),
     decided_by: record.decidedBy,

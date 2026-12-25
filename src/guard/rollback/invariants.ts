@@ -19,7 +19,17 @@ const PLACEHOLDER = /:([A-Za-z_][A-Za-z0-9_]*)/g;
 const BLOCKED = /\b(insert|update|delete|merge|drop|alter|create|truncate|grant|revoke|copy|call|do|execute|exec|into|outfile|dumpfile|load_file|sleep|pg_sleep|benchmark|waitfor|get_lock|release_lock)\b/i;
 const LOCKING = /\bfor\s+(?:no\s+key\s+)?update\b|\bfor\s+(?:key\s+)?share\b|\block\s+in\s+share\s+mode\b|\b(?:updlock|xlock|holdlock|tablockx)\b|\bwith\s*\(\s*(?:updlock|xlock|holdlock|tablockx)\b/i;
 
-/** Walk SQL so quoted literals and identifiers are not treated as syntax. */
+/** End index after a Postgres dollar quote, or null when `$` is not a dollar quote. */
+function skipDollarQuote(sql: string, start: number): number | null {
+  if (sql[start] !== "$") return null;
+  const open = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(start));
+  if (!open) return null;
+  const tag = open[0];
+  const close = sql.indexOf(tag, start + tag.length);
+  return close < 0 ? sql.length : close + tag.length;
+}
+
+/** Walk SQL so quoted literals, identifiers and dollar quotes are not treated as syntax. */
 function unquotedChunks(sql: string): string[] {
   const chunks: string[] = [];
   let i = 0;
@@ -41,9 +51,18 @@ function unquotedChunks(sql: string): string[] {
       }
       continue;
     }
+    const dollar = skipDollarQuote(sql, i);
+    if (dollar !== null) {
+      i = dollar;
+      continue;
+    }
     const start = i;
-    while (i < sql.length && sql[i] !== "'" && sql[i] !== '"') i += 1;
-    chunks.push(sql.slice(start, i));
+    while (i < sql.length && sql[i] !== "'" && sql[i] !== '"' && sql[i] !== "$") i += 1;
+    if (i < sql.length && sql[i] === "$" && skipDollarQuote(sql, i) === null) {
+      i += 1;
+      while (i < sql.length && sql[i] !== "'" && sql[i] !== '"' && sql[i] !== "$") i += 1;
+    }
+    if (i > start) chunks.push(sql.slice(start, i));
   }
   return chunks;
 }
@@ -87,10 +106,11 @@ export function invariantSqlIssue(sql: string): string | null {
   if (/--|\/\*|\*\/|#/.test(sql)) return "sql must not contain comments.";
   const head = sql.replace(/^\(+/, "").trim();
   if (!/^select\b/i.test(head) && !/^with\b/i.test(head)) return "sql must be a single SELECT.";
-  if (BLOCKED.test(sql)) return "sql must be a read-only SELECT without writes, INTO, locks or sleep.";
-  if (LOCKING.test(sql)) return "sql must not lock rows.";
-  if (/\bwith\b/i.test(sql) && /\b(insert|update|delete)\b/i.test(sql)) return "sql must not use a writable CTE.";
-  if (/\$\d+|\?|@p\d+/i.test(sql)) return "sql must use named placeholders (:pk, :pk_<col>, :tenant_id), not positional parameters.";
+  const syntax = unquotedChunks(sql).join(" ");
+  if (BLOCKED.test(syntax)) return "sql must be a read-only SELECT without writes, INTO, locks or sleep.";
+  if (LOCKING.test(syntax)) return "sql must not lock rows.";
+  if (/\bwith\b/i.test(syntax) && /\b(insert|update|delete)\b/i.test(syntax)) return "sql must not use a writable CTE.";
+  if (/\$\d+|\?|@p\d+/i.test(syntax)) return "sql must use named placeholders (:pk, :pk_<col>, :tenant_id), not positional parameters.";
   const names = placeholderNames(sql).map((name) => name.toLowerCase());
   for (const name of names) {
     if (name === "pk" || name === "tenant_id" || name.startsWith("pk_")) continue;
@@ -161,7 +181,7 @@ function pkValue(plan: RollbackVerifyPlan, row: RollbackProbeRow, column: string
   return decodePkPart(plan, row, index);
 }
 
-function bindSql(dialect: Dialect, sql: string, values: unknown[]): { sql: string; params: unknown[] } {
+export function bindInvariantSql(dialect: Dialect, sql: string, values: unknown[]): { sql: string; params: unknown[] } {
   let index = 0;
   const params: unknown[] = [];
   const next = () => {
@@ -193,8 +213,18 @@ function bindSql(dialect: Dialect, sql: string, values: unknown[]): { sql: strin
       i = j;
       continue;
     }
+    const dollar = skipDollarQuote(sql, i);
+    if (dollar !== null) {
+      bound += sql.slice(i, dollar);
+      i = dollar;
+      continue;
+    }
     const start = i;
-    while (i < sql.length && sql[i] !== "'" && sql[i] !== '"') i += 1;
+    while (i < sql.length && sql[i] !== "'" && sql[i] !== '"' && sql[i] !== "$") i += 1;
+    if (i < sql.length && sql[i] === "$" && skipDollarQuote(sql, i) === null) {
+      i += 1;
+      while (i < sql.length && sql[i] !== "'" && sql[i] !== '"' && sql[i] !== "$") i += 1;
+    }
     bound += sql.slice(start, i).replace(PLACEHOLDER, () => next());
   }
   return { sql: bound, params };
@@ -254,7 +284,7 @@ export async function probeInvariants(input: {
         }
         values.push(bindValue(pkValue(input.plan, row, folded.slice(3))));
       }
-      const bound = bindSql(input.plan.dialect as Dialect, invariant.sql, values);
+      const bound = bindInvariantSql(input.plan.dialect as Dialect, invariant.sql, values);
       let rows: Record<string, unknown>[];
       try {
         rows = await read(wrapLimit(input.plan.dialect as Dialect, bound.sql), bound.params);

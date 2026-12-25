@@ -83,7 +83,7 @@ test("M17: the guard tool is valid for OpenAI-style clients and there is no appl
   const { ctx } = testApp();
   const listed = await handleMcpMessage(ctx, { jsonrpc: "2.0", id: 1, method: "tools/list" });
   const tools = (listed!.result as { tools: { name: string; inputSchema: any }[] }).tools;
-  assert.deepEqual(tools.map((tool) => tool.name), ["claix_retrieve_ask", "claix_guard_check"], "H1: the agent cannot apply rollbacks over MCP");
+  assert.deepEqual(tools.map((tool) => tool.name), ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write"], "H1: the agent cannot apply rollbacks over MCP");
   const guard = tools.find((tool) => tool.name === "claix_guard_check")!;
   assert.deepEqual(guard.inputSchema.properties.params.items, {}, "an array schema needs items");
   const retrieve = tools.find((tool) => tool.name === "claix_retrieve_ask")!;

@@ -229,6 +229,53 @@ function fakeSqlite(): DoctorQuery {
   };
 }
 
+/** MySQL catalog where TRIGGER lists `refunds` but SELECT is missing, so columns stay hidden. */
+function fakeMysqlHiddenRefunds(): DoctorQuery {
+  return async (sql, params = []) => {
+    const text = sql.trim().toLowerCase();
+    const table = String(params[1] ?? "");
+    if (text.includes("version()")) return { rows: [{ v: "8.4.0" }] };
+    if (text.includes("current_user()")) return { rows: [{ u: "claix_agent@%", d: "shop" }] };
+    if (text === "show grants") {
+      return { rows: [
+        { "Grants for claix_agent@%": "GRANT PROCESS, TRIGGER ON *.* TO `claix_agent`@`%`" },
+        { "Grants for claix_agent@%": "GRANT SELECT ON `shop`.`orders` TO `claix_agent`@`%`" },
+      ] };
+    }
+    if (text.includes("current_role()")) return { rows: [{ r: "NONE" }] };
+    if (text.includes("super_read_only") || text.includes("read_only")) return { rows: [{ Variable_name: "read_only", Value: "OFF" }] };
+    if (text.includes("lower_case_table_names")) return { rows: [{ Variable_name: "lower_case_table_names", Value: "0" }] };
+    if (text.includes("information_schema.tables") && text.includes("table_name")) {
+      return { rows: table === "orders" || table === "refunds" ? [{ table_type: "BASE TABLE" }] : [] };
+    }
+    if (text.includes("information_schema.columns")) {
+      if (table === "orders") return { rows: [{ column_name: "id", extra: "", column_default: null }, { column_name: "status", extra: "", column_default: null }] };
+      return { rows: [] };
+    }
+    if (text.includes("key_column_usage") && text.includes("primary")) {
+      return { rows: table === "orders" ? [{ column_name: "id" }] : [] };
+    }
+    return { rows: [] };
+  };
+}
+
+test("MySQL doctor treats a visible table with hidden columns as missing SELECT", async () => {
+  const report = await runDoctor({
+    dialect: "mysql",
+    query: fakeMysqlHiddenRefunds(),
+    defaultSchema: "shop",
+    policies: {
+      retrieveRoutes: [],
+      guards: [{
+        id: "g", operation: "update", tables: ["shop.orders"], columns: [], reads: [], writtenColumns: [],
+        executeOnAllow: false, rollback: true, invariantTables: ["refunds"],
+      }],
+      rollback: { allowApply: false },
+    },
+  });
+  assert.ok(report.findings.some((finding) => finding.code === "missing_rollback_invariant_select"), JSON.stringify(report.findings));
+});
+
 test("engine reports a missing column, a missing table and a rollback table without a primary key", async () => {
   const report = await runDoctor({
     dialect: "sqlite",

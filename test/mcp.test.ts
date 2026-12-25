@@ -29,7 +29,7 @@ test("mcp: initialize negotiates a protocol version and names the server", async
 test("mcp: tools/list exposes both tools with agents and their fixed routes", async () => {
   const { body } = await rpc({ jsonrpc: "2.0", id: "a", method: "tools/list" });
   const names = body.result.tools.map((tool: any) => tool.name);
-  assert.deepEqual(names, ["claix_retrieve_ask", "claix_guard_check"]);
+  assert.deepEqual(names, ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write"]);
   for (const name of names) assert.match(name, /^[a-zA-Z0-9_-]{1,64}$/, "valid for every model provider");
   const retrieve = body.result.tools[0];
   assert.deepEqual(retrieve.inputSchema.properties.agent.enum.sort(), ["acme-portal", "shop"]);
@@ -71,7 +71,7 @@ test("mcp: a cold start with no database and no config still lists tools", async
   assert.equal(code, 0);
   const lines = out.trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(lines[0].result.serverInfo.name, "claix-core");
-  assert.deepEqual(lines[1].result.tools.map((tool: { name: string }) => tool.name), ["claix_retrieve_ask", "claix_guard_check"]);
+  assert.deepEqual(lines[1].result.tools.map((tool: { name: string }) => tool.name), ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write"]);
   assert.equal(lines[2].result.isError, false);
   assert.equal(lines[2].result.structuredContent.allowed, false);
   assert.equal(lines[3].result.isError, true);
@@ -95,7 +95,7 @@ test("mcp: `claix mcp` speaks the same protocol over stdio and keeps stdout clea
   const lines = out.trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(lines.map((line) => line.id), [1, null, 2], "every stdout line is a JSON-RPC response");
   assert.equal(lines[1].error.code, -32700);
-  assert.equal(lines[2].result.tools.length, 2);
+  assert.equal(lines[2].result.tools.length, 3);
 });
 
 test("mcp: notifications get 202, batches are answered, GET is refused, the key is required", async () => {

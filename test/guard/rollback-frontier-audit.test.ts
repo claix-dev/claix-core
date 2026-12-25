@@ -337,6 +337,9 @@ test("validate rejects lock clauses in invariant SQL", () => {
     "SELECT 1 FROM refunds WHERE order_id = :pk LOCK IN SHARE MODE",
     "SELECT 1 FROM refunds WITH (UPDLOCK) WHERE order_id = :pk",
     "SELECT 1 FROM refunds WITH (XLOCK) WHERE order_id = :pk",
+    "SELECT 1 FROM refunds WHERE order_id = :pk FOR KEY SHARE",
+    "SELECT 1 FROM refunds WITH (HOLDLOCK) WHERE order_id = :pk",
+    "SELECT 1 FROM refunds WITH (TABLOCKX) WHERE order_id = :pk",
   ]) {
     assert.match(invariantSqlIssue(sql) ?? "", /lock/, sql);
   }
