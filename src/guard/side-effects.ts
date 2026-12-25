@@ -1,13 +1,9 @@
 // Catalog look-ups for inbound FK actions, user triggers, rewrite rules and unique
-// keys. Side effects are cached briefly per database target so a burst of checks
-// on the same table does not re-read the catalog every time. Without a target key
-// nothing is cached: two databases can share a dialect, a schema and a table name.
+// keys. Structural FK/trigger metadata is stored on the CatalogCache table entry
+// (15 s by default) so a burst of Guard checks does not re-read the catalog.
 import type { LiveTable, Dialect } from "./types.ts";
 import type { Session, SideEffects } from "./session.ts";
 import type { UniqueKey } from "./mysql.ts";
-
-const TTL_MS = 0;
-const cache = new Map<string, { at: number; value: SideEffects }>();
 
 const RISKY = new Set(["cascade", "set_null", "set_default", "c", "n", "d", "CASCADE", "SET NULL", "SET DEFAULT"]);
 
@@ -27,59 +23,21 @@ export function triggerEventsOf(effects: SideEffects): { name: string; events: s
   }));
 }
 
-/** PostgreSQL rewrite rules (CREATE RULE ... DO ALSO / INSTEAD) run extra statements like triggers do. */
-async function pgRules(session: Session, schema: string, table: string): Promise<{ name: string; events: string[] }[]> {
-  const read = session.rollbackRead?.bind(session) ?? session.planRead?.bind(session);
-  const rows = read
-    ? await read(
-      `select r.rulename as name, r.ev_type as ev
-       from pg_catalog.pg_rewrite r
-       join pg_catalog.pg_class c on c.oid = r.ev_class
-       join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-       where n.nspname = $1 and c.relname = $2 and r.rulename <> '_RETURN'
-       order by r.rulename`,
-      [schema, table],
-    )
-    : [];
-  const eventOf = (code: unknown) => {
-    const value = String(code ?? "");
-    return value === "2" ? "update" : value === "3" ? "insert" : value === "4" ? "delete" : "";
-  };
-  return rows.map((row) => {
-    const event = eventOf(row.ev);
-    return { name: `rule ${String(row.name)}`, events: event ? [event] : ["insert", "update", "delete"] };
-  });
-}
-
 export async function readSideEffects(
   session: Session,
-  dialect: Dialect,
+  _dialect: Dialect,
   schema: string,
   table: string,
-  targetKey?: string | null,
+  _targetKey?: string | null,
 ): Promise<SideEffects> {
-  const key = targetKey ? `${targetKey}\u0000${dialect}:${schema}.${table}` : null;
-  const hit = key ? cache.get(key) : undefined;
-  if (key && hit && Date.now() - hit.at < TTL_MS) return hit.value;
   if (!session.sideEffects) {
     return { cascade: [], triggers: [] };
   }
-  const read = await session.sideEffects(schema, table);
-  const rules = dialect === "postgres" ? await pgRules(session, schema, table) : [];
-  const value = dialect === "postgres"
-    ? {
-      ...read,
-      triggers: [...read.triggers, ...rules.map((rule) => rule.name)],
-      triggerEvents: [...(read.triggerEvents ?? []), ...rules],
-    }
-    : read;
-  if (key) cache.set(key, { at: Date.now(), value });
-  return value;
+  return await session.sideEffects(schema, table);
 }
 
-export function clearSideEffectCache() {
-  cache.clear();
-}
+/** Kept so existing tests can reset process state; CatalogCache is the live store. */
+export function clearSideEffectCache() {}
 
 /** Unique keys a conflict can hit. `opaque` names why Guard cannot model them all (expression or prefix keys). */
 export type UniqueKeys = { keys: UniqueKey[]; opaque: string | null };

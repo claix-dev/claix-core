@@ -125,6 +125,15 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
          where n.nspname = $1 and c.relname = $2 and not t.tgisinternal and t.tgenabled <> 'D'`,
         [schema, table],
       );
+      const rules = await query(
+        `select r.rulename as name, r.ev_type as ev
+         from pg_catalog.pg_rewrite r
+         join pg_catalog.pg_class c on c.oid = r.ev_class
+         join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+         where n.nspname = $1 and c.relname = $2 and r.rulename <> '_RETURN'
+         order by r.rulename`,
+        [schema, table],
+      );
       const action = (code: unknown) => {
         const value = String(code ?? "");
         return value === "c" ? "cascade" : value === "n" ? "set_null" : value === "d" ? "set_default" : value === "r" ? "restrict" : "no_action";
@@ -152,10 +161,21 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
         if (bits & 16) events.push("update");
         return events;
       };
+      const ruleEvents = (code: unknown) => {
+        const value = String(code ?? "");
+        return value === "2" ? "update" : value === "3" ? "insert" : value === "4" ? "delete" : "";
+      };
+      const rewrite = rules.map((row) => {
+        const event = ruleEvents(row.ev);
+        return { name: `rule ${String(row.name)}`, events: event ? [event] : ["insert", "update", "delete"] };
+      });
       return {
         cascade: [...grouped.values()],
-        triggers: triggers.map((row) => String(row.name)),
-        triggerEvents: triggers.map((row) => ({ name: String(row.name), events: eventsOf(row.typ) })),
+        triggers: [...triggers.map((row) => String(row.name)), ...rewrite.map((rule) => rule.name)],
+        triggerEvents: [
+          ...triggers.map((row) => ({ name: String(row.name), events: eventsOf(row.typ) })),
+          ...rewrite,
+        ],
       };
     },
   };

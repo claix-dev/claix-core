@@ -17,7 +17,7 @@ After a warmup it times each operation with `process.hrtime.bigint()` and report
 | Claix Guard deny | Same preflight; the statement would touch every pending row of the tenant and is denied by `row_count` |
 | Claix Guard execute + rollback | `execute_on_allow` write (artifact persisted before `BEGIN`) plus `rollback apply` (`READ ONLY` drift probe and CAS revert) |
 
-Catalog cache stores table metadata only. Live row reads still hit the database on every call.
+Catalog cache stores table metadata plus inbound FK, trigger and rewrite-rule side effects. Live row reads still hit the database on every call.
 
 Claix Retrieve, Guard and Rollback are timed with a live connection pool, the same condition as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client. One-shot CLI commands still open and close a connection per call.
 

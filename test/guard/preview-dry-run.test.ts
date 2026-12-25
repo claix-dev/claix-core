@@ -215,6 +215,200 @@ ${ALLOW}
   }
 });
 
+test("UPDATE after applies the same PII masks, secret redaction and amount expressions", async () => {
+  const file = sqliteFile(`
+    create table items (
+      id integer primary key,
+      customer_email text not null,
+      api_key text not null,
+      amount integer not null
+    );
+    insert into items values (2, 'old@acme.com', 'old-secret', 40);
+  `);
+  const cfg = guardDir({
+    "routes/items.yaml": `
+kind: open
+tables:
+  - name: items
+    columns: [id, customer_email, api_key, amount]
+    masks:
+      customer_email: email
+`,
+    "guards/items-update.yaml": `
+operation: update
+rules:
+  - title: Update item
+    applies_to: items
+    effect: allow
+${ALLOW}
+`,
+  });
+  const { call, close } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  try {
+    const res = await call("POST", "/check-sql", {
+      sql: "update items set customer_email = 'a@acme.com', api_key = 'live-secret', amount = amount + 10 where id = 2",
+    });
+    assert.equal(res.body.allowed, true, JSON.stringify(res.body));
+    const row = res.body.changes_preview.rows[0];
+    assert.deepEqual(row.changed_columns.sort(), ["amount", "api_key", "customer_email"]);
+    assert.equal(row.before.customer_email, "o***@acme.com");
+    assert.equal(row.after.customer_email, "a***@acme.com");
+    assert.equal(row.before.api_key, "[REDACTED]");
+    assert.equal(row.after.api_key, "[REDACTED]");
+    assert.equal(Number(row.before.amount), 40);
+    assert.equal(Number(row.after.amount), 50);
+    assert.equal(JSON.stringify(res.body.changes_preview).includes("a@acme.com"), false);
+    assert.equal(JSON.stringify(res.body.changes_preview).includes("live-secret"), false);
+    assert.equal(JSON.stringify(res.body.changes_preview).includes("old-secret"), false);
+  } finally {
+    await close();
+  }
+});
+
+test("INSERT after masks proposed PII and redacts secrets from VALUES", async () => {
+  const file = sqliteFile(`
+    create table items (
+      id integer primary key,
+      customer_email text not null,
+      api_key text not null,
+      amount integer not null
+    );
+  `);
+  const cfg = guardDir({
+    "routes/items.yaml": `
+kind: open
+tables:
+  - name: items
+    columns: [id, customer_email, api_key, amount]
+    masks:
+      customer_email: email
+`,
+    "guards/items-insert.yaml": `
+operation: insert
+rules:
+  - title: Insert item
+    applies_to: items
+    effect: allow
+${ALLOW}
+`,
+  });
+  const { call, close } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  try {
+    const res = await call("POST", "/check-sql", {
+      sql: "insert into items (id, customer_email, api_key, amount) values (3, 'a@acme.com', 'live-secret', 50)",
+    });
+    assert.equal(res.body.allowed, true, JSON.stringify(res.body));
+    const row = res.body.changes_preview.rows[0];
+    assert.equal(row.before, null);
+    assert.equal(row.after.customer_email, "a***@acme.com");
+    assert.equal(row.after.api_key, "[REDACTED]");
+    assert.equal(Number(row.after.amount), 50);
+    assert.equal(JSON.stringify(res.body.changes_preview).includes("a@acme.com"), false);
+    assert.equal(JSON.stringify(res.body.changes_preview).includes("live-secret"), false);
+  } finally {
+    await close();
+  }
+});
+
+test("approvals persist only the already redacted changes_preview", async () => {
+  const file = sqliteFile(`
+    create table items (
+      id integer primary key,
+      customer_email text not null,
+      api_key text not null,
+      amount integer not null
+    );
+    insert into items values (2, 'old@acme.com', 'old-secret', 40);
+  `);
+  const cfg = guardDir({
+    "routes/items.yaml": `
+kind: open
+tables:
+  - name: items
+    columns: [id, customer_email, api_key, amount]
+    masks:
+      customer_email: email
+`,
+    "guards/items-update.yaml": `
+operation: update
+rules:
+  - title: Update needs a person
+    applies_to: items
+    effect: allow
+${ALLOW}
+    needs_approval_when: { op: lit, type: boolean, value: true }
+    needs_approval_message: a person must approve
+`,
+  });
+  const { call, callAdmin, dataDir, close } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  try {
+    const res = await call("POST", "/check-sql", {
+      sql: "update items set customer_email = 'a@acme.com', api_key = 'live-secret', amount = amount + 10 where id = 2",
+    });
+    assert.equal(res.body.needs_approval, true, JSON.stringify(res.body));
+    const shown = await callAdmin("GET", `/approvals/${res.body.decision_id}`);
+    const preview = shown.body.approval.changes_preview;
+    assert.equal(preview.rows[0].after.customer_email, "a***@acme.com");
+    assert.equal(preview.rows[0].after.api_key, "[REDACTED]");
+    assert.equal(Number(preview.rows[0].after.amount), 50);
+    const db = new DatabaseSync(path.join(dataDir, "approvals.sqlite"), { readOnly: true });
+    const stored = db.prepare("select preview_json from approvals where id = ?").get(res.body.decision_id) as { preview_json: string };
+    db.close();
+    assert.equal(stored.preview_json.includes("a@acme.com"), false);
+    assert.equal(stored.preview_json.includes("old@acme.com"), false);
+    assert.equal(stored.preview_json.includes("live-secret"), false);
+    assert.equal(stored.preview_json.includes("old-secret"), false);
+    assert.equal(stored.preview_json.includes("a***@acme.com"), true);
+    assert.equal(stored.preview_json.includes("[REDACTED]"), true);
+  } finally {
+    await close();
+  }
+});
+
+test("write recheck skips rebuilding changes_preview", async () => {
+  const file = sqliteFile("create table items (id integer primary key, qty integer not null); insert into items values (2, 20);");
+  const { check } = await import("../../src/guard/check.ts");
+  const { withGuardSession } = await import("../../src/guard/session.ts");
+  const target = { settings: { engine: "sqlite" as const, path: file, database: "app", schema: "main" }, policy: { allowPrivate: true, allowMetadata: false } };
+  const rule = {
+    guardId: "g",
+    guardName: "g",
+    revision: 1,
+    operation: "update" as const,
+    id: "upd",
+    rule: {
+      title: "upd",
+      explanation: "upd",
+      applies_to: ["main.items"],
+      deny_when: { op: "lit" as const, type: "boolean" as const, value: true },
+      effect: "allow" as const,
+      on_unknown: "deny" as const,
+      deny_message: "upd",
+      needs_approval_when: null,
+      needs_approval_message: null,
+      examples: { denied: [], allowed: [] },
+      source_text: null,
+    },
+  };
+  const input = {
+    dialect: "sqlite" as const,
+    sql: "update items set qty = 8 where id = 2",
+    params: [] as unknown[],
+    rules: [rule],
+    unmatched: "deny" as const,
+    sessionSchema: "main",
+    now: "2026-12-25T12:00:00.000Z",
+    recent: () => Promise.resolve(0),
+    open: <T>(work: (session: import("../../src/guard/session.ts").Session) => Promise<T>) => withGuardSession(target, work),
+  };
+  const first = await check(input);
+  assert.equal(first.allowed, true, first.reason);
+  assert.ok(first.changesPreview);
+  const again = await check({ ...input, windowHeld: true });
+  assert.equal(again.allowed, true, again.reason);
+  assert.equal(again.changesPreview, undefined);
+});
+
 test("INSERT, UPDATE and DELETE previews stay READ ONLY on SQLite", async () => {
   const file = sqliteFile("create table items (id integer primary key, qty integer not null); insert into items values (2, 20);");
   const cfg = guardDir({

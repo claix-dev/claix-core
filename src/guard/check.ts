@@ -1123,6 +1123,8 @@ async function attachPreview(
 ): Promise<Decision> {
   if (!result.allowed && !result.needsApproval) return result;
   if (result.operation !== "insert" && result.operation !== "update" && result.operation !== "delete") return result;
+  // The write-transaction recheck only needs the verdict, row count and pre-image.
+  if (input.windowHeld) return result;
   const config = mergePreview(covering.map((rule) => rule.preview));
   if (!config.enabled) return result;
   const tableKey = `${live.schema}.${live.name}`.toLowerCase();

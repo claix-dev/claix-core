@@ -1,4 +1,4 @@
-// Catalog cache stores table metadata only. Live preflight reads still hit the database.
+// Catalog cache stores table metadata and FK/trigger side effects. Live preflight reads still hit the database.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -87,6 +87,19 @@ test("Guard catalog is read on the cold check and reused while live rows are rea
   const live = await app.call("POST", "/check-sql", { sql: "update orders set amount = 7 where id = 1" }, undefined, tenant);
   assert.equal(live.body.allowed, false, "preflight must re-read live rows, not a cached snapshot");
   assert.equal(catalogCacheStats().loads, cold);
+});
+
+test("warm Guard check reuses cached FK and trigger metadata", async () => {
+  const { file, configDir } = shop();
+  await writeGuard(configDir);
+  const app = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, configDir);
+  const first = await app.call("POST", "/check-sql", { sql: "update orders set amount = 9 where id = 1" }, undefined, tenant);
+  assert.equal(first.body.allowed, true, first.body.reason);
+  const cold = catalogCacheStats().loads;
+  assert.ok(cold >= 2, "cold check must load table metadata and side effects");
+  const second = await app.call("POST", "/check-sql", { sql: "update orders set amount = 8 where id = 1" }, undefined, tenant);
+  assert.equal(second.body.allowed, true, second.body.reason);
+  assert.equal(catalogCacheStats().loads, cold, "warm check must reuse cached side effects");
 });
 
 test("catalog cache expires after the TTL", async () => {

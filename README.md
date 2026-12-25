@@ -127,14 +127,14 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.01 | 2.46 | 3.11 | — |
-| Claix Retrieve | 1000 | 4.34 | 7.50 | 10.02 | 3.33 / 5.04 |
-| Direct UPDATE (txn) | 1000 | 2.24 | 4.46 | 5.38 | — |
-| Claix Guard allow (cold cache) | 1000 | 37.90 | 53.60 | 67.39 | 35.66 / 49.14 |
-| Claix Guard allow (warm cache) | 1000 | 36.11 | 52.07 | 60.91 | 33.87 / 47.61 |
-| Claix Guard deny (blast radius) | 1000 | 17.38 | 22.75 | 29.11 | 15.14 / 18.29 |
-| Claix Guard execute + rollback capture | 1000 | 68.85 | 82.15 | 102.51 | 66.61 / 77.69 |
-| Claix Rollback verify + apply | 1000 | 22.15 | 27.40 | 38.56 | — |
+| Direct SELECT | 1000 | 1.02 | 2.74 | 3.27 | — |
+| Claix Retrieve | 1000 | 4.47 | 7.30 | 10.54 | 3.45 / 4.56 |
+| Direct UPDATE (txn) | 1000 | 2.21 | 4.39 | 5.41 | — |
+| Claix Guard allow (cold cache) | 1000 | 32.08 | 38.07 | 52.63 | 29.87 / 33.67 |
+| Claix Guard allow (warm cache) | 1000 | 22.54 | 36.79 | 50.46 | 20.34 / 32.39 |
+| Claix Guard deny (blast radius) | 1000 | 10.68 | 13.40 | 19.75 | 8.48 / 9.01 |
+| Claix Guard execute + rollback capture | 1000 | 41.87 | 51.84 | 72.38 | 39.66 / 47.44 |
+| Claix Rollback verify + apply | 1000 | 21.61 | 25.18 | 36.76 | — |
 
 ```sh
 npm run bench
