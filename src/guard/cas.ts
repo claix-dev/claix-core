@@ -1,6 +1,7 @@
 // Optimistic Compare-And-Swap for execute_on_allow. UPDATE/DELETE are rewritten to
 // match each captured row as a tuple (never independent IN lists). Batches stay
 // inside the same write transaction.
+import { scanPlaceholders } from "../db/params.ts";
 import type { Dialect, LiveColumn, LiveTable } from "./types.ts";
 
 export type CasRow = {
@@ -62,8 +63,11 @@ function compareSql(dialect: Dialect, col: LiveColumn, alias: string, param: str
   }
   if (dialect === "sqlserver") {
     const type = `${col.cast ?? ""} ${col.type ?? ""}`.toLowerCase();
-    if (/(text|ntext|image|xml|float|real|datetime|bytes|json)/.test(type)) {
-      return `CONVERT(varbinary(max), ${ident}) = CONVERT(varbinary(max), ${param})`;
+    // CI collations, trailing-space padding, float and decimal scale must not
+    // make CAS match a drifted cell. Integer/bit keep typed equality.
+    if (/(char|text|xml|float|real|decimal|numeric|money|datetime|bytes|json|binary|image)/.test(type) || col.type === "string" || col.type === "numeric" || col.type === "json" || col.type === "timestamp") {
+      // Hex style 2 keeps trailing spaces and binary padding exact. Bind the value once.
+      return `CONVERT(varchar(max), CONVERT(varbinary(max), ${ident}), 2) = CONVERT(varchar(max), CONVERT(varbinary(max), ${param}), 2)`;
     }
     return `${ident} = ${param}`;
   }
@@ -82,10 +86,7 @@ function bindValue(dialect: Dialect, value: unknown): unknown {
   return value;
 }
 
-/** Insert `AND (tuple OR tuple)` before ORDER BY / LIMIT / RETURNING / OPTION. */
-export function appendCasPredicate(sql: string, predicate: string): string {
-  const text = sql.trim().replace(/;+\s*$/u, "");
-  const lower = text.toLowerCase();
+function statementCuts(text: string): { head: string; tail: string } {
   const cutAt = (keyword: string) => {
     const re = new RegExp(`\\b${keyword}\\b`, "i");
     const match = re.exec(text);
@@ -95,15 +96,84 @@ export function appendCasPredicate(sql: string, predicate: string): string {
     .map(cutAt)
     .filter((index) => index >= 0);
   const cut = cuts.length ? Math.min(...cuts) : text.length;
-  const head = text.slice(0, cut).trimEnd();
-  const tail = text.slice(cut);
+  return { head: text.slice(0, cut).trimEnd(), tail: text.slice(cut) };
+}
+
+/** Insert `AND (tuple OR tuple)` before ORDER BY / LIMIT / RETURNING / OPTION. */
+export function appendCasPredicate(sql: string, predicate: string): string {
+  const text = sql.trim().replace(/;+\s*$/u, "");
+  const { head, tail } = statementCuts(text);
   const hasWhere = /\bwhere\b/i.test(head);
   const joined = hasWhere ? `${head} AND (${predicate})` : `${head} WHERE (${predicate})`;
   return tail ? `${joined} ${tail}` : joined;
 }
 
+/**
+ * Pin the write to the validated snapshot tuples. The original WHERE is not
+ * re-evaluated, so a later batch cannot see aggregates mutated by an earlier batch,
+ * and a phantom INSERT cannot enter the write set.
+ */
+export function replaceWhereWithCas(sql: string, predicate: string): string {
+  const text = sql.trim().replace(/;+\s*$/u, "");
+  const { head, tail } = statementCuts(text);
+  const where = /\bwhere\b/i.exec(head);
+  const kept = where ? head.slice(0, where.index).trimEnd() : head;
+  const joined = `${kept} WHERE (${predicate})`;
+  return tail ? `${joined} ${tail}` : joined;
+}
+
 export function paramLimit(dialect: Dialect): number {
+  const override = Number(process.env.CLAIX_CAS_PARAM_LIMIT);
+  if (Number.isSafeInteger(override) && override > 0) return override;
   return PARAM_LIMIT[dialect];
+}
+
+function splitWrite(sql: string): { head: string; tail: string } {
+  const text = sql.trim().replace(/;+\s*$/u, "");
+  const { head, tail } = statementCuts(text);
+  const where = /\bwhere\b/i.exec(head);
+  return { head: where ? head.slice(0, where.index).trimEnd() : head, tail };
+}
+
+/** Keep only SET/target placeholders, then number CAS tuples after them. */
+function bindKept(sql: string, dialect: Dialect, params: unknown[]): { head: string; tail: string; params: unknown[] } {
+  const { head, tail } = splitWrite(sql);
+  if (dialect === "mysql" || dialect === "sqlite") {
+    const count = scanPlaceholders(head, dialect === "sqlite" ? "sqlite" : "qmark", { mysql: dialect === "mysql" }).marks.length;
+    return { head, tail, params: params.slice(0, count) };
+  }
+  if (dialect === "postgres") {
+    const order: number[] = [];
+    const seen = new Set<number>();
+    for (const match of head.matchAll(/\$(\d+)/g)) {
+      const n = Number(match[1]);
+      if (!seen.has(n)) {
+        seen.add(n);
+        order.push(n);
+      }
+    }
+    const map = new Map(order.map((n, i) => [n, i + 1]));
+    return {
+      head: head.replace(/\$(\d+)/g, (_, raw) => `$${map.get(Number(raw)) ?? raw}`),
+      tail,
+      params: order.map((n) => params[n - 1]),
+    };
+  }
+  const order: number[] = [];
+  const seen = new Set<number>();
+  for (const match of head.matchAll(/@p(\d+)/gi)) {
+    const n = Number(match[1]);
+    if (!seen.has(n)) {
+      seen.add(n);
+      order.push(n);
+    }
+  }
+  const map = new Map(order.map((n, i) => [n, i + 1]));
+  return {
+    head: head.replace(/@p(\d+)/gi, (_, raw) => `@p${map.get(Number(raw)) ?? raw}`),
+    tail,
+    params: order.map((n) => params[n - 1]),
+  };
 }
 
 export function buildCasBatches(input: {
@@ -119,14 +189,14 @@ export function buildCasBatches(input: {
   const liveCols = columns.map((name) => live.columns.find((col) => col.name === name)).filter((col): col is LiveColumn => !!col);
   const pk = live.columns.filter((col) => col.isPrimaryKey);
   const alias = qualifyTable(dialect, live);
-  const originalCount = input.params.length;
+  const kept = bindKept(input.sql, dialect, input.params);
   const perRow = liveCols.length;
-  const budget = Math.max(1, paramLimit(dialect) - originalCount);
+  const budget = Math.max(1, paramLimit(dialect) - kept.params.length);
   const batchSize = Math.max(1, Math.floor(budget / Math.max(1, perRow)));
   const batches: CasBatch[] = [];
   for (let offset = 0; offset < rows.length; offset += batchSize) {
     const slice = rows.slice(offset, offset + batchSize);
-    const params = [...input.params];
+    const params = [...kept.params];
     const tuples = slice.map((row) => {
       const parts = liveCols.map((col) => {
         const value = pk.some((item) => item.name === col.name)
@@ -142,7 +212,8 @@ export function buildCasBatches(input: {
       });
       return `(${parts.join(" AND ")})`;
     });
-    batches.push({ sql: appendCasPredicate(input.sql, tuples.join(" OR ")), params });
+    const sql = `${kept.head} WHERE (${tuples.join(" OR ")})${kept.tail ? ` ${kept.tail}` : ""}`;
+    batches.push({ sql, params });
   }
   return batches;
 }

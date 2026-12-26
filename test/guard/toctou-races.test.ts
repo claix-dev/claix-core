@@ -10,6 +10,8 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { clearCatalogCache } from "../../src/catalog/cache.ts";
 import { findRollback, resolveRollbackRoot } from "../../src/guard/rollback/store.ts";
 import postgres from "postgres";
 import mysql from "mysql2/promise";
@@ -229,6 +231,7 @@ async function seedLive() {
 
 async function liveHarness(): Promise<Harness> {
   await seedLive();
+  clearCatalogCache();
   const cfg = mkdtempSync(path.join(tmpdir(), "claix-toctou-live-"));
   writeConfig(cfg, true, true, true);
   const db = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
@@ -289,11 +292,27 @@ async function holdLiveSwap(statements: string[]): Promise<() => Promise<void>> 
     };
   }
   if (engine === "sqlserver") {
-    const password = process.env.MSSQL_SA_PASSWORD ?? "ClaixLocal_Mssql1!";
-    const batch = `BEGIN TRANSACTION; ${statements.join("; ")}; WAITFOR DELAY '00:00:01'; COMMIT TRANSACTION;`;
-    const pending = execFileAsync("docker", ["exec", "claix-e2e-mssql", "/opt/mssql-tools18/bin/sqlcmd", "-C", "-S", "localhost", "-U", "sa", "-P", password, "-d", "shop", "-b", "-I", "-Q", batch]);
-    await sleep(50);
-    return async () => { await pending; };
+    const { openSqlServer, closeSqlServer } = await import("../../src/db/sqlserver.ts");
+    const conn = await openSqlServer({
+      host: "127.0.0.1",
+      address: "127.0.0.1",
+      port: 1433,
+      database: "shop",
+      username: "sa",
+      password: process.env.MSSQL_SA_PASSWORD ?? "ClaixLocal_Mssql1!",
+      ssl: "require",
+      ca: null,
+      resolveHost: async (host) => host,
+      readOnlyIntent: false,
+    });
+    await conn.exec(`BEGIN TRANSACTION; ${statements.join("; ")};`);
+    return async () => {
+      try {
+        await conn.exec("COMMIT TRANSACTION");
+      } finally {
+        closeSqlServer(conn);
+      }
+    };
   }
   const port = engine === "mariadb" ? 3307 : 3306;
   const conn = await mysql.createConnection({ host: "127.0.0.1", port, user: "root", password: process.env.CLAIX_E2E_MYSQL_ADMIN_PASSWORD ?? "root_dev", database: "shop", allowPublicKeyRetrieval: true });
@@ -307,8 +326,43 @@ async function holdLiveSwap(statements: string[]): Promise<() => Promise<void>> 
 
 async function raceUntilAbort(h: Harness, sql: string, reset: () => Promise<void>, statements: string[]) {
   let last: Awaited<ReturnType<Harness["call"]>> | null = null;
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 16; i += 1) {
     await reset();
+    // SQL Server READ COMMITTED locks readers behind an uncommitted UPDATE, so a
+    // swap held before preflight makes the check wait and then see the new rows.
+    // Start the check first and commit the swap in the write-recheck window.
+    if (h.engine === "sqlserver") {
+      const { openSqlServer, closeSqlServer } = await import("../../src/db/sqlserver.ts");
+      const admin = await openSqlServer({
+        host: "127.0.0.1",
+        address: "127.0.0.1",
+        port: 1433,
+        database: "shop",
+        username: "sa",
+        password: process.env.MSSQL_SA_PASSWORD ?? "ClaixLocal_Mssql1!",
+        ssl: "require",
+        ca: null,
+        resolveHost: async (host) => host,
+        readOnlyIntent: false,
+      });
+      let settled = false;
+      const pending = h.call("POST", "/check-sql", { sql }).then((result) => {
+        settled = true;
+        return result;
+      });
+      await sleep(20 + i * 25);
+      try {
+        if (!settled) {
+          await admin.exec(`BEGIN TRANSACTION; ${statements.join("; ")};`);
+          await admin.exec("COMMIT TRANSACTION");
+        }
+      } finally {
+        closeSqlServer(admin);
+      }
+      last = await pending;
+      if (last.body.executed !== true) return last;
+      continue;
+    }
     const release: () => void | Promise<void> = h.engine === "sqlite"
       ? await holdSqliteSwap(sqliteFileOf(h), statements)
       : await holdLiveSwap(statements);
@@ -345,7 +399,12 @@ test("T1 same-count swap aborts the write", { skip: engine !== "sqlite" && !live
     assert.ok(["state_changed", "execution_row_count_mismatch"].includes(res.body.code) || res.body.allowed === false, JSON.stringify(res.body));
     if (res.body.decision_id) {
       const record = findRollback(resolveRollbackRoot(h.dataDir, ".claix/rollbacks"), res.body.decision_id);
-      if (record) assert.equal(record.executionStatus, "not_applied");
+      if (record) {
+        assert.equal(record.executionStatus, "not_applied");
+        const refused = await h.callAdmin("POST", `/rollback/${res.body.decision_id}/apply`);
+        assert.equal(refused.status, 409, JSON.stringify(refused.body));
+        assert.equal(refused.body.error, "rollback_write_not_applied");
+      }
     }
     if (h.engine === "sqlite") {
       assert.equal(String(h.query("select amount as v from race_orders where id = 1")[0]?.v), "1");
@@ -404,6 +463,8 @@ test("T5 approval drift when amount changes", { skip: engine !== "sqlite" && !li
     const redeemed = await h.call("POST", "/check-sql", { sql: `update ${h.table} set status = 'cancelled' where id = 2`, decision_id: pending.body.decision_id });
     assert.equal(redeemed.body.allowed, false, JSON.stringify(redeemed.body));
     assert.equal(redeemed.body.code, "approval_state_drift");
+    const retry = await h.call("POST", "/check-sql", { sql: `update ${h.table} set status = 'cancelled' where id = 2`, decision_id: pending.body.decision_id });
+    assert.equal(retry.body.code, "approval_unknown", JSON.stringify(retry.body));
   });
 });
 
@@ -477,6 +538,12 @@ test("T11 sibling invariant inserted before apply aborts", { skip: engine !== "s
     if (h.engine === "sqlite") {
       assert.equal(String(h.query("select notes as v from race_orders where id = 2")[0]?.v), "inv");
     }
+    const shown = await h.callAdmin("GET", `/rollback/${written.body.decision_id}`);
+    assert.equal(shown.status, 200, JSON.stringify(shown.body));
+    assert.equal(shown.body.status, "captured");
+    const record = findRollback(resolveRollbackRoot(h.dataDir, ".claix/rollbacks"), written.body.decision_id);
+    assert.equal(record?.executionStatus, "executed");
+    assert.equal(record?.appliedAt, null);
   });
 });
 
@@ -493,21 +560,97 @@ test("T12 two agents on the same PK: one wins", { skip: engine !== "sqlite" && !
   });
 });
 
-test("T13 execute_on_allow without PK is denied", { skip: engine !== "sqlite" }, async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "claix-t13-"));
-  const file = path.join(dir, "app.sqlite");
-  const db = new DatabaseSync(file);
-  db.exec("create table race_orders (id integer, amount integer, status text, notes text, updated_at text, last_synced_at text); insert into race_orders values (1, 50, 'open', 'a', 't0', 's0');");
-  db.close();
+async function seedNoPk() {
+  if (engine === "sqlite") return;
+  if (engine === "postgres") {
+    await liveAdmin(`
+      drop table if exists race_orders;
+      create table race_orders (
+        id integer not null unique,
+        amount integer not null,
+        status text not null,
+        notes text,
+        updated_at text not null,
+        last_synced_at text
+      );
+      insert into race_orders values (1, 50, 'open', 'a', 't0', 's0');
+      grant select, insert, update, delete on race_orders to claix_agent;
+    `);
+    return;
+  }
+  if (engine === "sqlserver") {
+    await liveAdmin(`
+      if object_id('dbo.race_orders','U') is not null drop table dbo.race_orders;
+      create table dbo.race_orders (
+        id int not null unique,
+        amount int not null,
+        status nvarchar(20) not null,
+        notes nvarchar(40) null,
+        updated_at nvarchar(40) not null,
+        last_synced_at nvarchar(40) null
+      );
+      insert into dbo.race_orders values (1, 50, N'open', N'a', N't0', N's0');
+      grant select, insert, update, delete on dbo.race_orders to claix_agent;
+    `);
+    return;
+  }
+  await liveAdmin(`
+    drop table if exists race_orders;
+    create table race_orders (
+      id int not null unique,
+      amount int not null,
+      status varchar(20) not null,
+      notes varchar(40),
+      updated_at varchar(40) not null,
+      last_synced_at varchar(40)
+    );
+    insert into race_orders values (1, 50, 'open', 'a', 't0', 's0');
+    grant select, insert, update, delete on shop.race_orders to 'claix_agent'@'%';
+  `);
+}
+
+test("T13 execute_on_allow without PK is denied", { skip: engine !== "sqlite" && !live }, async () => {
   const cfg = mkdtempSync(path.join(tmpdir(), "claix-t13-cfg-"));
   writeConfig(cfg, true, false, false);
-  const { call, close } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  if (engine === "sqlite") {
+    const dir = mkdtempSync(path.join(tmpdir(), "claix-t13-"));
+    const file = path.join(dir, "app.sqlite");
+    const db = new DatabaseSync(file);
+    db.exec("create table race_orders (id integer not null unique, amount integer, status text, notes text, updated_at text, last_synced_at text); insert into race_orders values (1, 50, 'open', 'a', 't0', 's0');");
+    db.close();
+    const { call, close } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+    try {
+      const res = await call("POST", "/check-sql", { sql: "update race_orders set notes = 'x' where id = 1" });
+      assert.equal(res.body.code, "execute_on_allow_requires_pk", JSON.stringify(res.body));
+      assert.equal(res.body.executed, false);
+      const doctor = spawnSync(process.execPath, ["--import", "tsx", path.resolve("src/cli.ts"), "doctor", "--json"], {
+        encoding: "utf8",
+        env: { ...process.env, CLAIX_API_KEY: "doctor-test-key-0123456789", CLAIX_CONFIG_DIR: cfg, CLAIX_DATA_DIR: path.join(dir, "data"), CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file },
+      });
+      assert.match(doctor.stdout, /execute_on_allow_requires_pk/);
+    } finally {
+      await close();
+    }
+    return;
+  }
+  await seedNoPk();
+  clearCatalogCache();
+  const db = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
+  const { call, close } = testApp(db, cfg);
   try {
-    const res = await call("POST", "/check-sql", { sql: "update race_orders set notes = 'x' where id = 1" });
+    const table = engine === "sqlserver" ? "dbo.race_orders" : "race_orders";
+    const res = await call("POST", "/check-sql", { sql: `update ${table} set notes = 'x' where id = 1` });
     assert.equal(res.body.code, "execute_on_allow_requires_pk", JSON.stringify(res.body));
     assert.equal(res.body.executed, false);
+    const doctor = spawnSync(process.execPath, ["--import", "tsx", path.resolve("src/cli.ts"), "doctor", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, CLAIX_API_KEY: process.env.CLAIX_API_KEY ?? "doctor-test-key-0123456789", CLAIX_CONFIG_DIR: cfg, CLAIX_DATA_DIR: mkdtempSync(path.join(tmpdir(), "claix-t13-doc-")) },
+    });
+    assert.match(`${doctor.stdout}\n${doctor.stderr}`, /execute_on_allow_requires_pk/);
   } finally {
     await close();
+    await seedLive();
+    clearCatalogCache();
   }
 });
 
@@ -557,6 +700,242 @@ test("T15 check-only approval stays unexecuted; apply needs preimageVerified", {
     assert.equal(applied.status, 409);
     assert.equal(applied.body.error, "rollback_preimage_unverified");
   } finally {
+    await app.close();
+  }
+});
+
+test("empty or garbage expected_witness fails closed", { skip: engine !== "sqlite" }, async () => {
+  await withHarness(async (h) => {
+    const empty = await h.call("POST", "/check-sql", { sql: `update ${h.table} set notes = 'x' where id = 2`, expected_witness: "" });
+    assert.equal(empty.status, 400, JSON.stringify(empty.body));
+    const junk = await h.call("POST", "/check-sql", { sql: `update ${h.table} set notes = 'x' where id = 2`, expected_witness: "basura" });
+    assert.equal(junk.status, 400, JSON.stringify(junk.body));
+  });
+});
+
+test("preview SET a cannot execute SET b with the same witness", { skip: engine !== "sqlite" && !live }, async () => {
+  await withHarness(async (h) => {
+    const preview = await h.call("POST", "/check-sql", { sql: `update ${h.table} set status = 'a' where id = 2`, dry_run: true });
+    assert.ok(preview.body.state_witness, JSON.stringify(preview.body));
+    const exec = await h.call("POST", "/check-sql", {
+      sql: `update ${h.table} set status = 'b' where id = 2`,
+      expected_witness: preview.body.state_witness,
+    });
+    assert.equal(exec.body.code, "preview_state_drift", JSON.stringify(exec.body));
+    assert.equal(exec.body.executed, false);
+  });
+});
+
+test("phantom insert before the write recheck trips max_rows", { skip: engine !== "sqlite" && !live }, async () => {
+  const cfg = mkdtempSync(path.join(tmpdir(), "claix-phantom-cfg-"));
+  mkdirSync(path.join(cfg, "guards"), { recursive: true });
+  writeFileSync(path.join(cfg, "guards", "race-update.yaml"), `
+operation: update
+rollback: true
+execute_on_allow: true
+rules:
+  - id: one-open
+    title: One open row
+    applies_to: race_orders
+    effect: allow
+    allow_when: { op: lte, left: { op: row_count }, right: { op: lit, type: number, value: "1" } }
+    deny_message: One row.
+`);
+  writeFileSync(path.join(cfg, "rollback.yaml"), "allow_apply: true\n");
+  let sqliteFile: string | undefined;
+  if (engine === "sqlite") {
+    const dir = mkdtempSync(path.join(tmpdir(), "claix-phantom-"));
+    sqliteFile = path.join(dir, "app.sqlite");
+    const db = new DatabaseSync(sqliteFile);
+    db.exec(`
+      pragma journal_mode = WAL;
+      create table race_orders (id integer primary key, amount integer not null, status text not null, notes text, updated_at text not null, last_synced_at text);
+      insert into race_orders values (1, 5000, 'paid', 'a', 't0', 's0'), (2, 50, 'open', 'b', 't0', 's0');
+    `);
+    db.close();
+  } else {
+    await seedLive();
+    await liveAdmin(engine === "sqlserver" ? "update dbo.race_orders set status = N'paid' where id = 1" : "update race_orders set status = 'paid' where id = 1");
+  }
+  const dbEnv = engine === "sqlite"
+    ? { CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: sqliteFile }
+    : Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("CLAIX_DB_")));
+  const app = testApp(dbEnv, cfg);
+  const harness: Harness = {
+    engine,
+    ...app,
+    file: sqliteFile,
+    table: engine === "sqlserver" ? "dbo.race_orders" : "race_orders",
+    admin: engine === "sqlite"
+      ? async (sql) => {
+        const conn = new DatabaseSync(sqliteFile!, { timeout: 2000 });
+        try { conn.exec(sql); } finally { conn.close(); }
+      }
+      : liveAdmin,
+    query: engine === "sqlite"
+      ? (sql) => {
+        const conn = new DatabaseSync(sqliteFile!, { readOnly: true });
+        const rows = conn.prepare(sql).all() as Record<string, unknown>[];
+        conn.close();
+        return rows;
+      }
+      : liveQuery,
+  };
+  try {
+    const insertSql = engine === "sqlserver"
+      ? "insert into dbo.race_orders values (3, 40, N'open', N'c', N't0', N's0')"
+      : "insert into race_orders values (3, 40, 'open', 'c', 't0', 's0')";
+    const fastAdmin = async (sql: string) => {
+      if (engine === "postgres") {
+        const conn = postgres("postgres://shop_owner:shop_owner_dev@127.0.0.1:5432/shop", { max: 1, onnotice: () => {} });
+        try { await conn.unsafe(sql); } finally { await conn.end({ timeout: 1 }); }
+        return;
+      }
+      if (engine === "mysql" || engine === "mariadb") {
+        const conn = await mysql.createConnection({ host: "127.0.0.1", port: engine === "mariadb" ? 3307 : 3306, user: "root", password: process.env.CLAIX_E2E_MYSQL_ADMIN_PASSWORD ?? "root_dev", database: "shop", allowPublicKeyRetrieval: true });
+        try { await conn.query(sql); } finally { await conn.end(); }
+        return;
+      }
+      if (engine === "sqlserver") {
+        const { openSqlServer, closeSqlServer } = await import("../../src/db/sqlserver.ts");
+        const conn = await openSqlServer({
+          host: "127.0.0.1",
+          address: "127.0.0.1",
+          port: 1433,
+          database: "shop",
+          username: "sa",
+          password: process.env.MSSQL_SA_PASSWORD ?? "ClaixLocal_Mssql1!",
+          ssl: "require",
+          ca: null,
+          resolveHost: async (host) => host,
+          readOnlyIntent: false,
+        });
+        try { await conn.exec(sql); } finally { closeSqlServer(conn); }
+        return;
+      }
+      await harness.admin(sql);
+    };
+    let res: Awaited<ReturnType<Harness["call"]>> | null = null;
+    for (let i = 0; i < 16; i += 1) {
+      await fastAdmin(engine === "sqlserver" ? "delete from dbo.race_orders where id = 3" : "delete from race_orders where id = 3");
+      await fastAdmin(engine === "sqlserver" ? "update dbo.race_orders set notes = N'b', status = N'open' where id = 2" : "update race_orders set notes = 'b', status = 'open' where id = 2");
+      // Insert after preflight starts and before the write recheck. A row lock held
+      // across the recheck would let the phantom land after the open WHERE read,
+      // and CAS would then pin only the snapshot PK.
+      const pending = harness.call("POST", "/check-sql", { sql: `update ${harness.table} set notes = 'one' where status = 'open'` });
+      await sleep(engine === "sqlite" ? 20 + i * 10 : 4 + i * 4);
+      await fastAdmin(insertSql);
+      res = await pending;
+      if (res.body.executed !== true) break;
+    }
+    if (!res) throw new Error("phantom race produced no result");
+    assert.equal(res.body.executed, false, JSON.stringify(res.body));
+    if (engine === "sqlite") {
+      assert.equal(String(harness.query("select notes as v from race_orders where id = 2")[0]?.v), "b");
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test("composite PK is pinned by CAS and state_witness", { skip: engine !== "sqlite" }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-comp-"));
+  const file = path.join(dir, "app.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec(`
+    create table race_orders (
+      tenant_id integer not null,
+      id integer not null,
+      amount integer not null,
+      status text not null,
+      notes text,
+      updated_at text not null,
+      last_synced_at text,
+      primary key (tenant_id, id)
+    );
+    insert into race_orders values (1, 2, 50, 'open', 'b', 't0', 's0');
+  `);
+  db.close();
+  const cfg = mkdtempSync(path.join(tmpdir(), "claix-comp-cfg-"));
+  writeConfig(cfg, true, false, false);
+  const app = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  try {
+    const written = await app.call("POST", "/check-sql", { sql: "update race_orders set notes = 'comp' where tenant_id = 1 and id = 2" });
+    assert.equal(written.body.executed, true, JSON.stringify(written.body));
+    assert.ok(String(written.body.state_witness).startsWith("sha256:"));
+    const conn = new DatabaseSync(file, { readOnly: true });
+    assert.equal(String(conn.prepare("select notes as v from race_orders where tenant_id = 1 and id = 2").get()?.v), "comp");
+    conn.close();
+  } finally {
+    await app.close();
+  }
+});
+
+test("CAS sub-batches roll back when the last row drifts", { skip: engine !== "sqlite" }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-batch-"));
+  const file = path.join(dir, "app.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec(`
+    create table race_orders (
+      id integer primary key,
+      amount integer not null,
+      status text not null,
+      notes text,
+      updated_at text not null,
+      last_synced_at text
+    );
+  `);
+  const insert = db.prepare("insert into race_orders values (?, 10, 'open', 'n', 't0', 's0')");
+  for (let i = 1; i <= 6; i += 1) insert.run(i);
+  db.close();
+  const cfg = mkdtempSync(path.join(tmpdir(), "claix-batch-cfg-"));
+  mkdirSync(path.join(cfg, "guards"), { recursive: true });
+  writeFileSync(path.join(cfg, "guards", "race-update.yaml"), `
+operation: update
+rollback: true
+execute_on_allow: true
+rules:
+  - id: race-amount
+    title: Amount may change
+    applies_to: race_orders
+    effect: allow
+    allow_when:
+      op: lte
+      left: { op: col, row: old, column: amount }
+      right: { op: lit, type: number, value: "10000" }
+    deny_message: Amount is too high.
+`);
+  writeFileSync(path.join(cfg, "rollback.yaml"), "allow_apply: true\n");
+  const previous = process.env.CLAIX_CAS_PARAM_LIMIT;
+  process.env.CLAIX_CAS_PARAM_LIMIT = "4";
+  const app = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
+  try {
+    let res: Awaited<ReturnType<typeof app.call>> | null = null;
+    for (let i = 0; i < 8; i += 1) {
+      const reset = new DatabaseSync(file);
+      reset.exec("update race_orders set amount = 10, notes = 'n'");
+      reset.close();
+      const release = await holdSqliteSwap(file, ["update race_orders set amount = 11 where id = 6"]);
+      let settled = false;
+      const pending = app.call("POST", "/check-sql", { sql: "update race_orders set notes = 'batch' where status = 'open'" }).then((result) => {
+        settled = true;
+        return result;
+      });
+      const deadline = Date.now() + 500 + i * 150;
+      while (!settled && Date.now() < deadline) await sleep(20);
+      release();
+      res = await pending;
+      if (res.body.executed !== true) break;
+    }
+    assert.ok(res);
+    assert.equal(res!.body.executed, false, JSON.stringify(res!.body));
+    const conn = new DatabaseSync(file, { readOnly: true });
+    const notes = conn.prepare("select notes as v from race_orders order by id").all() as { v: string }[];
+    conn.close();
+    assert.deepEqual(notes.map((row) => row.v), ["n", "n", "n", "n", "n", "n"]);
+  } finally {
+    if (previous === undefined) delete process.env.CLAIX_CAS_PARAM_LIMIT;
+    else process.env.CLAIX_CAS_PARAM_LIMIT = previous;
     await app.close();
   }
 });

@@ -39,6 +39,11 @@ export function formatRollbackVerify(result: { status: string; drifted: (string 
   return `${result.status}\n`;
 }
 
+function verifyColumns(plan: RollbackVerifyPlan): string[] {
+  if (!plan.casColumns?.length) return plan.columns;
+  return plan.casColumns.filter((name) => plan.columns.some((col) => col === name || col.toLowerCase() === name.toLowerCase()));
+}
+
 async function readCurrent(
   session: Session,
   plan: RollbackVerifyPlan,
@@ -47,9 +52,10 @@ async function readCurrent(
   const read = session.rollbackRead?.bind(session);
   if (!read) throw new Error("Guard needs a read-only session to verify rollback rows.");
   const dialect = plan.dialect;
+  const columns = verifyColumns(plan);
   if (dialect === "postgres") {
     const table = `${pgIdent(plan.schema)}.${pgIdent(plan.table)}`;
-    const cols = plan.columns.map((name, i) =>
+    const cols = columns.map((name, i) =>
       `pg_catalog.encode(pg_catalog.convert_to(${pgIdent(name)}::pg_catalog.text, 'UTF8'), 'hex') AS c_${i}`
     );
     const types = plan.pkTypes?.length === plan.pk.length && plan.pkTypes.every((t) => pgTypePattern.test(t))
@@ -66,11 +72,11 @@ async function readCurrent(
     const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, row.key);
     if (rows.length === 0) return null;
     if (rows.length !== 1) throw new Error("rollback verify found more than one row for a primary key");
-    return plan.columns.map((_, i) => asText(rows[0][`c_${i}`])?.toLowerCase() ?? null);
+    return columns.map((_, i) => asText(rows[0][`c_${i}`])?.toLowerCase() ?? null);
   }
   if (dialect === "mysql") {
     const table = `${mysqlIdent(plan.schema)}.${mysqlIdent(plan.table)}`;
-    const cols = plan.columns.map((name, i) => `HEX(CAST(${mysqlIdent(name)} AS BINARY)) AS c_${i}`);
+    const cols = columns.map((name, i) => `HEX(CAST(${mysqlIdent(name)} AS BINARY)) AS c_${i}`);
     const where = plan.pk.map((name) => `${mysqlIdent(name)} = CAST(? AS DECIMAL(20,0))`).join(" AND ");
     if (row.key.some((key) => typeof key !== "string" || !/^-?[0-9]{1,20}$/.test(key))) {
       throw new Error("rollback verify primary key is not a captured MySQL integer");
@@ -78,14 +84,14 @@ async function readCurrent(
     const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, row.key);
     if (rows.length === 0) return null;
     if (rows.length !== 1) throw new Error("rollback verify found more than one row for a primary key");
-    return plan.columns.map((_, i) => {
+    return columns.map((_, i) => {
       const cell = asText(rows[0][`c_${i}`]);
       return cell === null ? null : cell.toUpperCase();
     });
   }
   if (dialect === "sqlite") {
     const table = `main.${sqliteIdent(plan.table)}`;
-    const cols = plan.columns.flatMap((name, i) => {
+    const cols = columns.flatMap((name, i) => {
       const col = sqliteIdent(name);
       return [
         `typeof(${col}) AS t_${i}`,
@@ -102,10 +108,10 @@ async function readCurrent(
     const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, params);
     if (rows.length === 0) return null;
     if (rows.length !== 1) throw new Error("rollback verify found more than one row for a primary key");
-    return plan.columns.map((_, i) => sqliteLiveCell(rows[0][`t_${i}`], rows[0][`c_${i}`]));
+    return columns.map((_, i) => sqliteLiveCell(rows[0][`t_${i}`], rows[0][`c_${i}`]));
   }
   const table = `${sqlServerIdent(plan.schema)}.${sqlServerIdent(plan.table)}`;
-  const cols = plan.columns.map((name, i) =>
+  const cols = columns.map((name, i) =>
     `CONVERT(varchar(max), CONVERT(varbinary(max), ${sqlServerIdent(name)}), 1) AS c_${i}`
   );
   const where = plan.pk.map((name, i) => {
@@ -118,7 +124,7 @@ async function readCurrent(
   const rows = await read(`SELECT ${cols.join(", ")} FROM ${table} WHERE ${where}`, []);
   if (rows.length === 0) return null;
   if (rows.length !== 1) throw new Error("rollback verify found more than one row for a primary key");
-  return plan.columns.map((_, i) => sqlServerLiveCell(rows[0][`c_${i}`]));
+  return columns.map((_, i) => sqlServerLiveCell(rows[0][`c_${i}`]));
 }
 
 function sqliteKeyPredicate(column: string, key: string | null | undefined, params: unknown[]): string {
@@ -183,12 +189,13 @@ async function compare(session: Session, plan: RollbackVerifyPlan): Promise<Roll
     const current = await readCurrent(session, plan, row);
     const pick = (image: (string | null)[] | null) => {
       if (!image || !plan.casColumns?.length) return image;
-      return plan.casColumns.map((name) => {
+      const cols = verifyColumns(plan);
+      return cols.map((name) => {
         const index = plan.columns.findIndex((col) => col === name || col.toLowerCase() === name.toLowerCase());
         return index < 0 ? null : image[index] ?? null;
       });
     };
-    const live = pick(current);
+    const live = current;
     const matchesAfter = imagesEqual(live, pick(row.after));
     const matchesBefore = imagesEqual(live, pick(row.before));
     if (!matchesAfter) allAfter = false;

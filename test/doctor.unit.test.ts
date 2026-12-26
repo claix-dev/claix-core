@@ -352,6 +352,14 @@ test("SQLite: a clean check-only project exits 0 and --json prints only the repo
   assert.ok(!json.stdout.includes("doctor-test-key"), "no secret in the output");
 });
 
+test("SQLite: execute_on_allow without a primary key is execute_on_allow_requires_pk", () => {
+  const project = sqliteProject({ pk: false, execute: true });
+  const run = runCli(project, ["--json"]);
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  const report = JSON.parse(run.stdout);
+  assert.ok(report.findings.some((finding: { code: string }) => finding.code === "execute_on_allow_requires_pk"), run.stdout);
+});
+
 test("SQLite: rollback on a table without a primary key is an error (exit 1)", () => {
   const project = sqliteProject({ pk: false, execute: false });
   const run = runCli(project, ["--json"]);

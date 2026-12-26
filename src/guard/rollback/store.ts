@@ -503,7 +503,7 @@ export async function saveRollback(input: {
 
   const plain = Buffer.from(input.artifact.sql, "utf8");
   const sha256 = createHash("sha256").update(plain).digest("hex");
-  await atomicWriteAsync(absolute, await gzipAsync(plain, { level: 6 }));
+  await atomicWriteAsync(absolute, await gzipAsync(plain, { level: 1 }));
 
   const record: RollbackRecord = {
     id,

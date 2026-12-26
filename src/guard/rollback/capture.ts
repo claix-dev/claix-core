@@ -75,6 +75,11 @@ function conflictSpec(conflict: unknown, columns: LiveTable["columns"]): { actio
 }
 
 async function livePgSignatures(session: Session, table: LiveTable): Promise<{ safe?: string; plain?: string }> {
+  // Catalog already loaded these signatures. Re-query only when the cached
+  // table has none, so a warm Guard check does not pay the catalog SQL again.
+  if (table.pgRollbackSignature || table.pgRollbackPlainSignature) {
+    return { safe: table.pgRollbackSignature, plain: table.pgRollbackPlainSignature };
+  }
   if (!session.rollbackRead) return {};
   const rows = await session.rollbackRead(
     `select case when ${safePgTable} then ${pgTableSignature} end as rollback_signature,

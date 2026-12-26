@@ -12,6 +12,8 @@
 - Guard fail-closed hardening: TDS `DATE` drift, Unicode comment bypasses, concurrent `recent_actions` rechecks, `FOR KEY SHARE` / `HOLDLOCK` / `TABLOCKX`, and `:pk` inside Postgres dollar quotes. `claix doctor` fails closed when MySQL lists a table but hides its columns.
 - Honest live-pool latency bench: `npm run bench` (PostgreSQL 17, 10,000 rows, 1,000 iterations). See the Performance table in the README.
 - Anti-TOCTOU writes: `execute_on_allow` rechecks in READ COMMITTED, pins UPDATE/DELETE with a per-row CAS, and stores a scoped `state_witness`. Approvals, `preview_id` and `expected_witness` refuse `approval_state_drift` / `preview_state_drift` when those columns move. `updated_at` and `last_synced_at` stay out of the default scoped witness. Rollback apply rechecks sibling invariants inside the same `BEGIN`. `claix doctor` errors with `execute_on_allow_requires_pk` when a write-enabled table has no primary key.
+- Guard deny skips the witness read. Allow hashes `state_witness` in memory from the same projected rowset, bound to the statement hash and tenant. `execute_on_allow` captures rollback only inside the write transaction. CAS batches pin snapshot tuples and do not re-evaluate the original `WHERE`. Empty or invalid `expected_witness` is `400`.
+- PostgreSQL Guard, Retrieve and rollback sessions batch `SET LOCAL` into one round trip. Warm capture reuses the catalog rollback signature and skips redundant `set_config` when the session GUCs already match.
 
 ## 0.3.0
 

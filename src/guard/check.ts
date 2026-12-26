@@ -14,7 +14,7 @@ import type { RollbackPreparation } from "./rollback/types.ts";
 import { analyzeSqlServer } from "./sqlserver.ts";
 import { analyzeSqlite } from "./sqlite.ts";
 import type { Session } from "./session.ts";
-import { readPksHash } from "./approval.ts";
+import { hashPks, hashStatement, readPksHash } from "./approval.ts";
 import { readSideEffects, readUniqueKeys, riskyFkAction, triggerEventsOf } from "./side-effects.ts";
 import { denyTenantMismatch, tenantColumns } from "./tenant.ts";
 import { type Analysis, Denied, type Dialect, type LiveTable, type RowSet, type TableName } from "./types.ts";
@@ -23,7 +23,7 @@ import type { ActionReservation, ActionScope, ActionWindowStore } from "./action
 import { inspectPlanGuard } from "./plan/inspect.ts";
 import { mergePlanGuards, planGuardActive } from "./plan/types.ts";
 import { buildChangesPreview, mergePreview } from "./preview.ts";
-import { readStateWitness, scopedWitnessColumns, whereColumnsOf, witnessModeOf } from "./witness.ts";
+import { readProjectedRows, scopedWitnessColumns, whereColumnsOf, witnessFromRows, witnessModeOf } from "./witness.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -122,6 +122,8 @@ export type CheckInput = {
   tenant?: CompiledScope | null;
   /** Retrieve masks keyed by table, applied to changes_preview. */
   retrieveMasks?: Record<string, Record<string, import("../retrieve/mask.ts").MaskPreset>>;
+  /** execute_on_allow captures rollback inside the write transaction, not on the outer preflight. */
+  skipRollbackCapture?: boolean;
 };
 
 const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
@@ -167,6 +169,7 @@ async function attachRollback(
 ): Promise<Decision> {
   const limits = matching.flatMap((rule) => rule.rollbackMaxRows === undefined ? [] : [rule.rollbackMaxRows]);
   if (!result.allowed || !input.rollback || limits.length === 0) return result;
+  if (input.skipRollbackCapture) return result;
   if (!input.rollback.defaults.enabled) return { ...result, rollback: { status: "plan_disabled" } };
   const maxRows = Math.min(input.rollback.defaults.maxRows, ...limits);
   const rollbackRules = matching.filter((rule) => rule.rollbackMaxRows !== undefined);
@@ -956,10 +959,8 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       for (const name of whereColumnsOf(dialect, analysis, liveTarget)) {
         if (!needed.includes(name)) needed.push(name);
       }
-      if (witnessModeOf(main.usable) === "full_row") {
-        for (const col of liveTarget.columns) {
-          if (!col.generated && !needed.includes(col.name)) needed.push(col.name);
-        }
+      for (const name of scopedWitnessColumns(main.usable, liveTarget, analysis, dialect, input.tenant ? tenantColumns(input.tenant, liveTarget.schema, liveTarget.name) : [], witnessModeOf(main.usable))) {
+        if (!needed.includes(name)) needed.push(name);
       }
       rows = dialect === "postgres"
         ? await buildPgRows(analysis.plan as PgPlan, liveTarget, needed, input.params)
@@ -1070,31 +1071,69 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       }
     }
 
-    const pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);
     const coveringExecute = covering.some((rule) => rule.executeOnAllow);
     if (coveringExecute && liveTarget.columns.every((col) => !col.isPrimaryKey)) {
       return deny("execute_on_allow_requires_pk", "execute_on_allow needs a primary key so the write can be pinned to the rows Guard checked.");
     }
-    let witness: import("./witness.ts").StateWitness | null = null;
-    try {
-      witness = await readStateWitness({
-        session,
-        dialect,
-        live: liveTarget,
-        analysis,
-        rows,
-        rules: main.usable,
-        tenantColumns: input.tenant ? tenantColumns(input.tenant, liveTarget.schema, liveTarget.name) : [],
-        mode: witnessModeOf(main.usable),
+    const ambiguous = found.filter((item) => item.code === "ambiguous_update_join");
+    const violations = [...ambiguous, ...stale, ...found.filter((item) => item.code !== "ambiguous_update_join")];
+    // Deny paths skip the witness/PK materialization: the verdict is already closed.
+    if (violations.length > 0) {
+      return decision(false, violations[0].code, violations[0].message, {
+        ...extra,
+        rowCount,
+        pksHash: null,
+        actionSums,
+        violations,
+        rulesChecked: active.length,
+        recentCounts: Object.fromEntries(mainWindow.recent),
       });
+    }
+    let pksHash: string | null = null;
+    let witness: import("./witness.ts").StateWitness | null = null;
+    let projected: Record<string, unknown>[] | null = null;
+    try {
+      const fetched = await readProjectedRows(session, rows);
+      projected = fetched;
+      if (fetched) {
+        if (rows.cap === null) {
+          const pks = liveTarget.columns.filter((col) => col.isPrimaryKey);
+          const prefix = operation === "insert" ? "n" : "o";
+          const indexes: number[] = [];
+          let pkOk = pks.length > 0 && (prefix === "n" ? rows.hasNew : rows.hasOld);
+          for (const col of pks) {
+            const i = rows.index.get(col.name);
+            if (i === undefined || rows.unknown.has(col.name)) pkOk = false;
+            else indexes.push(i);
+          }
+          if (pkOk) {
+            const lines = fetched.map((row) => indexes.map((i) => String(row[`${prefix}_${i}`] ?? row[`${prefix}_${i}`.toUpperCase()] ?? "")).join("\t"));
+            pksHash = lines.some((line) => line.split("\t").some((cell) => cell === "")) ? null : hashPks(lines);
+          }
+        } else {
+          pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);
+        }
+        witness = witnessFromRows({
+          dialect,
+          live: liveTarget,
+          analysis,
+          rows,
+          rules: main.usable,
+          fetched,
+          tenantColumns: input.tenant ? tenantColumns(input.tenant, liveTarget.schema, liveTarget.name) : [],
+          mode: witnessModeOf(main.usable),
+          statement: hashStatement(input.sql, input.params),
+          tenant: input.tenantKey ?? null,
+        });
+      } else {
+        pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);
+      }
     } catch {
       witness = null;
     }
     if (coveringExecute && !witness) {
       return deny("execute_on_allow_requires_pk", "execute_on_allow needs a readable primary-key witness so the write can be pinned to the rows Guard checked.");
     }
-    const ambiguous = found.filter((item) => item.code === "ambiguous_update_join");
-    const violations = [...ambiguous, ...stale, ...found.filter((item) => item.code !== "ambiguous_update_join")];
     const checked: Partial<Decision> & {
       rowCount: number;
       pksHash: string | null;
@@ -1113,7 +1152,6 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       stateWitness: witness?.hash ?? null,
       witness,
     };
-    if (violations.length > 0) return decision(false, violations[0].code, violations[0].message, checked);
     const mergedPlan = mergePlanGuards(covering.flatMap((rule) => rule.planGuard ? [rule.planGuard] : []));
     if (planGuardActive(mergedPlan)) {
       const verdict = await inspectPlanGuard({
@@ -1138,7 +1176,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     if (approvals.length > 0) {
       const approvalRuleIds = [...new Set(approvals.flatMap((item) => item.rule_id === null ? [] : [item.rule_id]))];
       const pending = decision(false, "needs_approval", approvals[0].message, { ...checked, needsApproval: true, violations: approvals, approvalRuleIds });
-      return await attachPreview(input, pending, session, liveTarget, analysis, covering, rows);
+      return await attachPreview(input, pending, session, liveTarget, analysis, covering, rows, projected);
     }
     const allowed = decision(
       true,
@@ -1148,7 +1186,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     );
     const rollbackRules = [...active, ...upsertRollback.filter(applies)].filter((rule) => rule.rollbackMaxRows !== undefined);
     const captured = await attachRollback(input, allowed, rollbackRules, analysis, session, liveTarget);
-    return await attachPreview(input, captured, session, liveTarget, analysis, covering, rows);
+    return await attachPreview(input, captured, session, liveTarget, analysis, covering, rows, projected);
   });
 }
 
@@ -1160,6 +1198,7 @@ async function attachPreview(
   analysis: Dml,
   covering: StoredRule[],
   rows: RowSet,
+  records?: Record<string, unknown>[] | null,
 ): Promise<Decision> {
   if (!result.allowed && !result.needsApproval) return result;
   if (result.operation !== "insert" && result.operation !== "update" && result.operation !== "delete") return result;
@@ -1185,6 +1224,7 @@ async function attachPreview(
       config,
       retrieveMasks,
       rows,
+      records: records ?? undefined,
     });
     return preview ? { ...result, changesPreview: preview } : result;
   } catch {

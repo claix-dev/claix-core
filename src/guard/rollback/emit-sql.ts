@@ -46,6 +46,17 @@ export async function withPgRollbackFormat<T>(
     failRollback("rollback_ambiguous_dml", "IntervalStyle sql_standard changes how interval input is read; rollback capture is disabled.");
   }
   const wanted = ["UTC", `ISO, ${order}`, "iso_8601", "hex", "3"];
+  // Guard / write / apply sessions already SET these GUCs. Skip the extra
+  // set_config round trips when the live values already match.
+  if (
+    String(previous.s_0).toUpperCase() === "UTC"
+    && /^ISO,\s*YMD$/i.test(String(previous.s_1))
+    && String(previous.s_2).toLowerCase() === "iso_8601"
+    && String(previous.s_3) === "hex"
+    && String(previous.s_4) === "3"
+  ) {
+    return await work();
+  }
   await read(
     `SELECT ${pgFormatSettings.map((name, i) => `pg_catalog.set_config('${name}', $${i + 1}, true) AS s_${i}`).join(", ")}`,
     wanted,

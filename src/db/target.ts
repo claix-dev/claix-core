@@ -87,16 +87,29 @@ function pgAppName(application: string): string {
   return APP_NAME.test(application) ? application : "claix";
 }
 
+type PgTx = {
+  unsafe: (sql: string, params?: unknown[]) => Promise<unknown> & { simple?: () => Promise<unknown> };
+};
+
+async function pgSimple(tx: PgTx, sql: string): Promise<void> {
+  const query = tx.unsafe(sql);
+  if (typeof query.simple === "function") await query.simple();
+  else await query;
+}
+
 async function pgReadWork<T>(
-  client: { begin: (fn: (tx: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>) => Promise<unknown> },
+  client: { begin: (fn: (tx: PgTx) => Promise<unknown>) => Promise<unknown> },
   options: PgSessionOptions,
   work: (query: PgQuery) => Promise<T>,
 ): Promise<T> {
   return await withBudget(client.begin(async (tx) => {
-    await tx.unsafe("set transaction read only");
-    await tx.unsafe(`set local statement_timeout = ${Math.trunc(options.statementTimeoutMs)}`);
-    await tx.unsafe(`set local application_name = '${pgAppName(options.application)}'`);
-    for (const statement of options.setup) await tx.unsafe(statement);
+    // One simple-protocol round trip: READ ONLY plus the session GUCs.
+    await pgSimple(tx, [
+      "set transaction read only",
+      `set local statement_timeout = ${Math.trunc(options.statementTimeoutMs)}`,
+      `set local application_name = '${pgAppName(options.application)}'`,
+      ...options.setup,
+    ].join("; "));
     return await work((sql, params = []) => tx.unsafe(sql, params as never[]) as unknown as Promise<Record<string, unknown>[]>);
   }) as Promise<T>, options.budgetMs);
 }
@@ -293,10 +306,12 @@ type PgReserved = {
 
 type PgClient = {
   unsafe: (sql: string, params?: unknown[]) => Promise<unknown> & { simple?: () => Promise<unknown> };
-  begin: (fn: (tx: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>) => Promise<unknown>;
+  begin: (fn: (tx: PgTx) => Promise<unknown>) => Promise<unknown>;
   reserve: () => Promise<PgReserved>;
   end: (options?: { timeout?: number }) => Promise<void>;
 };
+
+const pgWriteReady = new WeakMap<object, string>();
 
 /** Long-lived processes reuse pools. One-shot CLI and unit tests stay ephemeral so the process can exit. */
 let persistentPools = false;
@@ -625,7 +640,12 @@ async function withPostgresDedicated<T>(
       if (!reused) await client.unsafe("select 1");
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
-    for (const statement of pgWriteSetup(target, statementMs)) await reserved.unsafe(statement);
+    const setup = pgWriteSetup(target, statementMs);
+    const setupKey = setup.join("; ");
+    if (pgWriteReady.get(reserved) !== setupKey) {
+      await reserved.unsafe(setupKey).simple();
+      pgWriteReady.set(reserved, setupKey);
+    }
     const run = async (sql: string, params: unknown[] = [], simple = false) => {
       noteCommit(gate, sql);
       try {
@@ -645,14 +665,8 @@ async function withPostgresDedicated<T>(
       } catch {
         // COMMIT already ended the transaction, or the connection is gone.
       }
-      try {
-        // Write/apply still SET session GUCs so timeouts apply outside BEGIN.
-        // RESET ALL restores those GUCs without DEALLOCATE ALL, which would
-        // desync postgres.js prepared statements and break transaction poolers.
-        await reserved.unsafe("reset all");
-      } catch {
-        dirty = true;
-      }
+      // Keep the write-pool GUCs. RESET ALL forced a full SET round on every
+      // execute_on_allow / rollback apply. Timeouts stay in force for the next checkout.
     }
     try {
       reserved?.release();

@@ -229,9 +229,13 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
       const bareSql = bare.length ? bare.map(() => "?").join(", ") : "NULL";
       const [rows] = await db.query(
         `select c.table_schema as s, c.table_name as t, t.table_type as k, c.column_name as name,
-                c.data_type as dt, c.column_type as ct, c.column_key as ck, c.extra as extra
+                c.data_type as dt, c.column_type as ct, c.extra as extra,
+                case when pk.column_name is null then 0 else 1 end as pk
          from information_schema.columns c
          join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name
+         left join information_schema.key_column_usage pk
+           on pk.table_schema = c.table_schema and pk.table_name = c.table_name
+          and pk.column_name = c.column_name and pk.constraint_name = 'PRIMARY'
          where c.table_schema not in (${MYSQL_SYSTEM.map(() => "?").join(", ")})
            and ((lower(c.table_schema), lower(c.table_name)) in (${pairSql}) or lower(c.table_name) in (${bareSql}))
          order by c.table_schema, c.table_name, c.ordinal_position
@@ -253,7 +257,7 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
           type: mapMysqlType(String(row.dt), String(row.ct)),
           cast: mysqlCast(String(row.dt), String(row.ct)),
           generated: /\b(VIRTUAL|STORED|PERSISTENT) GENERATED\b/i.test(String(row.extra ?? "")),
-          isPrimaryKey: String(row.ck) === "PRI",
+          isPrimaryKey: Number(row.pk) === 1,
         });
         tables.set(key, table);
       }

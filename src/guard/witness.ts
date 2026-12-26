@@ -155,27 +155,76 @@ export function casColumnsFor(
   return live.columns.filter((col) => names.has(col.name)).map((col) => col.name);
 }
 
-export function canonicalCell(value: unknown): WitnessCell {
-  if (value == null) return null;
-  if (typeof Buffer !== "undefined" && Buffer.isBuffer(value)) return `hex:${value.toString("hex")}`;
-  if (value instanceof Uint8Array) return `hex:${Buffer.from(value).toString("hex")}`;
-  if (value instanceof Date) return `time:${value.toISOString()}`;
-  if (typeof value === "bigint") return `int:${value.toString()}`;
-  if (typeof value === "number") return Number.isFinite(value) ? `num:${value}` : null;
-  if (typeof value === "boolean") return value ? "bool:1" : "bool:0";
-  return `txt:${String(value)}`;
+function canonicalNumber(value: number): WitnessCell {
+  if (Number.isNaN(value)) return JSON.stringify(["num", "NaN"]);
+  if (!Number.isFinite(value)) return JSON.stringify(["num", value > 0 ? "Inf" : "-Inf"]);
+  if (Object.is(value, -0)) return JSON.stringify(["num", "-0"]);
+  return JSON.stringify(["num", String(value)]);
+}
+
+function canonicalDecimal(text: string): string {
+  if (!/^-?\d+(\.\d+)?$/.test(text)) return text;
+  const neg = text.startsWith("-");
+  const raw = neg ? text.slice(1) : text;
+  const [whole, frac = ""] = raw.split(".");
+  const trimmed = frac.replace(/0+$/, "");
+  const body = trimmed ? `${whole.replace(/^0+(?=\d)/, "")}.${trimmed}` : whole.replace(/^0+(?=\d)/, "");
+  return `${neg && body !== "0" ? "-" : ""}${body}`;
+}
+
+function sortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJson);
+  if (value && typeof value === "object" && !(value instanceof Date) && !ArrayBuffer.isView(value)) {
+    return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort().map((key) => [key, sortJson((value as Record<string, unknown>)[key])]));
+  }
+  return value;
+}
+
+export function canonicalCell(value: unknown, type?: string): WitnessCell {
+  if (value === null || value === undefined) return null;
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(value)) return JSON.stringify(["bytes", value.toString("hex")]);
+  if (value instanceof Uint8Array) return JSON.stringify(["bytes", Buffer.from(value).toString("hex")]);
+  if (value instanceof Date) return JSON.stringify(["time", value.toISOString()]);
+  if (typeof value === "bigint") return JSON.stringify(["int", value.toString()]);
+  if (typeof value === "number") return canonicalNumber(value);
+  if (typeof value === "boolean") return JSON.stringify(["bool", value]);
+  if (type === "json" || (value && typeof value === "object")) {
+    try {
+      const parsed = typeof value === "string" ? JSON.parse(value) : value;
+      return JSON.stringify(["json", JSON.stringify(sortJson(parsed))]);
+    } catch {
+      return JSON.stringify(["txt", String(value)]);
+    }
+  }
+  const text = String(value);
+  if ((type === "numeric" || type === "int") && /^-?\d+(\.\d+)?$/.test(text)) {
+    return JSON.stringify(["num", canonicalDecimal(text)]);
+  }
+  if (type === "boolean" && (text === "0" || text === "1" || text === "true" || text === "false")) {
+    return JSON.stringify(["bool", text === "1" || text === "true"]);
+  }
+  return JSON.stringify(["txt", text]);
 }
 
 function pkKey(pk: WitnessCell[]): string {
   return pk.map((part) => part ?? "NULL").join("\u001f");
 }
 
-export function hashWitness(mode: WitnessMode, table: string, operation: string, columns: string[], rows: WitnessRow[]): string {
+export function hashWitness(
+  mode: WitnessMode,
+  table: string,
+  operation: string,
+  columns: string[],
+  rows: WitnessRow[],
+  bind: { statement?: string | null; tenant?: string | null } = {},
+): string {
   const ordered = [...rows].sort((a, b) => pkKey(a.pk).localeCompare(pkKey(b.pk)));
   const body = JSON.stringify({
     mode,
     table,
     operation,
+    statement: bind.statement ?? null,
+    tenant: bind.tenant ?? null,
     columns,
     rows: ordered.map((row) => ({ pk: row.pk, cols: columns.map((name) => row.cols[name] ?? null) })),
   });
@@ -209,30 +258,37 @@ export function formatWitnessDrift(drifts: WitnessDrift[]): string {
   return drifts.slice(0, 8).map((item) => `pk ${item.pk} column ${item.column}`).join("; ");
 }
 
-export async function readStateWitness(input: {
-  session: Session;
+export async function readProjectedRows(session: Session, rows: RowSet): Promise<Record<string, unknown>[] | null> {
+  const read = session.rollbackRead?.bind(session);
+  if (!read) return null;
+  return await read(`SELECT * FROM (${rows.sql}) AS __claix_w`, rows.params);
+}
+
+export function witnessFromRows(input: {
   dialect: Dialect;
   live: LiveTable;
   analysis: Extract<Analysis, { kind: "dml" }>;
   rows: RowSet;
   rules: StoredRule[];
+  fetched: Record<string, unknown>[];
   tenantColumns?: string[];
   mode?: WitnessMode;
-}): Promise<StateWitness | null> {
-  const read = input.session.rollbackRead?.bind(input.session);
-  if (!read) return null;
+  statement?: string | null;
+  tenant?: string | null;
+}): StateWitness | null {
   const mode = input.mode ?? "scoped";
   const columns = scopedWitnessColumns(input.rules, input.live, input.analysis, input.dialect, input.tenantColumns ?? [], mode);
   const pk = input.live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name);
   if (pk.length === 0 && input.analysis.operation !== "insert") return null;
   const prefix = input.analysis.operation === "insert" ? "n" : "o";
-  const fetched = await read(`SELECT * FROM (${input.rows.sql}) AS __claix_w`, input.rows.params);
+  const fetched = input.fetched;
   const rows: WitnessRow[] = fetched.map((raw) => {
     const cols: Record<string, WitnessCell> = {};
     for (const name of columns) {
       const index = input.rows.index.get(name);
       const key = index === undefined ? null : `${prefix}_${index}`;
-      cols[name] = canonicalCell(key ? raw[key] ?? raw[key.toUpperCase()] : null);
+      const liveCol = input.live.columns.find((col) => col.name === name);
+      cols[name] = canonicalCell(key ? raw[key] ?? raw[key.toUpperCase()] : null, liveCol?.type);
     }
     const rawCols: Record<string, unknown> = {};
     for (const name of columns) {
@@ -243,7 +299,8 @@ export async function readStateWitness(input: {
     const pkCells = pk.map((name) => {
       const index = input.rows.index.get(name);
       const key = index === undefined ? null : `${prefix}_${index}`;
-      return canonicalCell(key ? raw[key] ?? raw[key.toUpperCase()] : cols[name] ?? null);
+      const liveCol = input.live.columns.find((col) => col.name === name);
+      return canonicalCell(key ? raw[key] ?? raw[key.toUpperCase()] : cols[name] ?? null, liveCol?.type);
     });
     const pkRaw = pk.map((name) => {
       const index = input.rows.index.get(name);
@@ -253,7 +310,29 @@ export async function readStateWitness(input: {
     return { pk: pkCells, cols, raw: rawCols, pkRaw };
   });
   const table = `${input.live.schema}.${input.live.name}`;
-  return { hash: hashWitness(mode, table, input.analysis.operation, columns, rows), mode, columns, rows };
+  return {
+    hash: hashWitness(mode, table, input.analysis.operation, columns, rows, { statement: input.statement, tenant: input.tenant }),
+    mode,
+    columns,
+    rows,
+  };
+}
+
+export async function readStateWitness(input: {
+  session: Session;
+  dialect: Dialect;
+  live: LiveTable;
+  analysis: Extract<Analysis, { kind: "dml" }>;
+  rows: RowSet;
+  rules: StoredRule[];
+  tenantColumns?: string[];
+  mode?: WitnessMode;
+  statement?: string | null;
+  tenant?: string | null;
+}): Promise<StateWitness | null> {
+  const fetched = await readProjectedRows(input.session, input.rows);
+  if (!fetched) return null;
+  return witnessFromRows({ ...input, fetched });
 }
 
 export function witnessModeOf(rules: StoredRule[]): WitnessMode {

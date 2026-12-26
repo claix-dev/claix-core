@@ -270,6 +270,8 @@ export async function buildChangesPreview(input: {
   retrieveMasks: Record<string, MaskPreset>;
   /** Row set already built for the rule check, reused when it carries every preview column. */
   rows?: RowSet;
+  /** Projected rows already fetched for the state witness. */
+  records?: Record<string, unknown>[];
 }): Promise<ChangesPreview | null> {
   if (!input.config.enabled || input.config.maxRows <= 0) return null;
   const read = input.session.planRead?.bind(input.session) ?? input.session.rollbackRead?.bind(input.session);
@@ -277,9 +279,10 @@ export async function buildChangesPreview(input: {
   const needed = previewColumns(input.live, input.operation, input.written);
   if (needed.length === 0) return null;
   let rows: RowSet;
+  const reused = !!(input.rows && coversPreview(input.rows, needed));
   try {
-    rows = input.rows && coversPreview(input.rows, needed)
-      ? input.rows
+    rows = reused
+      ? input.rows!
       : input.dialect === "postgres"
         ? await buildPgRows(input.plan as PgPlan, input.live, needed, input.params)
         : buildMysqlRows(input.plan as MysqlPlan, input.live, needed, input.params, input.dialect === "sqlserver" || input.dialect === "sqlite" ? input.dialect : "mysql");
@@ -288,7 +291,11 @@ export async function buildChangesPreview(input: {
   }
   let records: Record<string, unknown>[] = [];
   try {
-    records = await read(previewQuery(input.dialect, rows, input.live, input.operation, input.config.maxRows), rows.params);
+    // Witness rows share the check projection. A rebuilt preview SELECT has
+    // different o_N / n_N indexes, so those records cannot be reused.
+    records = reused && input.records && input.records.length <= input.config.maxRows
+      ? input.records
+      : await read(previewQuery(input.dialect, rows, input.live, input.operation, input.config.maxRows), rows.params);
   } catch {
     return null;
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendCasPredicate, buildCasBatches } from "../../src/guard/cas.ts";
-import { casColumnsFor, scopedWitnessColumns } from "../../src/guard/witness.ts";
+import { appendCasPredicate, buildCasBatches, replaceWhereWithCas } from "../../src/guard/cas.ts";
+import { canonicalCell, casColumnsFor, hashWitness, scopedWitnessColumns } from "../../src/guard/witness.ts";
 import type { StoredRule } from "../../src/guard/check.ts";
 import type { LiveTable } from "../../src/guard/types.ts";
 
@@ -77,6 +77,7 @@ test("CAS rewrite matches each row as a tuple and uses IS NULL", () => {
   assert.equal(batches.length, 1);
   assert.match(batches[0].sql, /\("public"\."orders"\."id" IS NOT DISTINCT FROM \$1 AND "public"\."orders"\."amount" IS NOT DISTINCT FROM \$2\) OR \("public"\."orders"\."id" IS NOT DISTINCT FROM \$3 AND "public"\."orders"\."amount" IS NULL\)/);
   assert.equal(batches[0].sql.includes(" IN ("), false);
+  assert.equal(/status = 'open'/.test(batches[0].sql), false);
   assert.deepEqual(batches[0].params, [1, 50, 2]);
 });
 
@@ -91,8 +92,38 @@ test("CAS batches stay under the dialect parameter budget", () => {
     rows,
   });
   assert.ok(batches.length > 1);
-  for (const batch of batches) assert.ok(batch.params.length <= 1500);
-  assert.equal(batches.reduce((n, batch) => n + batch.params.length - 2, 0), 1600);
+  for (const batch of batches) {
+    assert.ok(batch.params.length <= 1500);
+    assert.equal(/status = @p2/.test(batch.sql), false);
+    assert.equal(batch.params[0], 1);
+  }
+  assert.equal(batches.reduce((n, batch) => n + batch.params.length - 1, 0), 1600);
+});
+
+test("CAS batches pin snapshot tuples and drop a self-referential WHERE", () => {
+  const sql = replaceWhereWithCas(
+    "update orders set amount = 1 where amount >= (select avg(amount) from orders)",
+    "id = 1",
+  );
+  assert.match(sql, /where \(id = 1\)$/i);
+  assert.equal(/avg\(amount\)/i.test(sql), false);
+});
+
+test("canonical witness cells do not collide and bind statement plus tenant", () => {
+  assert.notEqual(
+    JSON.stringify([canonicalCell("a"), canonicalCell("bc")]),
+    JSON.stringify([canonicalCell("ab"), canonicalCell("c")]),
+  );
+  assert.notEqual(canonicalCell(null), canonicalCell("null"));
+  assert.notEqual(canonicalCell(0), canonicalCell(false));
+  assert.equal(canonicalCell("10.00", "numeric"), canonicalCell("10", "numeric"));
+  assert.notEqual(canonicalCell("pending"), canonicalCell("PENDING"));
+  const rows = [{ pk: [canonicalCell(1, "int")], cols: { id: canonicalCell(1, "int"), status: canonicalCell("pending") } }];
+  const a = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "aaa", tenant: "t1" });
+  const b = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "bbb", tenant: "t1" });
+  const c = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "aaa", tenant: "t2" });
+  assert.notEqual(a, b);
+  assert.notEqual(a, c);
 });
 
 test("appendCasPredicate keeps RETURNING after the tuple predicate", () => {

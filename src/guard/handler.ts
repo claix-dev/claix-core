@@ -64,11 +64,13 @@ export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
   if (dryRun && decisionId) {
     throw new HttpError(400, "dry_run_decision_conflict", "dry_run cannot be combined with decision_id. Preview the write, or redeem the approval, not both.");
   }
-  const expectedWitness = typeof raw.expected_witness === "string" && raw.expected_witness.trim() ? raw.expected_witness.trim() : null;
-  const previewId = typeof raw.preview_id === "string" && raw.preview_id.trim() ? raw.preview_id.trim() : null;
-  if (expectedWitness && !/^sha256:[0-9a-f]{64}$/.test(expectedWitness)) {
-    throw new HttpError(400, "invalid_expected_witness", "\"expected_witness\" must be a sha256: hex digest.");
+  if (raw.expected_witness !== undefined && raw.expected_witness !== null) {
+    if (typeof raw.expected_witness !== "string" || !/^sha256:[0-9a-f]{64}$/.test(raw.expected_witness.trim())) {
+      throw new HttpError(400, "invalid_expected_witness", "\"expected_witness\" must be a sha256: hex digest.");
+    }
   }
+  const expectedWitness = typeof raw.expected_witness === "string" ? raw.expected_witness.trim() : null;
+  const previewId = typeof raw.preview_id === "string" && raw.preview_id.trim() ? raw.preview_id.trim() : null;
   return { sql, params, decisionId, dryRun, expectedWitness, previewId };
 }
 
@@ -256,6 +258,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       tenantKey: tenant.tenantKey,
       targetKey: target ? targetKeyOf(target.settings) : undefined,
       retrieveMasks: retrieveMaskMap(ctx),
+      skipRollbackCapture: !dryRun && !!target && rules.some((rule) => rule.executeOnAllow === true),
     });
   } catch (error) {
     // Raw database text can carry data from any table the statement reads
@@ -334,7 +337,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     }
   }
 
-  if (claimed && result.allowed && !result.rollback && !dryRun) {
+  const executeAfterCheck = !dryRun && result.allowed && !!target && executeOnAllowFor(rules, dialect, result.operation, result.table);
+  if (result.allowed && !result.rollback && !dryRun && !executeAfterCheck) {
     try {
       result = await captureRollbackIfNeeded({
         dialect,
@@ -377,7 +381,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       expectedWitness = preview.witness.hash;
     }
   }
-  if (expectedWitness && result.stateWitness && result.stateWitness !== expectedWitness && (result.allowed || result.needsApproval)) {
+  if (expectedWitness && (result.allowed || result.needsApproval) && (result.stateWitness ?? null) !== expectedWitness) {
     const preview = request.previewId ? lookupPreview(request.previewId) : null;
     const detail = preview && result.witness ? formatWitnessDrift(diffWitness(preview.witness, result.witness)) : "the scoped state witness no longer matches";
     result = denyRollback(result, "preview_state_drift", `The previewed rows changed before this call (${detail}).`);

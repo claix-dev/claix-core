@@ -25,16 +25,16 @@ Measured on Windows x64, 12th Gen Intel Core i7-1255U, Node v24.18.1, PostgreSQL
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.00 | 1.82 | 2.12 | — |
-| Claix Retrieve | 1000 | 4.72 | 8.26 | 12.58 | 3.72 / 6.44 |
-| Direct UPDATE (txn) | 1000 | 2.80 | 5.41 | 7.79 | — |
-| Claix Guard allow (cold cache) | 1000 | 59.72 | 80.75 | 98.89 | 56.93 / 75.34 |
-| Claix Guard allow (warm cache) | 1000 | 39.70 | 56.00 | 69.20 | 36.90 / 50.59 |
-| Claix Guard deny (blast radius) | 1000 | 21.79 | 32.48 | 39.94 | 19.00 / 27.07 |
-| Claix Guard execute + rollback capture | 1000 | 49.90 | 102.85 | 121.06 | 47.10 / 97.44 |
-| Claix Rollback verify + apply | 1000 | 44.56 | 59.11 | 68.61 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 90.69 | 114.93 | 131.22 | 87.89 / 109.52 |
-| UI `updated_at` writer during Claix execute | 8274 | 2.47 | 4.29 | 5.98 | — |
+| Direct SELECT | 1000 | 2.90 | 3.52 | 4.00 | — |
+| Claix Retrieve | 1000 | 5.96 | 9.54 | 14.47 | 3.07 / 6.02 |
+| Direct UPDATE (txn) | 1000 | 4.89 | 7.35 | 10.46 | — |
+| Claix Guard allow (cold cache) | 1000 | 41.54 | 67.89 | 84.78 | 36.65 / 60.53 |
+| Claix Guard allow (warm cache) | 1000 | 28.79 | 40.44 | 50.93 | 23.90 / 33.09 |
+| Claix Guard deny (blast radius) | 1000 | 10.30 | 17.75 | 23.44 | 5.41 / 10.39 |
+| Claix Guard execute + rollback capture | 1000 | 18.46 | 28.59 | 38.07 | 13.56 / 21.24 |
+| Claix Rollback verify + apply | 1000 | 10.64 | 13.89 | 19.88 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 22.08 | 52.47 | 70.93 | 17.19 / 45.12 |
+| UI `updated_at` writer during Claix execute | 2768 | 1.91 | 4.37 | 7.47 | — |
 
 Claix Retrieve, Guard and Rollback are timed with a live connection pool, the same condition as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client. One-shot CLI commands still open and close a connection per call.
 
