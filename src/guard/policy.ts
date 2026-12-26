@@ -54,7 +54,7 @@ export type Expr =
     op: "recent_actions";
     window_seconds: number;
     same_table: boolean;
-    scope?: "global" | "tenant" | "actor";
+    scope?: "global" | "tenant" | "actor" | "task";
     max_rows?: number;
     max_sum?: { column: string; mode: "new" | "abs_delta"; limit: number };
   }
@@ -405,8 +405,8 @@ function infer(raw: unknown, ctx: Ctx, scope: Scope, path: string, depth: number
         return issue(ctx, `${path}.window_seconds`, "integer_1_to_2592000");
       }
       if (typeof node.same_table !== "boolean") return issue(ctx, `${path}.same_table`, "boolean_expected");
-      if (node.scope !== undefined && node.scope !== "global" && node.scope !== "tenant" && node.scope !== "actor") {
-        return issue(ctx, `${path}.scope`, "scope_global_tenant_or_actor");
+      if (node.scope !== undefined && node.scope !== "global" && node.scope !== "tenant" && node.scope !== "actor" && node.scope !== "task") {
+        return issue(ctx, `${path}.scope`, "scope_global_tenant_actor_or_task");
       }
       if (node.max_rows !== undefined && (typeof node.max_rows !== "number" || !Number.isInteger(node.max_rows) || node.max_rows < 0)) {
         return issue(ctx, `${path}.max_rows`, "integer_0_or_more");

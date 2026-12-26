@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { type ConfigIssue, isRecord, readRootDocument } from "../../config/files.ts";
 import type { RollbackDefaults } from "./store.ts";
+import { MAX_CAPTURE_BYTES } from "./types.ts";
 import {
   DEFAULT_WEBHOOK,
   isRollbackWebhookMode,
@@ -12,6 +13,7 @@ export const DEFAULT_ROLLBACK: RollbackDefaults = {
   enabled: true,
   dir: ".claix/rollbacks",
   maxRows: 500,
+  maxCaptureBytes: MAX_CAPTURE_BYTES,
   retentionDays: 7,
   maxStorageMb: 100,
   webhook: { ...DEFAULT_WEBHOOK },
@@ -30,6 +32,7 @@ const schema = z.object({
   enabled: z.boolean().optional(),
   dir: z.string().trim().min(1).max(500).optional(),
   max_rows: z.number().int().min(1).max(25_000).optional(),
+  max_capture_bytes: z.number().int().positive().max(1_073_741_824).optional(),
   retention_days: z.number().int().min(1).max(365).optional(),
   max_storage_mb: z.number().int().min(1).max(100_000).optional(),
   webhook: webhookSchema.optional(),
@@ -78,6 +81,7 @@ export function loadRollbackDefaults(configDir: string, issues: ConfigIssue[]): 
     enabled: parsed.data.enabled ?? DEFAULT_ROLLBACK.enabled,
     dir: parsed.data.dir ?? DEFAULT_ROLLBACK.dir,
     maxRows: parsed.data.max_rows ?? DEFAULT_ROLLBACK.maxRows,
+    maxCaptureBytes: parsed.data.max_capture_bytes ?? DEFAULT_ROLLBACK.maxCaptureBytes,
     retentionDays: parsed.data.retention_days ?? DEFAULT_ROLLBACK.retentionDays,
     maxStorageMb: parsed.data.max_storage_mb ?? DEFAULT_ROLLBACK.maxStorageMb,
     webhook: loadWebhook(parsed.data.webhook, doc.file, issues),

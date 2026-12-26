@@ -129,7 +129,7 @@ export function emitRollbackSql(c: RollbackCapture, decisionId: string, captured
   while (block.includes(tag)) tag = tag.replace(/\$$/, "_$");
   const result = `${header}\nBEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\n${pgFormat.join(";\n")};\n${lines.length ? `DO ${tag}\n${block}${tag};\n` : "-- No rows captured.\n"}COMMIT;\n`;
   if (encoder.encode(result).length > MAX_SQL_BYTES) {
-    failRollback("rollback_capture_failed", "The rollback script exceeds 4 MiB.");
+    failRollback("rollback_payload_too_large", "The rollback script exceeds max_capture_bytes.");
   }
   return { sql: result, scope: "rows", rowCount: c.rows.length };
 }

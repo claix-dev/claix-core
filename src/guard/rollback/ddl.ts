@@ -803,7 +803,7 @@ export async function captureStructuralRollback(
       "COMMIT;\n",
     ].join("\n");
     if (encoder.encode(sql).length > MAX_SQL_BYTES) {
-      failRollback("rollback_capture_failed", "The rollback script exceeds 4 MiB.");
+      failRollback("rollback_payload_too_large", "The rollback script exceeds max_capture_bytes.");
     }
     return { sql, scope, rowCount: 0 };
   } catch (error) {

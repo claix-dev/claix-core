@@ -46,7 +46,21 @@ function pgType(col: LiveColumn): string {
   return (col.pgRollbackType ?? "").replace(/^_/, "").toLowerCase();
 }
 
-function compareSql(dialect: Dialect, col: LiveColumn, alias: string, param: string, value: unknown): string {
+function textLike(col: LiveColumn): boolean {
+  const type = `${col.cast ?? ""} ${col.type ?? ""} ${col.pgRollbackType ?? ""}`.toLowerCase();
+  if (col.type === "string" || col.type === "json") return true;
+  return /(char|text|uuid|clob|enum|json|xml)/.test(type);
+}
+
+function sqlServerExact(ident: string, param: string): string {
+  return `CONVERT(varchar(max), CONVERT(varbinary(max), ${ident}), 2) = CONVERT(varchar(max), CONVERT(varbinary(max), ${param}), 2)`;
+}
+
+function needsExactPk(dialect: Dialect, col: LiveColumn): boolean {
+  return col.isPrimaryKey === true && (dialect === "mysql" || dialect === "sqlserver") && textLike(col);
+}
+
+function compareSql(dialect: Dialect, col: LiveColumn, alias: string, param: string, value: unknown, exactParam?: string): string {
   const ident = dialect === "sqlite" ? identOf(dialect, col.name) : `${alias}.${identOf(dialect, col.name)}`;
   if (value == null) return `${ident} IS NULL`;
   if (dialect === "postgres") {
@@ -58,17 +72,26 @@ function compareSql(dialect: Dialect, col: LiveColumn, alias: string, param: str
     return `${ident} IS NOT DISTINCT FROM ${param}`;
   }
   if (dialect === "mysql") {
-    // `?` is positional, so the value is bound once. NULL cells never reach here.
+    // PK equality stays SARGable so PRIMARY can seek. Text PKs add a binary
+    // filter so CI collations cannot match a drifted key. Non-PK cells stay binary.
+    if (col.isPrimaryKey) {
+      if (needsExactPk(dialect, col) && exactParam) {
+        return `${ident} = ${param} AND CAST(${ident} AS BINARY) <=> CAST(${exactParam} AS BINARY)`;
+      }
+      return `${ident} = ${param}`;
+    }
     return `CAST(${ident} AS BINARY) <=> CAST(${param} AS BINARY)`;
   }
   if (dialect === "sqlserver") {
     const type = `${col.cast ?? ""} ${col.type ?? ""}`.toLowerCase();
+    const exact = /(char|text|xml|float|real|decimal|numeric|money|datetime|bytes|json|binary|image)/.test(type) || col.type === "string" || col.type === "numeric" || col.type === "json" || col.type === "timestamp";
+    if (col.isPrimaryKey) {
+      if (needsExactPk(dialect, col) && exactParam) return `${ident} = ${param} AND ${sqlServerExact(ident, exactParam)}`;
+      return `${ident} = ${param}`;
+    }
     // CI collations, trailing-space padding, float and decimal scale must not
     // make CAS match a drifted cell. Integer/bit keep typed equality.
-    if (/(char|text|xml|float|real|decimal|numeric|money|datetime|bytes|json|binary|image)/.test(type) || col.type === "string" || col.type === "numeric" || col.type === "json" || col.type === "timestamp") {
-      // Hex style 2 keeps trailing spaces and binary padding exact. Bind the value once.
-      return `CONVERT(varchar(max), CONVERT(varbinary(max), ${ident}), 2) = CONVERT(varchar(max), CONVERT(varbinary(max), ${param}), 2)`;
-    }
+    if (exact) return sqlServerExact(ident, param);
     return `${ident} = ${param}`;
   }
   return `(${ident} IS ${param})`;
@@ -190,9 +213,9 @@ export function buildCasBatches(input: {
   const pk = live.columns.filter((col) => col.isPrimaryKey);
   const alias = qualifyTable(dialect, live);
   const kept = bindKept(input.sql, dialect, input.params);
-  const perRow = liveCols.length;
+  const bindsPerRow = liveCols.reduce((n, col) => n + (needsExactPk(dialect, col) ? 2 : 1), 0);
   const budget = Math.max(1, paramLimit(dialect) - kept.params.length);
-  const batchSize = Math.max(1, Math.floor(budget / Math.max(1, perRow)));
+  const batchSize = Math.max(1, Math.floor(budget / Math.max(1, bindsPerRow)));
   const batches: CasBatch[] = [];
   for (let offset = 0; offset < rows.length; offset += batchSize) {
     const slice = rows.slice(offset, offset + batchSize);
@@ -206,8 +229,13 @@ export function buildCasBatches(input: {
           const ident = dialect === "sqlite" ? identOf(dialect, col.name) : `${alias}.${identOf(dialect, col.name)}`;
           return `${ident} IS NULL`;
         }
-        params.push(bindValue(dialect, value));
+        const bound = bindValue(dialect, value);
+        params.push(bound);
         const ph = placeholder(dialect, params.length);
+        if (needsExactPk(dialect, col)) {
+          params.push(bound);
+          return compareSql(dialect, col, alias, ph, value, placeholder(dialect, params.length));
+        }
         return compareSql(dialect, col, alias, ph, value);
       });
       return `(${parts.join(" AND ")})`;

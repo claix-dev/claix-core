@@ -36,6 +36,7 @@ export type PrepareRollbackInput = {
   tenantId?: string | null;
   casColumns?: string[];
   ignoreColumns?: string[];
+  maxCaptureBytes?: number;
 };
 
 function rollbackDenied(error: unknown): never {
@@ -78,7 +79,7 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
         const parsed = await analyzePg(readPlan, []);
         if (parsed.kind !== "dml") return inverse;
         try {
-          const capture = await capturePg(opened, parsed, readPlan, [], live, input.maxRows);
+          const capture = await capturePg(opened, parsed, readPlan, [], live, input.maxRows, false, [], input.maxCaptureBytes);
           return emitRollbackSql(capture, input.decisionId, context.capturedAt, input.sql, true);
         } catch (error) {
           if (
@@ -123,11 +124,11 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
         return columns.filter((name) => !ignore.has(name.toLowerCase()));
       };
       if (input.dialect === "postgres") {
-        const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly, input.casColumns ?? []);
+        const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly, input.casColumns ?? [], input.maxCaptureBytes);
         capture.casColumns = casNames(capture.columns.map((column) => column.name));
         artifact = { ...emitRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromPg(capture) };
       } else if (input.dialect === "mysql") {
-        const capture = await captureMysql(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        const capture = await captureMysql(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly, input.maxCaptureBytes);
         const names = casNames(capture.columns.map((column) => column.name));
         capture.cas = names.flatMap((name) => {
           const index = capture.columns.findIndex((column) => column.name === name);
@@ -135,7 +136,7 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
         });
         artifact = { ...emitMysqlRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromMysql(capture) };
       } else if (input.dialect === "sqlite") {
-        const capture = await captureSqlite(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        const capture = await captureSqlite(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly, input.maxCaptureBytes);
         const names = casNames(capture.columns.map((column) => column.name));
         capture.cas = names.flatMap((name) => {
           const index = capture.columns.findIndex((column) => column.name === name);
@@ -156,6 +157,7 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
           input.casColumns ?? [],
           input.ignoreColumns ?? [],
           input.analysis.kind === "dml" ? input.analysis.operation : "update",
+          input.maxCaptureBytes,
         );
       }
       if (explicitRowsOnly && artifact.scope === "rows") artifact = { ...artifact, scope: "rows_only" };

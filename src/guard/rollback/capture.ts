@@ -3,7 +3,7 @@ import type { Session } from "../session.ts";
 import type { Analysis, LiveTable } from "../types.ts";
 import { ident, withPgRollbackFormat } from "./emit-sql.ts";
 import { pgTableSignature, plainPgTable, safePgTable } from "./pg-catalog.ts";
-import { type Cell, failRollback, MAX_CAPTURE_BYTES, type RollbackCapture } from "./types.ts";
+import { addCaptureBytes, captureByteLimit, type Cell, failRollback, payloadTooLarge, type RollbackCapture } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
 const NATIVE = new Set([
@@ -97,7 +97,8 @@ async function livePgSignatures(session: Session, table: LiveTable): Promise<{ s
   };
 }
 
-export async function capturePg(session: Session, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false, casColumns: string[] = []): Promise<RollbackCapture> {
+export async function capturePg(session: Session, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false, casColumns: string[] = [], maxCaptureBytes?: number): Promise<RollbackCapture> {
+  const cap = captureByteLimit(maxCaptureBytes);
   if (!session.rollbackRead) ambiguous();
   const live = await livePgSignatures(session, table);
   const signature = rowsOnly ? (live.plain ?? live.safe) : live.safe;
@@ -163,15 +164,19 @@ export async function capturePg(session: Session, dml: Dml, sql: string, params:
        FROM (${rows.sql}) AS r${join} LIMIT ${maxRows + 1})
      SELECT occupied, duplicate, too_large, row_total, ${
       fields.map((f) => `CASE WHEN NOT too_large AND row_total <= ${maxRows} THEN pg_catalog.encode(pg_catalog.convert_to(${f}, 'UTF8'), 'hex') END AS ${f}`).join(", ")
-    } FROM (SELECT *, sum(${lengths}) OVER () > ${MAX_CAPTURE_BYTES} AS too_large, count(*) OVER () AS row_total FROM captured) AS bounded`,
+    } FROM (SELECT *, sum(${lengths}) OVER () > ${cap} AS too_large, count(*) OVER () AS row_total FROM captured) AS bounded`,
     rows.params,
   ), { parsesInput: true });
   if (result.length > maxRows) limitError();
-  if (result.some((row) => row.too_large === true)) failRollback("rollback_capture_failed", "The capture exceeds 1 MiB.");
+  if (result.some((row) => row.too_large === true)) payloadTooLarge();
   const seen = new Set<string>();
+  let used = 0;
   const read = (row: Record<string, unknown>, f: string): Cell => {
     const cell = row[f];
-    if (cell === null || (typeof cell === "string" && /^(?:[0-9a-f]{2})*$/u.test(cell))) return cell;
+    if (cell === null || (typeof cell === "string" && /^(?:[0-9a-f]{2})*$/u.test(cell))) {
+      if (typeof cell === "string") used = addCaptureBytes(used, cell.length / 2, cap);
+      return cell;
+    }
     return failRollback("rollback_capture_failed", "A column value could not be verified.");
   };
   const ordered = result.flatMap((row) => {

@@ -5,6 +5,7 @@
 import type { PgParser } from "@supabase/pg-parser";
 import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, MAX_INSERT_ROWS, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
+import { denyVolatilePgWhere } from "./volatile.ts";
 
 type Node = Record<string, unknown>;
 type Value = Node | "default" | "unknown";
@@ -705,6 +706,9 @@ export async function analyzePg(sql: string, params: unknown[]): Promise<Analysi
       where: isObj(body.whereClause) ? body.whereClause as Node : null,
       withClause,
     };
+    denyVolatilePgWhere(plan.where);
+    denyVolatilePgWhere(plan.from);
+    denyVolatilePgWhere(plan.withClause);
     return { kind: "dml", operation: "update", target, conflictUpdate: false, replace: false, plan, refs: unqualifiedRefs(statement) };
   }
 
@@ -717,6 +721,9 @@ export async function analyzePg(sql: string, params: unknown[]): Promise<Analysi
     where: isObj(body.whereClause) ? body.whereClause as Node : null,
     withClause,
   };
+  denyVolatilePgWhere(plan.where);
+  denyVolatilePgWhere(plan.using);
+  denyVolatilePgWhere(plan.withClause);
   return { kind: "dml", operation: "delete", target, conflictUpdate: false, replace: false, plan, refs: unqualifiedRefs(statement) };
 }
 

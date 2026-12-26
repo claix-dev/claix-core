@@ -7,7 +7,7 @@ import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { applyRollback, type ApplyOptions } from "./guard/rollback/apply.ts";
 import { showRollback, verifyStoredRollback } from "./guard/rollback/inspect.ts";
-import { parseActorId, resolveGuardTenant } from "./guard/tenant.ts";
+import { parseActorId, parseTaskId, resolveGuardTenant } from "./guard/tenant.ts";
 import { approvalView, type ApprovalStatus } from "./guard/approval.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readBodyLimited, readJsonObject } from "./http.ts";
@@ -188,9 +188,16 @@ export function createApp(ctx: CoreContext) {
     const body = await readJsonObject(c, CHECK_MAX_BODY_BYTES);
     const actor = parseActorId(c.req.header("x-claix-actor-id"));
     if (actor === "invalid") throw new HttpError(400, "invalid_actor_id", "Header x-claix-actor-id is not a valid actor id.");
-    return c.json(await checkSql(ctx, parseCheckRequest(body), {
+    const headerTask = parseTaskId(c.req.header("x-claix-task-id"));
+    if (headerTask === "invalid") throw new HttpError(400, "invalid_task_id", "Header x-claix-task-id is not a valid task id.");
+    const request = parseCheckRequest(body);
+    if (request.taskId && headerTask && request.taskId !== headerTask) {
+      throw new HttpError(400, "task_id_mismatch", "Body task_id and header x-claix-task-id must match.");
+    }
+    return c.json(await checkSql(ctx, request, {
       tenant: tenantFromHeaders((name) => c.req.header(name)),
       actorId: actor,
+      taskId: request.taskId ?? headerTask,
     }));
   });
 
@@ -278,7 +285,11 @@ export function createApp(ctx: CoreContext) {
     if (actor === "invalid") {
       return c.json({ jsonrpc: "2.0", id: null, error: { code: -32602, message: "Header x-claix-actor-id is not a valid actor id." } }, 400);
     }
-    const response = await handleMcpBody(ctx, body, tenantHeaders, { actorId: actor });
+    const task = parseTaskId(c.req.header("x-claix-task-id"));
+    if (task === "invalid") {
+      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32602, message: "Header x-claix-task-id is not a valid task id." } }, 400);
+    }
+    const response = await handleMcpBody(ctx, body, tenantHeaders, { actorId: actor, taskId: task });
     return response ? c.json(response) : c.body(null, 202);
   });
   app.on(["GET", "DELETE"], "/mcp", (c) => c.json({ error: "method_not_allowed", message: "This MCP endpoint is stateless: send JSON-RPC with POST." }, 405, { allow: "POST" }));

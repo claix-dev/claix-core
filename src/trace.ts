@@ -18,6 +18,7 @@ export type TraceEvent =
     latency_ms: number;
     tenant?: string | null;
     actor?: string | null;
+    task?: string | null;
     sums?: Record<string, number>;
     executed?: boolean;
     affected_row_count?: number;
@@ -135,6 +136,7 @@ export class Tracer {
         sums: event.sums ?? {},
         tenant: event.tenant ?? null,
         actor: event.actor ?? null,
+        task: event.task ?? null,
       });
     }
     if (event.kind === "retrieve" && event.answered > 0) this.answered.push({ at, agent: event.agent, count: event.answered });

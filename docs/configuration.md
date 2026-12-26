@@ -36,7 +36,7 @@ claix init --introspect  draft routes, guards and rollback.yaml from the live ca
 claix serve             HTTP server (the CLI default; the image default is mcp)
 claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
-claix check --sql <statement> [--params <json>] [--dry-run] [--json]
+claix check --sql <statement> [--params <json>] [--dry-run] [--task-id <id>] [--json]
                           Guard preflight; --dry-run returns changes_preview with no write
 claix doctor [--json] [--strict]   audit the database role's real privileges against routes, guards and rollback
 claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
@@ -65,6 +65,7 @@ When a guard has `rollback: true` and `execute_on_allow: true`, Core re-reads th
 | `enabled` | `true` | Global kill switch for capture. |
 | `dir` | `.claix/rollbacks` | Gzip SQL + `index.sqlite`. Relative paths resolve under `CLAIX_DATA_DIR`; absolute paths are kept. |
 | `max_rows` | `500` | Hard cap per statement. |
+| `max_capture_bytes` | `33554432` | Hard cap on captured row/SQL bytes (32 MiB). A larger capture is denied with `rollback_payload_too_large`. |
 | `retention_days` | `7` | Auto-prune age. |
 | `max_storage_mb` | `100` | Auto-prune size (FIFO). |
 | `webhook.mode` | `local` | `local`, `local_and_push`, or `push_only`. |

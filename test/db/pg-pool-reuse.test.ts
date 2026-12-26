@@ -69,6 +69,20 @@ test("postgres pool max:1 repeats the same parameterized query without 26000", {
       });
       assert.equal(Number(result.rows[0]?.n), i + 10);
     }
+
+    await assert.rejects(() => withPostgresWrite(db, async (run) => {
+      await run("begin");
+      await run("select 1");
+      throw new Error("boom");
+    }));
+    const clean = await withPostgresWrite(db, async (run) => {
+      await run("begin");
+      const selected = await run("select current_setting('transaction_read_only') as ro, current_setting('transaction_isolation') as iso");
+      await run("commit");
+      return selected;
+    });
+    assert.equal(clean.rows[0]?.ro, "off");
+    assert.match(String(clean.rows[0]?.iso), /read committed/i);
   } catch (error) {
     const code = String((error as { code?: unknown })?.code ?? "");
     const message = error instanceof Error ? error.message : String(error);

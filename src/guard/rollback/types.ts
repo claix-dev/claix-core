@@ -5,7 +5,8 @@ export type RollbackCode =
   | "rollback_row_limit"
   | "rollback_ambiguous_dml"
   | "rollback_unsupported_ddl"
-  | "rollback_capture_failed";
+  | "rollback_capture_failed"
+  | "rollback_payload_too_large";
 
 export function failRollback(code: RollbackCode, reason: string): never {
   throw new Denied(code, reason);
@@ -94,8 +95,24 @@ export type RollbackPreparation =
   | { status: "plan_disabled" }
   | { status: "ready"; artifact: RollbackArtifact; capturedAt: string; expiresAt: string };
 
-export const MAX_SQL_BYTES = 4 * 1024 * 1024;
-export const MAX_CAPTURE_BYTES = 1024 * 1024;
+export const MAX_SQL_BYTES = 64 * 1024 * 1024;
+/** Default hard cap for one rollback capture (32 MiB). Configurable as rollback.max_capture_bytes. */
+export const MAX_CAPTURE_BYTES = 33_554_432;
+
+export function captureByteLimit(value: number | undefined): number {
+  return Number.isSafeInteger(value) && (value as number) > 0 ? value as number : MAX_CAPTURE_BYTES;
+}
+
+export function payloadTooLarge(): never {
+  failRollback("rollback_payload_too_large", "The rollback capture exceeds max_capture_bytes.");
+}
+
+/** Add `add` bytes to a running capture total and abort as soon as the cap is crossed. */
+export function addCaptureBytes(used: number, add: number, limit: number): number {
+  const next = used + (Number.isFinite(add) && add > 0 ? add : 0);
+  if (!Number.isFinite(next) || next > limit) payloadTooLarge();
+  return next;
+}
 
 export const ROWS_ONLY_NOTE =
   "Scope rows_only: inverse SQL restores only the parent table rows. Child rows and trigger effects are not restored.";

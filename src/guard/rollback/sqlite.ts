@@ -1,6 +1,6 @@
 import { type MysqlPlan, type Tok, tokenize } from "../mysql.ts";
 import type { Analysis, LiveTable } from "../types.ts";
-import { failRollback, MAX_CAPTURE_BYTES, MAX_SQL_BYTES, type RollbackArtifact } from "./types.ts";
+import { addCaptureBytes, captureByteLimit, failRollback, MAX_CAPTURE_BYTES, MAX_SQL_BYTES, payloadTooLarge, type RollbackArtifact } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
 type Read = (sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>;
@@ -32,8 +32,7 @@ const requirePk = (): never =>
   failRollback("rollback_requires_pk", "SQLite rollback requires a declared, explicit, non-null primary key.");
 const rowLimit = (): never =>
   failRollback("rollback_row_limit", "The write exceeds the configured rollback row limit.");
-const captureLimit = (): never =>
-  failRollback("rollback_capture_failed", "The capture exceeds 1 MiB.");
+const captureLimit = (): never => payloadTooLarge();
 
 // Exact, ordered main-schema snapshot, including index definitions and root pages.
 // Checking all of main detects new inbound FKs, including from unrelated tables.
@@ -65,7 +64,7 @@ function ordinaryDefinition(sql: string): boolean {
   });
 }
 
-async function catalog(read: Read, table: string, operation: Capture["operation"], rowsOnly = false) {
+async function catalog(read: Read, table: string, operation: Capture["operation"], rowsOnly = false, cap = MAX_CAPTURE_BYTES) {
   if (lower(table).startsWith("sqlite_")) ambiguous();
   const [info] = await read(
     `SELECT p.wr, p.strict, s.sql, ${utf8} AS utf8
@@ -117,7 +116,7 @@ async function catalog(read: Read, table: string, operation: Capture["operation"
   if (operation === "delete" && !rowidPk && Number(info.wr) !== 1) ambiguous();
   const [{ image } = {}] = await read(`SELECT ${schemaImage} AS image`, []);
   if (typeof image !== "string") return ambiguous();
-  if (encoder.encode(image).length > MAX_CAPTURE_BYTES) captureLimit();
+  if (encoder.encode(image).length > cap) captureLimit();
   return { columns, pk, strict, rowidPk, schema: image };
 }
 
@@ -314,8 +313,9 @@ const keyPredicate = (pk: Capture["pk"], col: (i: number) => string, value: (i: 
 
 /** Reads the uploaded snapshot only; this deliberately never executes the original DML. */
 export async function captureSqlite(
-  session: { rollbackRead?: Read }, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false,
+  session: { rollbackRead?: Read }, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false, maxCaptureBytes?: number,
 ): Promise<Capture> {
+  const cap = captureByteLimit(maxCaptureBytes);
   const read = session.rollbackRead?.bind(session);
   if (!read || lower(table.schema) !== "main" || table.kind !== "table" ||
     dml.conflictUpdate || dml.replace ||
@@ -323,7 +323,7 @@ export async function captureSqlite(
   const plan = dml.plan as MysqlPlan;
   if (!Array.isArray(plan?.tokens) || plan.kind !== dml.operation || plan.order || plan.limit !== null ||
     !originalTokensMatch(sql, plan)) return ambiguous();
-  const meta = await catalog(read, table.name, plan.kind, rowsOnly);
+  const meta = await catalog(read, table.name, plan.kind, rowsOnly, cap);
   const { columns, pk, schema, strict, rowidPk } = meta;
   const query = projection(plan, dml, table.name, columns, params, maxRows);
   const changing = new Set(query.written.map((n) => `n_${n}`));
@@ -347,7 +347,7 @@ export async function captureSqlite(
   const bytes = query.fields.map((f) => `CASE WHEN typeof(${f}) IN ('blob','text') THEN 2 * length(CAST(${f} AS BLOB)) ELSE 32 END`);
   const output = query.fields.flatMap((f) => [
     `typeof(${f}) AS type_${f}`,
-    `CASE WHEN row_total <= ${maxRows} AND total_size <= ${MAX_CAPTURE_BYTES} THEN CASE typeof(${f})
+    `CASE WHEN row_total <= ${maxRows} AND total_size <= ${cap} THEN CASE typeof(${f})
        WHEN 'integer' THEN CAST(${f} AS TEXT)
        WHEN 'text' THEN hex(CAST(${f} AS BLOB)) WHEN 'blob' THEN hex(${f})
        WHEN 'real' THEN ${f} END END AS ${f}`,
@@ -365,7 +365,8 @@ export async function captureSqlite(
      SELECT valid, duplicates, occupied, total_size, ${output.join(", ")} FROM bounded`, query.bound,
   );
   if (result.length > maxRows) rowLimit();
-  if (result.some((row) => Number(row.total_size) > MAX_CAPTURE_BYTES)) captureLimit();
+  if (result.some((row) => Number(row.total_size) > cap)) captureLimit();
+  if (result[0]) addCaptureBytes(0, Number(result[0].total_size) || 0, cap);
   const rows = result.map((row) => {
     const before = plan.kind === "insert" ? [] : columns.map((_, n) => readCell(row, `o_${n}`));
     const after = plan.kind === "delete" ? [] : columns.map((_, n) => readCell(row, `n_${n}`));
@@ -493,7 +494,7 @@ DROP TABLE temp.${gate};
 COMMIT;
 `;
   if (encoder.encode(script).length > MAX_SQL_BYTES) {
-    failRollback("rollback_capture_failed", "The rollback script exceeds 4 MiB.");
+    failRollback("rollback_payload_too_large", "The rollback script exceeds max_capture_bytes.");
   }
   return { sql: script, scope: "rows", rowCount: c.rows.length };
 }

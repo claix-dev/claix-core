@@ -45,6 +45,7 @@ export type RollbackDefaults = {
   enabled: boolean;
   dir: string;
   maxRows: number;
+  maxCaptureBytes: number;
   retentionDays: number;
   maxStorageMb: number;
   webhook: RollbackWebhookConfig;

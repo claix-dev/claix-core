@@ -23,7 +23,7 @@ import { stampArtifact } from "./rollback/meta.ts";
 import { describeDbError, dialectOf, withGuardSession } from "./session.ts";
 import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
 import { markRollbackExecution } from "./rollback/store.ts";
-import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
+import { parseTaskId, resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
 import { previewTraceMeta, retrieveMasksFor } from "./preview.ts";
 import { lookupPreview, rememberPreview } from "./preview-bind.ts";
 import { diffWitness, formatWitnessDrift } from "./witness.ts";
@@ -40,11 +40,13 @@ export type CheckRequest = {
   dryRun?: boolean;
   expectedWitness?: string | null;
   previewId?: string | null;
+  taskId?: string | null;
 };
 
 export type GuardCallContext = {
   tenant?: GuardTenantInput;
   actorId?: string | null;
+  taskId?: string | null;
 };
 
 export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
@@ -71,7 +73,14 @@ export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
   }
   const expectedWitness = typeof raw.expected_witness === "string" ? raw.expected_witness.trim() : null;
   const previewId = typeof raw.preview_id === "string" && raw.preview_id.trim() ? raw.preview_id.trim() : null;
-  return { sql, params, decisionId, dryRun, expectedWitness, previewId };
+  let taskId: string | null = null;
+  if (raw.task_id !== undefined && raw.task_id !== null) {
+    if (typeof raw.task_id !== "string") throw new HttpError(400, "invalid_task_id", "\"task_id\" must be a string.");
+    const parsed = parseTaskId(raw.task_id);
+    if (parsed === "invalid") throw new HttpError(400, "invalid_task_id", "\"task_id\" is not a valid task id.");
+    taskId = parsed;
+  }
+  return { sql, params, decisionId, dryRun, expectedWitness, previewId, taskId };
 }
 
 export type CheckResponse = {
@@ -256,6 +265,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       actions: ctx.tracer.actions,
       actorId: call.actorId ?? null,
       tenantKey: tenant.tenantKey,
+      taskId: call.taskId ?? request.taskId ?? null,
       targetKey: target ? targetKeyOf(target.settings) : undefined,
       retrieveMasks: retrieveMaskMap(ctx),
       skipRollbackCapture: !dryRun && !!target && rules.some((rule) => rule.executeOnAllow === true),
@@ -359,6 +369,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         actions: ctx.tracer.actions,
         actorId: call.actorId ?? null,
         tenantKey: tenant.tenantKey,
+        taskId: call.taskId ?? request.taskId ?? null,
       }, result);
     } catch (error) {
       const detail = error instanceof HttpError ? error.message : describeDbError(error).detail;
@@ -600,6 +611,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           decisionId,
           actorId: call.actorId ?? null,
           tenantKey: tenant.tenantKey,
+          taskId: call.taskId ?? request.taskId ?? null,
         },
         decision: result,
         approvedRuleIds: claimed ? claimed.ruleIds : null,
@@ -632,6 +644,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     latency_ms: latency,
     tenant: tenant.tenantKey,
     actor: call.actorId ?? null,
+    task: call.taskId ?? request.taskId ?? null,
     sums: result.actionSums,
     executed,
     ...(affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),

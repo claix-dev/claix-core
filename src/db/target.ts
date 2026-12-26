@@ -311,7 +311,6 @@ type PgClient = {
   end: (options?: { timeout?: number }) => Promise<void>;
 };
 
-const pgWriteReady = new WeakMap<object, string>();
 
 /** Long-lived processes reuse pools. One-shot CLI and unit tests stay ephemeral so the process can exit. */
 let persistentPools = false;
@@ -601,13 +600,13 @@ function pgResult(result: unknown): { rows: Record<string, unknown>[]; count: nu
   return { rows: [...rows], count };
 }
 
-/** Session-level settings of a dedicated PostgreSQL write or apply connection. */
-function pgWriteSetup(target: Target, statementMs: number): string[] {
+/** Transaction-scoped settings of a dedicated PostgreSQL write or apply connection. */
+export function pgWriteSetup(target: Target, statementMs: number): string[] {
   return [
-    `set statement_timeout = ${statementMs}`,
-    `set lock_timeout = ${WRITE_LOCK_TIMEOUT_MS}`,
-    `set idle_in_transaction_session_timeout = ${WRITE_IDLE_IN_TX_MS}`,
-    ...sessionSettingsFor("postgres", { schema: target.settings.schema, scope: "session" }),
+    `set local statement_timeout = ${statementMs}`,
+    `set local lock_timeout = ${WRITE_LOCK_TIMEOUT_MS}`,
+    `set local idle_in_transaction_session_timeout = ${WRITE_IDLE_IN_TX_MS}`,
+    ...sessionSettingsFor("postgres", { schema: target.settings.schema, scope: "local" }),
   ];
 }
 
@@ -640,17 +639,20 @@ async function withPostgresDedicated<T>(
       if (!reused) await client.unsafe("select 1");
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
-    const setup = pgWriteSetup(target, statementMs);
-    const setupKey = setup.join("; ");
-    if (pgWriteReady.get(reserved) !== setupKey) {
-      await reserved.unsafe(setupKey).simple();
-      pgWriteReady.set(reserved, setupKey);
-    }
+    // SET LOCAL after BEGIN, in one simple-protocol round trip. Session-level SET
+    // before BEGIN is unsafe on PgBouncer / Supavisor transaction mode (port 6543).
+    const setupSql = pgWriteSetup(target, statementMs).join("; ");
+    let localReady = false;
     const run = async (sql: string, params: unknown[] = [], simple = false) => {
       noteCommit(gate, sql);
       try {
         const query = reserved!.unsafe(sql, params);
-        return await (simple ? query.simple() : query);
+        const result = await (simple || params.length === 0 ? query.simple() : query);
+        if (!localReady && /^\s*begin\b/i.test(sql)) {
+          localReady = true;
+          await reserved!.unsafe(setupSql).simple();
+        }
+        return result;
       } catch (error) {
         throw commitFailure(gate, error);
       }
@@ -662,11 +664,16 @@ async function withPostgresDedicated<T>(
     if (reserved && reused) {
       try {
         await reserved.unsafe("rollback");
+        // SET LOCAL dies with the transaction. A leftover READ ONLY, open txn or
+        // altered isolation means the connection is dirty and must not re-enter the pool.
+        const probe = await reserved.unsafe(
+          "select current_setting('transaction_read_only') as ro, txid_current_if_assigned() is not null as in_txn",
+        ) as Record<string, unknown>[];
+        const row = probe[0] ?? {};
+        if (String(row.ro) === "on" || row.in_txn === true || row.in_txn === "t") dirty = true;
       } catch {
-        // COMMIT already ended the transaction, or the connection is gone.
+        dirty = true;
       }
-      // Keep the write-pool GUCs. RESET ALL forced a full SET round on every
-      // execute_on_allow / rollback apply. Timeouts stay in force for the next checkout.
     }
     try {
       reserved?.release();

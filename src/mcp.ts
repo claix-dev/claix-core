@@ -3,7 +3,7 @@
 // the same JSON-RPC over stdio for clients that launch a local process.
 import type { CoreContext } from "./context.ts";
 import { checkSql, parseCheckRequest } from "./guard/handler.ts";
-import { parseActorId } from "./guard/tenant.ts";
+import { parseActorId, parseTaskId } from "./guard/tenant.ts";
 import { errorBody, HttpError } from "./http.ts";
 import { findAgent, parseRetrieveRequest, retrieve, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
@@ -82,6 +82,7 @@ function tools(ctx: CoreContext) {
           dry_run: { type: "boolean", description: "When true, run the full READ ONLY preflight and return changes_preview without writing, capturing rollback, consuming recent_actions, or opening an approval." },
           expected_witness: { type: "string", description: "Optional sha256:... state_witness from a previous preview or check. A mismatch denies with preview_state_drift." },
           preview_id: { type: "string", description: "Optional preview_id from claix_preview_write. Chain preview then execute: call claix_preview_write, then claix_guard_check with the same sql/params and this preview_id (or expected_witness)." },
+          task_id: { type: "string", description: "Optional task id. recent_actions scope task counts only this task. Required when a rule uses scope: task." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -100,6 +101,7 @@ function tools(ctx: CoreContext) {
         properties: {
           sql: { type: "string", description: "The exact statement you intend to run." },
           params: { type: "array", items: {}, description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
+          task_id: { type: "string", description: "Optional task id. recent_actions scope task counts only this task. Required when a rule uses scope: task." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -135,6 +137,8 @@ function tenantFromStdioEnv(): RetrieveTenantInput {
 export type McpCallOptions = {
   /** From x-claix-actor-id (HTTP) or CLAIX_ACTOR_ID (stdio). */
   actorId?: string | null;
+  /** From x-claix-task-id (HTTP) or CLAIX_TASK_ID (stdio). Tool arg task_id wins when both are absent from the other. */
+  taskId?: string | null;
   /** Only the stdio server may fall back to CLAIX_TENANT_* in the process environment. */
   stdio?: boolean;
 };
@@ -170,7 +174,11 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
         );
       }
       const body = name === PREVIEW_TOOL ? { ...input, dry_run: true } : input;
-      result = await checkSql(ctx, parseCheckRequest(body), { tenant: tenantFor(), actorId: options.actorId ?? null }) as Record<string, unknown>;
+      const request = parseCheckRequest(body);
+      if (request.taskId && options.taskId && request.taskId !== options.taskId) {
+        throw new HttpError(400, "task_id_mismatch", "Tool task_id and header x-claix-task-id must match.");
+      }
+      result = await checkSql(ctx, request, { tenant: tenantFor(), actorId: options.actorId ?? null, taskId: request.taskId ?? options.taskId ?? null }) as Record<string, unknown>;
     } else {
       return null;
     }
@@ -261,7 +269,8 @@ export function serveMcpStdio(ctx: CoreContext) {
           return;
         }
         const actor = parseActorId(process.env.CLAIX_ACTOR_ID);
-        const response = await handleMcpBody(ctx, parsed, undefined, { stdio: true, actorId: actor === "invalid" ? null : actor });
+        const task = parseTaskId(process.env.CLAIX_TASK_ID);
+        const response = await handleMcpBody(ctx, parsed, undefined, { stdio: true, actorId: actor === "invalid" ? null : actor, taskId: task === "invalid" ? null : task });
         if (response) send(response);
       });
     }

@@ -229,3 +229,8 @@ export function parseActorId(raw: string | undefined): string | null | "invalid"
   if (value.length > 200 || value.includes("\0")) return "invalid";
   return value;
 }
+
+/** Same shape as actor ids: optional, trimmed, fail-closed when malformed. */
+export function parseTaskId(raw: string | undefined): string | null | "invalid" {
+  return parseActorId(raw);
+}

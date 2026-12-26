@@ -101,6 +101,7 @@ export type CheckInput = {
   actions?: ActionWindowStore;
   actorId?: string | null;
   tenantKey?: string | null;
+  taskId?: string | null;
   /** When set, allowed writes capture reverse SQL under the given decision id. */
   rollback?: { decisionId: string; defaults: RollbackDefaults };
   /**
@@ -197,6 +198,7 @@ async function attachRollback(
       tenantId: tenantIdOf(input.tenant),
       casColumns: table && analysis.kind === "dml" ? scopedWitnessColumns(matching, table, analysis, input.dialect, input.tenant ? tenantColumns(input.tenant, table.schema, table.name) : [], witnessModeOf(matching)) : undefined,
       ignoreColumns: input.rollback?.defaults.ignoreColumns,
+      maxCaptureBytes: input.rollback.defaults.maxCaptureBytes,
     });
     return { ...result, rollback };
   } catch (error) {
@@ -250,7 +252,7 @@ function recentKeys(expr: Expr): RecentKey[] {
   const keys: RecentKey[] = [];
   visit(expr, (node) => {
     if (node.op !== "recent_actions") return;
-    const scope = node.scope === "tenant" || node.scope === "actor" ? node.scope : "global";
+    const scope = node.scope === "tenant" || node.scope === "actor" || node.scope === "task" ? node.scope : "global";
     const maxSum = node.max_sum && typeof node.max_sum === "object"
       ? node.max_sum as RecentKey["maxSum"]
       : undefined;
@@ -300,6 +302,10 @@ async function openWindow(
       const reason = "A rule scopes recent_actions to the tenant, but tenant headers are missing. Guard denies the write.";
       return decision(false, "missing_tenant", reason, { operation, table, violations: [statementViolation("missing_tenant", reason)] });
     }
+    if (key.scope === "task" && !input.taskId) {
+      const reason = "A rule scopes recent_actions to the task, but task_id is missing. Guard denies the write.";
+      return decision(false, "missing_task_id", reason, { operation, table, violations: [statementViolation("missing_task_id", reason)] });
+    }
   }
   const recent = new Map<string, number>();
   if (input.frozenRecent) return { recent: input.frozenRecent, reservation: null };
@@ -316,6 +322,7 @@ async function openWindow(
         scope: key.scope,
         tenant: input.tenantKey,
         actor: input.actorId,
+        task: input.taskId,
       }, input.windowHeld ? reserveKey : undefined));
     }
     if (input.windowHeld) return { recent, reservation: null };
@@ -330,6 +337,7 @@ async function openWindow(
         sums: {},
         tenant: input.tenantKey ?? null,
         actor: input.actorId ?? null,
+        task: input.taskId ?? null,
       })
       : null;
     return { recent, reservation };
@@ -391,6 +399,7 @@ async function enforceCaps(
       scope: key.scope,
       tenant: input.tenantKey,
       actor: input.actorId,
+      task: input.taskId,
     };
     if (key.maxRows !== undefined) {
       const used = input.actions ? input.actions.sumRows(query, input.windowHeld ? input.decisionId ?? input.rollback?.decisionId : undefined) : 0;

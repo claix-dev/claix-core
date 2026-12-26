@@ -10,8 +10,11 @@ import type { Analysis, LiveTable } from "../types.ts";
 import {
   type Cell,
   failRollback,
+  addCaptureBytes,
+  captureByteLimit,
   MAX_CAPTURE_BYTES,
   MAX_SQL_BYTES,
+  payloadTooLarge,
   type MysqlApplyColumn,
   type MysqlApplyMeta,
   RollbackApplyRefused,
@@ -392,7 +395,7 @@ export function temporalText(col: { fsp: number }, value: unknown): string | nul
     : match[1];
 }
 
-function valueFor(col: Column, value: unknown): Cell {
+function valueFor(col: Column, value: unknown, cap = MAX_CAPTURE_BYTES): Cell {
   if (value === null && col.nullable) return null;
   if (col.kind === "integer") {
     const exact = integer(value);
@@ -413,7 +416,7 @@ function valueFor(col: Column, value: unknown): Cell {
   }
   if (
     typeof value !== "string" || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value) ||
-    value.length > MAX_CAPTURE_BYTES ||
+    value.length > cap ||
     [...value].length > col.chars || encoder.encode(value).length > col.bytes
   ) return ambiguous();
   return hex(value);
@@ -429,6 +432,7 @@ function readPlan(
   columns: Column[],
   pk: number[],
   maxRows: number,
+  cap = MAX_CAPTURE_BYTES,
 ): Plan {
   // Comments and nonstandard line terminators can tokenize differently under
   // different client encodings. Values containing them can still be bound.
@@ -495,9 +499,9 @@ function readPlan(
     ) return requiresPk();
     else return ambiguous();
     if (raw === null && columns[i].pk) return requiresPk();
-    const cell = valueFor(columns[i], raw);
+    const cell = valueFor(columns[i], raw, cap);
     boundBytes += (cell?.length ?? 0) / 2;
-    if (boundBytes > MAX_CAPTURE_BYTES) return unverified();
+    if (boundBytes > cap) payloadTooLarge();
     return cell;
   };
   const list = <T>(item: () => T): T[] => {
@@ -621,7 +625,9 @@ export async function captureMysql(
   table: LiveTable,
   maxRows: number,
   rowsOnly = false,
+  maxCaptureBytes?: number,
 ): Promise<MysqlRollbackCapture> {
+  const cap = captureByteLimit(maxCaptureBytes);
   const read = session.rollbackRead?.bind(session);
   if (
     !read || table.kind !== "table" || !namePattern.test(table.schema) ||
@@ -698,7 +704,7 @@ export async function captureMysql(
     pk.length === 0 ||
     pk.some((i) => columns[i].kind !== "integer" || columns[i].nullable)
   ) return requiresPk();
-  const plan = readPlan(sql, params, dml, columns, pk, maxRows);
+  const plan = readPlan(sql, params, dml, columns, pk, maxRows, cap);
   const upsert = plan.operation === "insert" && plan.duplicate !== null;
   if (upsert && metadata.some((m) => flag(m.competing_unique))) {
     return ambiguous();
@@ -731,9 +737,9 @@ export async function captureMysql(
   const where = keys.map(() => `(${matchingKeys(columns, pk, () => "?")})`)
     .join(" OR ");
   const captured = await read(
-    `SELECT total_bytes > ${MAX_CAPTURE_BYTES} AS too_large, ${
+    `SELECT total_bytes > ${cap} AS too_large, ${
       fields.map(({ alias }) =>
-        `CASE WHEN total_bytes <= ${MAX_CAPTURE_BYTES} THEN ${alias} END AS ${alias}`
+        `CASE WHEN total_bytes <= ${cap} THEN ${alias} END AS ${alias}`
       ).join(", ")
     } FROM (
       SELECT ${encoded.join(", ")}, SUM(${
@@ -750,16 +756,17 @@ export async function captureMysql(
   const images = new Map<string, Image>();
   let bytes = 0;
   for (const row of captured) {
-    if (flag(row.too_large)) return unverified();
+    if (flag(row.too_large)) payloadTooLarge();
     const image = fields.map(({ alias }, i) => {
       const cell = row[alias];
       if (cell === null && columns[i].nullable) return null;
       if (
-        typeof cell !== "string" || cell.length > MAX_CAPTURE_BYTES * 2 ||
+        typeof cell !== "string" || cell.length > cap * 2 ||
         !hexPattern.test(cell) ||
-        valueFor(columns[i], unhex(cell)) !== cell
+        valueFor(columns[i], unhex(cell), cap) !== cell
       ) return unverified();
       bytes += cell.length / 2;
+      if (bytes > cap) payloadTooLarge();
       return cell;
     });
     const key = JSON.stringify(imageKeys(image, pk));
@@ -783,7 +790,7 @@ export async function captureMysql(
     after?.forEach((cell) => {
       bytes += (cell?.length ?? 0) / 2;
     });
-    if (bytes > MAX_CAPTURE_BYTES) return unverified();
+    if (bytes > cap) payloadTooLarge();
     rows.push({ before, after, keys: key });
   });
   return {
@@ -1097,7 +1104,7 @@ DELIMITER ;
 CALL ${routine}();
 DROP PROCEDURE ${routine};
 `;
-  if (encoder.encode(sql).length > MAX_SQL_BYTES) return unverified();
+  if (encoder.encode(sql).length > MAX_SQL_BYTES) payloadTooLarge();
   return { sql, scope: "rows", rowCount: c.rows.length };
 }
 

@@ -4,7 +4,7 @@
 // Limits are only as strong as the store is atomic. A check reads the window and
 // reserves its own slot in one synchronous step (reserve), so a concurrent check
 // already sees it. The slot is kept or dropped once the decision is final (settle).
-export type ActionScope = "global" | "tenant" | "actor";
+export type ActionScope = "global" | "tenant" | "actor" | "task";
 
 export type ActionEvent = {
   at: number;
@@ -14,6 +14,7 @@ export type ActionEvent = {
   sums: Record<string, number>;
   tenant: string | null;
   actor: string | null;
+  task?: string | null;
   /** Events merged into this one when old events are compacted. Absent means 1. */
   count?: number;
 };
@@ -26,6 +27,7 @@ export type ActionQuery = {
   scope: ActionScope;
   tenant?: string | null;
   actor?: string | null;
+  task?: string | null;
 };
 
 /** A pending event that already counts. set() fills in rows and sums once they are known. */
@@ -60,6 +62,7 @@ function matches(event: ActionEvent, query: ActionQuery, since: number): boolean
   if (query.sameTable && event.table !== query.table) return false;
   if (query.scope === "tenant") return event.tenant === query.tenant;
   if (query.scope === "actor") return event.actor === query.actor;
+  if (query.scope === "task") return (event.task ?? null) === (query.task ?? null);
   return true;
 }
 
@@ -76,7 +79,7 @@ function compact(events: ActionEvent[], bucketMs: number, keep: Set<ActionEvent>
       out.push(event);
       continue;
     }
-    const key = JSON.stringify([event.operation, event.table, event.tenant, event.actor, Math.floor(event.at / bucketMs)]);
+    const key = JSON.stringify([event.operation, event.table, event.tenant, event.actor, event.task ?? null, Math.floor(event.at / bucketMs)]);
     const into = merged.get(key);
     if (!into) {
       const copy = { ...event, sums: { ...event.sums }, count: event.count ?? 1 };

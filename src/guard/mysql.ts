@@ -7,6 +7,7 @@ import { dialectProfile, normalizeDialect } from "./dialect.ts";
 import { skipLineComment } from "../sql/line-comment.ts";
 import type { StructuralOperation } from "./statements.ts";
 import { type Analysis, Denied, type LiveColumn, type LiveTable, RESERVED_PREFIX, type RowSet, type TableName } from "./types.ts";
+import { denyVolatileMysqlWhere } from "./volatile.ts";
 
 export const MAX_MYSQL_INSERT_ROWS = 1000;
 const MAX_NESTING = 200;
@@ -1335,6 +1336,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
       limit: rest.limit,
       pins: pinsOf(rest.whereNode, params),
     };
+    denyVolatileMysqlWhere(toks, rest.where);
     return { kind: "dml", operation: "update", target, conflictUpdate: false, replace: false, plan, refs: [...p.refs] };
   }
 
@@ -1362,6 +1364,7 @@ export function analyzeMysql(sql: string, params: unknown[], mode: SqlMode = "my
     limit: rest.limit,
     pins: pinsOf(rest.whereNode, params),
   };
+  denyVolatileMysqlWhere(toks, rest.where);
   return { kind: "dml", operation: "delete", target, conflictUpdate: false, replace: false, plan, refs: [...p.refs] };
 }
 

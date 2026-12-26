@@ -27,6 +27,7 @@ import { applyMysqlRollback, mysqlPlanFromProbes } from "./mysql.ts";
 import { RollbackApplyRefused, type RollbackVerifyPlan } from "./types.ts";
 import { isExpired } from "./age.ts";
 import { probeInvariants } from "./invariants.ts";
+import { sessionSettingsFor } from "../../db/session-settings.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
@@ -72,16 +73,17 @@ const SETTLE_MS = PG_LOCK_TIMEOUT_MS + PG_STATEMENT_TIMEOUT_MS + 5_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Bounds every statement of the stored script inside its own transaction. */
-export function postgresApplyScript(sql: string): string {
+export function postgresApplyScript(sql: string, setup: string[] = []): string {
   const marker = "\nBEGIN;\n";
   const at = sql.indexOf(marker);
   if (at < 0) {
     throw new RollbackApplyRefused("rollback_integrity_failed", "The stored PostgreSQL script has no transaction block.");
   }
   const head = sql.slice(0, at + marker.length);
+  const local = setup.map((statement) => statement.endsWith(";") ? statement : `${statement};`).join("\n");
   return `${head}SET LOCAL lock_timeout = ${PG_LOCK_TIMEOUT_MS};\nSET LOCAL statement_timeout = ${PG_STATEMENT_TIMEOUT_MS};\n${
-    sql.slice(at + marker.length)
-  }`;
+    local ? `${local}\n` : ""
+  }${sql.slice(at + marker.length)}`;
 }
 
 type Attempt = { pgPid: number | null };
@@ -115,7 +117,10 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
   const dialect = record.dialect || dialectOf(target.settings.engine);
   const hasInvariants = !!record.invariants?.length;
   if (dialect === "postgres") {
-    const script = postgresApplyScript(sql);
+    const script = postgresApplyScript(sql, sessionSettingsFor("postgres", {
+      schema: record.probes?.schema || target.settings.schema,
+      scope: "local",
+    }));
     await withPostgresApply(target, async (client) => {
       const rows = await client.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid") as Record<string, unknown>[];
       const pid = Number(rows?.[0]?.pid);

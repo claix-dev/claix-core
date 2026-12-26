@@ -1,6 +1,6 @@
 import type { Session } from "../session.ts";
 import type { Analysis, LiveTable } from "../types.ts";
-import { type Cell, failRollback, MAX_CAPTURE_BYTES, MAX_SQL_BYTES, type RollbackArtifact } from "./types.ts";
+import { addCaptureBytes, captureByteLimit, type Cell, failRollback, MAX_CAPTURE_BYTES, MAX_SQL_BYTES, payloadTooLarge, type RollbackArtifact } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
 type Operation = "insert" | "update" | "delete";
@@ -523,9 +523,9 @@ function verifyComputed(expr: unknown, cols: Column[]) {
   p.end(false);
 }
 
-function targetMetadata(row: Obj | undefined, table: LiveTable): Target {
+function targetMetadata(row: Obj | undefined, table: LiveTable, cap = MAX_CAPTURE_BYTES): Target {
   if (
-    !row || typeof row.doc !== "string" || row.doc.length > MAX_CAPTURE_BYTES ||
+    !row || typeof row.doc !== "string" || row.doc.length > cap ||
     typeof row.signature !== "string" || !/^[0-9a-f]{64}$/iu.test(row.signature)
   ) return ambiguous();
   const doc = JSON.parse(row.doc) as Obj;
@@ -619,6 +619,7 @@ function snapshotSql(
   operation: Operation,
   plan: ReturnType<typeof parseWrite>,
   maxRows: number,
+  cap = MAX_CAPTURE_BYTES,
 ): string {
   const { cols, written, values, sets, where } = plan;
   const table = qualified(target);
@@ -686,7 +687,7 @@ function snapshotSql(
   return `SELECT q.row_total, q.byte_total, q.occupied, q.invalid, q.lossy,
     ${
     wireFields.map((f) =>
-      `CASE WHEN q.row_total <= ${maxRows} AND q.byte_total <= ${MAX_CAPTURE_BYTES}
+      `CASE WHEN q.row_total <= ${maxRows} AND q.byte_total <= ${cap}
       THEN CONVERT(varchar(max), q.${f}, 1) END AS ${f}`
     ).join(",\n    ")
   }
@@ -720,6 +721,7 @@ function captureImages(
   operation: Operation,
   cols: Column[],
   maxRows: number,
+  cap = MAX_CAPTURE_BYTES,
 ): Image[] {
   if (
     rows.length > maxRows || rows.some((r) => Number(r.row_total) > maxRows)
@@ -740,16 +742,18 @@ function captureImages(
     const raw = cell(r, `b_${f}`);
     const value = cell(r, `v_${f}`);
     if ((raw === null) !== (value === null)) invalidCapture();
-    bytes += ((raw?.length ?? 0) + (value?.length ?? 0)) / 2;
-    if (bytes > MAX_CAPTURE_BYTES) invalidCapture();
+    bytes = addCaptureBytes(bytes, ((raw?.length ?? 0) + (value?.length ?? 0)) / 2, cap);
     return { raw, value };
   };
   return rows.map((r) => {
     if (
       Number(r.row_total) !== rows.length || r.byte_total == null ||
       !Number.isSafeInteger(Number(r.byte_total)) || Number(r.byte_total) < 0 ||
-      Number(r.byte_total) > MAX_CAPTURE_BYTES || r.lossy !== 0
-    ) invalidCapture();
+      Number(r.byte_total) > cap || r.lossy !== 0
+    ) {
+      if (Number(r.byte_total) > cap) payloadTooLarge();
+      invalidCapture();
+    }
     if (r.occupied !== 0 || r.invalid !== 0) ambiguous();
     const before = operation === "insert" ? [] : cols.map((_, i) => frame(r, `o_${i}`));
     const after = operation === "delete" ? [] : cols.map((_, i) => frame(r, `n_${i}`));
@@ -881,7 +885,7 @@ BEGIN CATCH
   THROW;
 END CATCH;
 `;
-  if (new TextEncoder().encode(sql).length > MAX_SQL_BYTES) invalidCapture();
+  if (new TextEncoder().encode(sql).length > MAX_SQL_BYTES) payloadTooLarge();
   return { sql, scope: "rows", rowCount: rows.length };
 }
 
@@ -899,7 +903,9 @@ export async function prepareSqlServerRollback(
   casColumns: string[] = [],
   ignoreColumns: string[] = [],
   operationHint: "insert" | "update" | "delete" = "update",
+  maxCaptureBytes?: number,
 ): Promise<RollbackArtifact> {
+  const cap = captureByteLimit(maxCaptureBytes);
   if (
     !session.rollbackRead || !Number.isSafeInteger(maxRows) || maxRows < 1 ||
     maxRows > 25_000 ||
@@ -911,10 +917,10 @@ export async function prepareSqlServerRollback(
   const args = [table.schema, table.name];
   const first = await session.rollbackRead(meta, args);
   if (first.length !== 1) return ambiguous();
-  const target = targetMetadata(first[0], table);
+  const target = targetMetadata(first[0], table, cap);
   const plan = parseWrite(p, operation, target, maxRows);
   const rows = await session.rollbackRead(
-    snapshotSql(target, operation, plan, maxRows),
+    snapshotSql(target, operation, plan, maxRows, cap),
     params,
   );
   // A second metadata read closes over capture-time DDL that would otherwise
@@ -924,7 +930,7 @@ export async function prepareSqlServerRollback(
     last.length !== 1 || last[0].signature !== target.signature ||
     last[0].doc !== first[0].doc
   ) return ambiguous();
-  const images = captureImages(rows, operation, plan.cols, maxRows);
+  const images = captureImages(rows, operation, plan.cols, maxRows, cap);
   if (operation === "insert" && images.length !== plan.values.length) {
     return invalidCapture();
   }
