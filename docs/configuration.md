@@ -123,7 +123,7 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 
 A key on the other scope gets `403 insufficient_scope`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`).
 
-Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`.
+Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.1` (`npx @claix-dev/core@0.4.1`, `ghcr.io/claix-dev/claix-core:0.4.1`).
 
 ## `claix init --introspect`
 

@@ -1,6 +1,6 @@
 # Rollbacks
 
-Guard can capture inverse SQL when a covering rule sets `rollback: true`. Apply restores that SQL after a READ ONLY verify. Capture, verify and apply stay on the database path: see [configuration.md](configuration.md#rollback-archive-claixrollbackyaml).
+Guard can capture inverse SQL when a covering rule sets `rollback: true`. Apply restores that SQL after a READ ONLY verify. Capture, verify and apply stay on the database path: see [configuration.md](configuration.md#rollback-archive-claixrollbackyaml). Session-level undo for one agent task is [Task undo](#task-undo): a shared `task_id` records each executed write, and Core can fold or revert that chain `N → 1`.
 
 Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
 

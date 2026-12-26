@@ -1,6 +1,6 @@
 # Claix Core
 
-> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow.
+> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow. 0.4.1 adds Managed CAS Execution and session-level task undo.
 
 ```sh
 npx @claix-dev/core demo
@@ -13,10 +13,18 @@ Node 22.13+. No Docker and no model key. The sandbox runs Retrieve, Guard, `exec
 The agent talks to Claix. Claix talks to your database.
 
 1. **Retrieve** — `POST /retrieve/{agent}` runs scoped reads. Column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL, so an outer `WHERE` / `LIKE` cannot probe the raw value.
-2. **Guard** — `POST /check-sql` parses the statement with the database AST, rebuilds the rows it would touch, and allows only YAML permissions in Git. Optional `plan_guard` runs `EXPLAIN` (never `EXPLAIN ANALYZE`) and can require FK indexes. Allow and `needs_approval` return a redacted `changes_preview`. `dry_run: true` and MCP `claix_preview_write` run that preflight with no write, no rollback file and no approval.
-3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. `max_age` expires the artifact. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
+2. **Guard** — `POST /check-sql` parses the statement with the database AST, rebuilds the rows it would touch, and allows only YAML permissions in Git. Default is Read-Only Advisory (`execute_on_allow: false`). Managed CAS Execution (`execute_on_allow: true`) rechecks in `READ COMMITTED` and pins the write to `(primary key + scoped witness)`. Allow and `needs_approval` return `state_witness` and a redacted `changes_preview`. `dry_run: true` and MCP `claix_preview_write` run that preflight with no write; a later execute can send `preview_id` or `expected_witness`.
+3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. A shared `task_id` records each executed write so `claix rollback task <task_id>` can verify or revert the chain `N → 1`. `max_age` expires the artifact. `max_capture_bytes` caps each statement. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
 
 `claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
+
+## 0.4.1
+
+0.4.1 is the release that pins managed writes to the rows Guard checked, and that can undo every executed write of one agent task.
+
+- **Managed CAS Execution.** `execute_on_allow: true` rechecks in `READ COMMITTED`, stores rollback from that read, then runs UPDATE/DELETE as a CAS on `(primary key + scoped witness)`. A concurrent change returns `state_changed`. The default remains Read-Only Advisory. Details: [docs/guards.md](docs/guards.md#write-modes-and-anti-toctou).
+- **Scoped `state_witness`.** Allow, check-only and `needs_approval` return `sha256:…`. Chain `dry_run` / `claix_preview_write` with `preview_id` or `expected_witness`. `updated_at` and `last_synced_at` stay out of the default scoped witness.
+- **Session-level task undo.** Pass `task_id`, `x-claix-task-id`, `--task-id` or MCP `task_id`. `claix rollback task <task_id> [--sql] [--apply] [--allow-partial]`, `/rollback/task/...` and MCP `claix_verify_task_rollback` / `claix_apply_task_rollback` fold and revert `N → 1`, isolated by tenant. Details: [docs/rollbacks.md](docs/rollbacks.md#task-undo).
 
 Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
@@ -35,8 +43,8 @@ Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.cl
 
 - A raw SQL MCP hands the agent the database. One injected instruction is a `DROP`, a `GRANT`, or a `DELETE` without a `WHERE`.
 - A second model in front of the SQL is not a control. It can be talked out of the rule, and it cannot prove which rows the statement touches.
-- **Guard** parses the statement with the database’s own AST, reads the rows it would change, and evaluates rules you committed to Git — with no model call.
-- **Rollback** (opt-in per guard) builds the inverse SQL before the write runs: local `.sql.gz` archive, optional HTTPS webhook, or both — keyed by the same `decision_id` / `log_id` as `traces.jsonl`. That is the difference between “read-only role / RLS” and a recoverable agent write.
+- **Guard** parses the statement with the database’s own AST, reads the rows it would change, and evaluates rules you committed to Git — with no model call. Managed writes recheck those rows in `READ COMMITTED` and apply a CAS on the primary key plus the scoped witness, so a concurrent change fails closed (`state_changed`).
+- **Rollback** (opt-in per guard) builds the inverse SQL before the write runs: local `.sql.gz` archive, optional HTTPS webhook, or both — keyed by the same `decision_id` / `log_id` as `traces.jsonl`. A shared `task_id` groups the writes of one agent task and can restore them together, isolated by tenant.
 - **Retrieve** keeps reads in a scoped agent file so a portal cannot see another customer’s rows. Masks sit in the derived table, so a `LIKE` on `customer_email` cannot recover the address.
 
 ## 60 seconds
@@ -108,7 +116,7 @@ curl -s localhost:8787/retrieve/acme-portal \
 { "rows": [] }
 ```
 
-Without Docker: `npx -y @claix-dev/core` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
+Without Docker: `npx -y @claix-dev/core@0.4.1` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core:0.4.1`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
 
 ## Operator commands
 
@@ -249,7 +257,7 @@ Copy this into Claude Desktop, Claude Code, or Cursor. The `env` block is requir
   "mcpServers": {
     "claix": {
       "command": "npx",
-      "args": ["-y", "@claix-dev/core", "mcp"],
+      "args": ["-y", "@claix-dev/core@0.4.1", "mcp"],
       "env": {
         "CLAIX_CONFIG_DIR": "/absolute/path/to/claix",
         "CLAIX_DB_ENGINE": "postgres",
@@ -372,7 +380,7 @@ Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core:0.4.0
+    image: ghcr.io/claix-dev/claix-core:0.4.1
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}

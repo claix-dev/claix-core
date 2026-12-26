@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- Anti-TOCTOU writes: Read-Only Advisory (`execute_on_allow: false`) stays the default. Managed CAS Execution (`execute_on_allow: true`) rechecks in READ COMMITTED, persists rollback from that read, and pins UPDATE/DELETE to `(primary key + scoped witness)`. The table needs a primary key (`execute_on_allow_requires_pk` otherwise).
+- `state_witness` (`sha256:…`) is returned on allow, check-only and `needs_approval`. Approvals store that hash. A later execute can send `preview_id` or `expected_witness` from `dry_run` / MCP `claix_preview_write`. A moved scoped witness is `preview_state_drift` or `approval_state_drift`. `updated_at` and `last_synced_at` stay out of the default scoped witness.
+- UPDATE/DELETE whose `WHERE` calls a volatile function is `volatile_predicate_denied`. Empty or invalid `expected_witness` is `400`.
+- Session-level undo: a shared `task_id` records `task_seq` per tenant under `(task_id, tenant_key, task_seq)`. `recent_actions` accepts `scope: task`. `GET /rollback/task/:taskId`, `POST /rollback/task/:taskId/verify`, `POST /rollback/task/:taskId/apply`, `claix rollback task <task_id> [--sql] [--apply] [--allow-partial]` and MCP `claix_verify_task_rollback` / `claix_apply_task_rollback` fold and revert `N → 1` in one transaction. Isolation, `max_task_steps`, LIFO holes and primary-key mutation fail closed. Redeem after a reverted task is `approval_task_reverted`.
+- Rollback `max_capture_bytes` (default 32 MiB) caps each statement. Combined task `--sql` emits one outer transaction and no inner `START TRANSACTION` markers.
+- MCP `claix_retrieve_ask` marks row values as `UNTRUSTED_DATA`. Retrieve PII masks stay in the derived-table SQL.
+- Persistent PostgreSQL write pools warm each slot once at create. Later writes reuse those connections. Live-pool bench numbers are in the README Performance table.
+
 ## 0.4.0
 
 - Retrieve column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL projection, so an outer `WHERE` / `LIKE` cannot probe the raw value. `email` fails closed to `[REDACTED]` on a second `@`, a space or a line break. Raw responses list `masked_columns` when a mask was used.
@@ -11,12 +21,6 @@
 - Persistent processes (`claix serve`, `claix mcp`) reuse a live database pool. Catalog cache (15 s) stores table metadata plus inbound FK, trigger and rewrite-rule side effects. The write-transaction recheck skips rebuilding `changes_preview`.
 - Guard fail-closed hardening: TDS `DATE` drift, Unicode comment bypasses, concurrent `recent_actions` rechecks, `FOR KEY SHARE` / `HOLDLOCK` / `TABLOCKX`, and `:pk` inside Postgres dollar quotes. `claix doctor` fails closed when MySQL lists a table but hides its columns.
 - Honest live-pool latency bench: `npm run bench` (PostgreSQL 17, 10,000 rows, 1,000 iterations). See the Performance table in the README.
-- Anti-TOCTOU writes: `execute_on_allow` rechecks in READ COMMITTED, pins UPDATE/DELETE with a per-row CAS, and stores a scoped `state_witness`. Approvals, `preview_id` and `expected_witness` refuse `approval_state_drift` / `preview_state_drift` when those columns move. `updated_at` and `last_synced_at` stay out of the default scoped witness. Rollback apply rechecks sibling invariants inside the same `BEGIN`. `claix doctor` errors with `execute_on_allow_requires_pk` when a write-enabled table has no primary key.
-- Guard deny skips the witness read. Allow hashes `state_witness` in memory from the same projected rowset, bound to the statement hash and tenant. `execute_on_allow` captures rollback only inside the write transaction. CAS batches pin snapshot tuples and do not re-evaluate the original `WHERE`. Empty or invalid `expected_witness` is `400`.
-- PostgreSQL Guard, Retrieve and rollback sessions batch `SET LOCAL` into one round trip. Warm capture reuses the catalog rollback signature and skips redundant `set_config` when the session GUCs already match.
-- Session-level undo: a shared `task_id` records `task_seq` per tenant. `GET /rollback/task/:taskId`, `POST /rollback/task/:taskId/verify`, `POST /rollback/task/:taskId/apply`, `claix rollback task` and MCP `claix_verify_task_rollback` / `claix_apply_task_rollback` fold and revert `N → 1` in one transaction. Isolation, `max_task_steps`, LIFO holes and primary-key mutation fail closed.
-- MCP `claix_retrieve_ask` marks row values as `UNTRUSTED_DATA`. UPDATE/DELETE with a volatile `WHERE` function is `volatile_predicate_denied`.
-- Persistent PostgreSQL write pools warm each slot once at create. Later writes reuse those connections.
 
 ## 0.3.0
 
