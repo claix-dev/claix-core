@@ -60,6 +60,7 @@ export type MysqlRollbackPlan = {
   upsert: boolean;
   rowsOnly: boolean;
   rows: Change[];
+  cas?: number[];
 };
 
 export type MysqlRollbackCapture = Omit<MysqlRollbackPlan, "columns" | "rowsOnly"> & {
@@ -830,6 +831,7 @@ function toPlan(c: MysqlRollbackCapture): MysqlRollbackPlan {
     upsert: c.upsert,
     rowsOnly: c.rowsOnly === true,
     rows: c.rows,
+    cas: c.cas,
   };
 }
 
@@ -909,6 +911,10 @@ export function mysqlPlanFromProbes(probes: RollbackVerifyPlan): MysqlRollbackPl
     upsert: meta.upsert === true,
     rowsOnly: meta.rowsOnly === true,
     rows,
+    cas: probes.casColumns?.flatMap((name) => {
+      const index = columns.findIndex((col) => col.name === name);
+      return index < 0 ? [] : [index];
+    }),
   };
 }
 
@@ -943,9 +949,10 @@ function rollbackSteps(p: MysqlRollbackPlan): Step[] {
   const target = qualified(p.schema, p.table);
   const names = p.columns.map((col) => quoteMysql(col.name));
   const where = (r: Change) => matchingKeys(p.columns, p.pk, (j) => r.keys[j]);
+  const casIdx = p.cas?.length ? p.cas : p.columns.map((_, i) => i);
   const exactImage = (image: Image) =>
-    image.map((cell, i) =>
-      `(${binary(names[i])} <=> ${cell === null ? "NULL" : `X'${cell}'`})`
+    casIdx.map((i) =>
+      `(${binary(names[i])} <=> ${image[i] === null ? "NULL" : `X'${image[i]}'`})`
     ).join(" AND ");
   const dml = (r: Change): string => {
     if (!r.before) return `DELETE FROM ${target} WHERE ${where(r)} AND ${exactImage(r.after!)}`;
@@ -955,10 +962,10 @@ function rollbackSteps(p: MysqlRollbackPlan): Step[] {
       })`;
     }
     const after = r.after;
-    // ON UPDATE columns are always assigned so the server cannot rewrite them.
+    // Restore only columns the original write changed. Noise timestamps stay as the app left them.
     return `UPDATE ${target} SET ${
       r.before.flatMap((cell, i) =>
-        cell === after[i] && !p.columns[i].onUpdate ? [] : [`${names[i]} = ${sqlValue(p.columns[i], cell)}`]
+        cell === after[i] ? [] : [`${names[i]} = ${sqlValue(p.columns[i], cell)}`]
       ).join(", ")
     } WHERE ${where(r)} AND ${exactImage(after)}`;
   };
@@ -1035,9 +1042,10 @@ export function emitMysqlRollbackSql(
   );
   const names = c.columns.map((col) => quoteMysql(col.name));
   const where = (r: Change) => matchingKeys(c.columns, c.pk, (j) => r.keys[j]);
+  const casIdx = c.cas?.length ? c.cas : c.columns.map((_, i) => i);
   const exactImage = (image: Image) =>
-    image.map((cell, i) =>
-      `(${binary(names[i])} <=> ${cell === null ? "NULL" : `X'${cell}'`})`
+    casIdx.map((i) =>
+      `(${binary(names[i])} <=> ${image[i] === null ? "NULL" : `X'${image[i]}'`})`
     ).join(" AND ");
   const diagnostics = (reason: string) =>
     `SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Claix rollback: ${reason}';`;
@@ -1093,10 +1101,11 @@ DROP PROCEDURE ${routine};
   return { sql, scope: "rows", rowCount: c.rows.length };
 }
 
-const sameImage = (row: RecordRow | undefined, image: Image | null, width: number) => {
+const sameImage = (row: RecordRow | undefined, image: Image | null, width: number, cas?: number[]) => {
   if (image === null) return row === undefined;
   if (row === undefined) return false;
-  for (let i = 0; i < width; i++) {
+  const indexes = cas?.length ? cas : Array.from({ length: width }, (_, i) => i);
+  for (const i of indexes) {
     const live = row[`c_${i}`];
     const cell = live === null || live === undefined ? null : String(live).toUpperCase();
     if (cell !== image[i]) return false;
@@ -1113,17 +1122,19 @@ const sameImage = (row: RecordRow | undefined, image: Image | null, width: numbe
 export async function applyMysqlRollback(
   conn: Pick<MysqlConnection, "query" | "write" | "rollback" | "commit">,
   plan: MysqlRollbackPlan,
+  hooks?: { beforeDml?: () => Promise<void>; afterDml?: () => Promise<void> },
 ): Promise<number> {
   const steps = rollbackSteps(plan);
   if (!steps.length) return 0;
   for (const statement of MYSQL_ROLLBACK_SESSION) await conn.query(statement);
-  await conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
   await conn.query("START TRANSACTION READ WRITE");
   try {
+    let ranDml = false;
     for (const step of steps) {
       if (step.kind === "row") {
         const [rows] = await conn.query(rowSelect(plan, step.row));
-        if (rows.length > 1 || !sameImage(rows[0], step.image, plan.columns.length)) {
+        if (rows.length > 1 || !sameImage(rows[0], step.image, plan.columns.length, plan.cas)) {
           throw step.phase === "pre"
             ? new RollbackApplyRefused("rollback_drifted", "The live rows no longer match the captured post-image.")
             : new RollbackApplyRefused(
@@ -1140,12 +1151,15 @@ export async function applyMysqlRollback(
           );
         }
       } else {
+        if (!ranDml && hooks?.beforeDml) await hooks.beforeDml();
+        ranDml = true;
         const affected = await conn.write(step.sql);
         if (affected !== 1) {
           throw new RollbackApplyRefused("rollback_drifted", "The inverse write did not match exactly one row.");
         }
       }
     }
+    if (hooks?.afterDml) await hooks.afterDml();
     await conn.commit();
   } catch (error) {
     await conn.rollback().catch(() => {});

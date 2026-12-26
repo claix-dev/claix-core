@@ -19,6 +19,10 @@ import {
 import { ParamError, pgParam, sqliteBound, sqlServerExec, sqlServerParts } from "../db/params.ts";
 import { wrapCatalogSession } from "../catalog/cache.ts";
 import { maskSecrets, mysqlSession, pgSession, type Session, sqliteSession, sqlServerSession } from "./session.ts";
+import { buildCasBatches, readCasRows } from "./cas.ts";
+import { casColumnsFor, setColumnsOf, whereColumnsOf } from "./witness.ts";
+import { buildMysqlRows, type MysqlPlan } from "./mysql.ts";
+import { buildPgRows, type PgPlan } from "./pg.ts";
 
 export const DB_PERMISSION_DENIED =
   "The Claix database role does not have permission to execute this statement. Grant the needed INSERT, UPDATE, or DELETE privileges to that role.";
@@ -31,7 +35,8 @@ export type ExecuteFailCode =
   | "state_changed"
   | "write_timeout"
   | "outcome_unknown"
-  | "bad_params";
+  | "bad_params"
+  | "rollback_webhook_failed";
 export type ExecuteFail = {
   ok: false;
   code: ExecuteFailCode;
@@ -65,6 +70,9 @@ export type ExecuteInput = {
   expected: number;
   dialect: Dialect;
   verify?: WriteVerify;
+  /** Persist the write-time rollback artifact before the CAS DML. A throw rolls the SQL transaction back. */
+  persist?: (decision: Decision) => Promise<void>;
+  expectedWitness?: string | null;
 };
 
 const PERMISSION_CODES = new Set([
@@ -144,6 +152,12 @@ function failFrom(error: unknown): ExecuteFail {
     };
   }
   if (error instanceof StateChanged) return { ok: false, code: "state_changed", reason: STATE_CHANGED, detail, applied: false };
+  if (error instanceof Error && error.message === "rollback_webhook_failed") {
+    return { ok: false, code: "rollback_webhook_failed", reason: "Guard could not deliver rollback SQL to the webhook, so the write was not applied.", detail, applied: false };
+  }
+  if (error instanceof Error && error.message === "rollback_capture_failed") {
+    return { ok: false, code: "execution_failed", reason: "Guard captured rollback SQL but could not save it, so the write was not applied.", detail, applied: false };
+  }
   const code = String((error as { code?: unknown })?.code ?? "");
   const errcode = Number((error as { errcode?: unknown })?.errcode);
   if (error instanceof ParamError || code === "bad_params" || code === "SQLITE_BIND") {
@@ -242,8 +256,8 @@ export function preimageOf(sql: string): string {
 }
 
 /** Re-evaluates the decision on the write transaction. Returns why it no longer holds, or null. */
-export async function recheckWrite(verify: WriteVerify, session: Session): Promise<string | null> {
-  // Recheck the locked rows, but keep the recent_actions slot reserved by the first
+export async function recheckWrite(verify: WriteVerify, session: Session, expectedWitness?: string | null): Promise<{ problem: string | null; again: Decision | null }> {
+  // Recheck the rows, but keep the recent_actions slot reserved by the first
   // check. Counting that slot again would make a write deny itself, and dropping the
   // store would skip max_rows against writes that committed after the preflight.
   const frozenRecent = verify.decision.recentCounts
@@ -253,30 +267,107 @@ export async function recheckWrite(verify: WriteVerify, session: Session): Promi
   let again = await check(input);
   if (!again.allowed) {
     const approved = verify.approvedRuleIds ? [...verify.approvedRuleIds].sort().join("\n") : null;
-    if (!again.needsApproval || approved === null || ruleIdsOf(again).join("\n") !== approved) return `verdict ${again.code}`;
+    if (!again.needsApproval || approved === null || ruleIdsOf(again).join("\n") !== approved) return { problem: `verdict ${again.code}`, again };
     again = await captureRollbackIfNeeded(input, { ...again, allowed: true, needsApproval: false, code: "allowed", violations: [] });
   }
   const before = verify.decision;
-  if ((again.rowCount ?? 0) !== (before.rowCount ?? 0)) return `row count ${before.rowCount ?? 0} -> ${again.rowCount ?? 0}`;
-  if ((again.pksHash ?? null) !== (before.pksHash ?? null)) return "primary key set changed";
-  if (before.rollback?.status === "ready") {
-    if (again.rollback?.status !== "ready") return `rollback ${again.rollback?.status ?? "missing"}`;
-    if (preimageOf(again.rollback.artifact.sql) !== preimageOf(before.rollback.artifact.sql)) return "pre-image changed";
+  if ((again.rowCount ?? 0) !== (before.rowCount ?? 0)) return { problem: `row count ${before.rowCount ?? 0} -> ${again.rowCount ?? 0}`, again };
+  if ((again.pksHash ?? null) !== (before.pksHash ?? null)) return { problem: "primary key set changed", again };
+  if ((before.stateWitness ?? null) && (again.stateWitness ?? null) !== (before.stateWitness ?? null)) {
+    return { problem: "state witness changed", again };
   }
-  return null;
+  if (expectedWitness && (again.stateWitness ?? null) !== expectedWitness) {
+    return { problem: "preview witness changed", again };
+  }
+  if (before.rollback?.status === "ready") {
+    if (again.rollback?.status !== "ready") return { problem: `rollback ${again.rollback?.status ?? "missing"}`, again };
+    // UPDATE pre-image now follows the scoped witness, so a noise column does not fail the write.
+    if (again.operation !== "update" && preimageOf(again.rollback.artifact.sql) !== preimageOf(before.rollback.artifact.sql)) {
+      return { problem: "pre-image changed", again };
+    }
+  }
+  return { problem: null, again };
 }
 
-async function verifyOn(verify: WriteVerify | undefined, session: () => Session) {
-  if (!verify) return;
-  const problem = await recheckWrite(verify, session());
+async function verifyOn(verify: WriteVerify | undefined, session: () => Session, expectedWitness?: string | null): Promise<Decision | null> {
+  if (!verify) return null;
+  const { problem, again } = await recheckWrite(verify, session(), expectedWitness);
   if (problem) throw new StateChanged(problem);
+  return again;
+}
+
+async function casWrite(
+  dialect: Dialect,
+  session: Session,
+  input: ExecuteInput,
+  analysis: Analysis | null,
+  runBatch: (sql: string, params: unknown[]) => Promise<number>,
+  snapshot?: Decision | null,
+): Promise<number> {
+  if (!analysis || analysis.kind !== "dml" || (analysis.operation !== "update" && analysis.operation !== "delete")) {
+    return await runBatch(input.sql, input.params);
+  }
+  const schema = analysis.target.schema;
+  const live = (await session.catalog(
+    schema ? [{ schema, name: analysis.target.name }] : [],
+    schema ? [] : [analysis.target.name],
+  )).find((table) => table.name.toLowerCase() === analysis.target.name.toLowerCase());
+  if (!live || live.columns.every((col) => !col.isPrimaryKey)) throw new StateChanged("execute_on_allow_requires_pk");
+  const witnessCols = snapshot?.witness?.columns
+    ?? input.verify?.decision.witness?.columns
+    ?? [...live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name), ...whereColumnsOf(dialect, analysis, live), ...setColumnsOf(dialect, analysis)];
+  const columns = casColumnsFor(analysis.operation, live, witnessCols, setColumnsOf(dialect, analysis));
+  const pinned = snapshot?.witness ?? input.verify?.decision.witness ?? null;
+  let casRows;
+  if (pinned) {
+    // Pin CAS to the PKs and cell values captured at recheck. Re-reading WHERE
+    // after persist would follow a same-count swap onto a different row.
+    casRows = pinned.rows.map((row) => ({
+      pk: row.pkRaw ?? row.pk,
+      values: Object.fromEntries(columns.map((name) => [name, row.raw?.[name] ?? null])),
+    }));
+  } else if (!input.verify) {
+    const read = session.rollbackRead?.bind(session);
+    if (!read) throw new StateChanged("cas read unavailable");
+    const needed = [...new Set([...columns, ...live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name)])];
+    const rows = dialect === "postgres"
+      ? await buildPgRows(analysis.plan as PgPlan, live, needed, input.params)
+      : buildMysqlRows(analysis.plan as MysqlPlan, live, needed, input.params, dialect === "sqlite" ? "sqlite" : dialect === "sqlserver" ? "sqlserver" : "mysql");
+    casRows = await readCasRows({
+      read,
+      dialect,
+      live,
+      rowsSql: rows.sql,
+      rowsParams: rows.params,
+      columns,
+      operation: analysis.operation,
+      index: rows.index,
+    });
+  } else {
+    throw new StateChanged("cas witness unavailable");
+  }
+  if (casRows.length !== input.expected) throw new Mismatch(casRows.length, input.expected);
+  if (casRows.length === 0) {
+    const read = session.rollbackRead?.bind(session);
+    if (!read) throw new StateChanged("cas read unavailable");
+    const needed = live.columns.filter((col) => col.isPrimaryKey).map((col) => col.name);
+    const rows = dialect === "postgres"
+      ? await buildPgRows(analysis.plan as PgPlan, live, needed, input.params)
+      : buildMysqlRows(analysis.plan as MysqlPlan, live, needed, input.params, dialect === "sqlite" ? "sqlite" : dialect === "sqlserver" ? "sqlserver" : "mysql");
+    const liveRows = await read(`SELECT * FROM (${rows.sql}) AS __claix_cas0`, rows.params);
+    if (liveRows.length !== 0) throw new Mismatch(liveRows.length, 0);
+    return 0;
+  }
+  const batches = buildCasBatches({ dialect, sql: input.sql, params: input.params, live, columns, rows: casRows });
+  let affected = 0;
+  for (const batch of batches) affected += await runBatch(batch.sql, batch.params);
+  return affected;
 }
 
 /**
- * Runs the approved DML in a SERIALIZABLE write transaction (BEGIN IMMEDIATE on
- * SQLite). With `verify`, the Guard decision is evaluated again inside the
- * transaction first, so the rows it reads stay locked (or, on PostgreSQL, any
- * later concurrent change aborts the commit) until the write commits.
+ * Runs the approved DML in a READ COMMITTED write transaction (BEGIN IMMEDIATE on
+ * SQLite). With `verify`, Guard re-evaluates the decision, persists rollback, then
+ * runs a PK-and-witness CAS so a concurrent change cannot swap the row set.
  */
 export async function executeApprovedWrite(target: Target, input: ExecuteInput): Promise<ExecuteOk | ExecuteFail> {
   const { expected, dialect } = input;
@@ -293,17 +384,12 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
     if (dialect === "postgres") {
       const params = input.params.map((value, i) => pgParam(value, i));
       const affected = await withPostgresWrite(target, async (run) => {
-        await run("begin isolation level serializable");
+        await run("begin isolation level read committed");
         try {
-          if (input.verify) {
-            // The recheck evaluates agent expressions; inside it nothing may write.
-            await run("savepoint claix_recheck");
-            await run("set local transaction_read_only = on");
-            await verifyOn(input.verify, () => wrapCatalogSession(pgSession(async (sql, p) => (await run(sql, p)).rows), target));
-            await run("rollback to savepoint claix_recheck");
-            await run("release savepoint claix_recheck");
-          }
-          const count = accept((await run(input.sql, params)).count);
+          const session = wrapCatalogSession(pgSession(async (sql, p) => (await run(sql, (p ?? []).map((value, i) => pgParam(value, i)))).rows), target);
+          const again = await verifyOn(input.verify, () => session, input.expectedWitness);
+          if (input.persist && again) await input.persist(again);
+          const count = accept(await casWrite("postgres", session, input, analysis, async (sql, p) => (await run(sql, p.map((value, i) => pgParam(value, i)))).count, again));
           await run("commit");
           return count;
         } catch (error) {
@@ -317,11 +403,13 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
     if (dialect === "mysql") {
       requireGuardCount(input.sql, input.params, mode);
       const affected = await withMysqlWrite(target, async (conn) => {
-        await conn.query("set transaction isolation level serializable");
+        await conn.query("set transaction isolation level read committed");
         await conn.query("start transaction");
         try {
-          await verifyOn(input.verify, () => wrapCatalogSession(mysqlSession(conn, database), target));
-          const count = accept(await conn.write(input.sql, input.params));
+          const session = wrapCatalogSession(mysqlSession(conn, database), target);
+          const again = await verifyOn(input.verify, () => session, input.expectedWitness);
+          if (input.persist && again) await input.persist(again);
+          const count = accept(await casWrite("mysql", session, input, analysis, (sql, p) => conn.write(sql, p), again));
           await conn.commit();
           return count;
         } catch (error) {
@@ -334,26 +422,29 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
 
     if (dialect === "sqlserver") {
       requireGuardCount(input.sql, input.params, "mssql");
-      const statement = input.sql.trim().replace(/;+\s*$/u, "");
-      const parts = sqlServerParts(statement, input.params, "mssql", { comments: "reject", single: true });
-      // The count comes back through an OUTPUT parameter read right after the
-      // statement, so DONE tokens from triggers cannot stand in for it.
-      const batch = `DECLARE @__claix_rc bigint; ${sqlServerExec({
-        statement: `${parts.statement}; SET @__claix_rc = @@ROWCOUNT`,
-        declarations: [...parts.declarations, "@__claix_rc bigint OUTPUT"],
-        values: [...parts.values, "@__claix_rc = @__claix_rc OUTPUT"],
-      })}; SELECT @__claix_rc AS claix_rowcount;`;
+      const runSqlServer = async (conn: { query: (sql: string) => Promise<[Record<string, unknown>[]]> }, sql: string, params: unknown[]) => {
+        const statement = sql.trim().replace(/;+\s*$/u, "");
+        const parts = sqlServerParts(statement, params, statement.includes("@p") || statement.includes("@P") ? "mssql" : "mssql", { comments: "reject", single: true });
+        const batch = `DECLARE @__claix_rc bigint; ${sqlServerExec({
+          statement: `${parts.statement}; SET @__claix_rc = @@ROWCOUNT`,
+          declarations: [...parts.declarations, "@__claix_rc bigint OUTPUT"],
+          values: [...parts.values, "@__claix_rc = @__claix_rc OUTPUT"],
+        })}; SELECT @__claix_rc AS claix_rowcount;`;
+        const [rows] = await conn.query(batch);
+        const reported = rows[0]?.claix_rowcount ?? rows[0]?.CLAIX_ROWCOUNT;
+        const count = Number(reported);
+        if (reported === undefined || reported === null || !Number.isSafeInteger(count)) {
+          throw new DbError("execution_failed", "The database did not report an affected-row count.");
+        }
+        return count;
+      };
       const affected = await withSqlServerWrite(target, async (conn) => {
-        await conn.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET XACT_ABORT ON; BEGIN TRANSACTION;");
+        await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET XACT_ABORT ON; BEGIN TRANSACTION;");
         try {
-          await verifyOn(input.verify, () => wrapCatalogSession(sqlServerSession(conn), target));
-          const [rows] = await conn.query(batch);
-          const reported = rows[0]?.claix_rowcount ?? rows[0]?.CLAIX_ROWCOUNT;
-          const count = Number(reported);
-          if (reported === undefined || reported === null || !Number.isSafeInteger(count)) {
-            throw new DbError("execution_failed", "The database did not report an affected-row count.");
-          }
-          accept(count);
+          const session = wrapCatalogSession(sqlServerSession(conn), target);
+          const again = await verifyOn(input.verify, () => session, input.expectedWitness);
+          if (input.persist && again) await input.persist(again);
+          const count = accept(await casWrite("sqlserver", session, input, analysis, (sql, p) => runSqlServer(conn, sql, p), again));
           await conn.query("COMMIT TRANSACTION;");
           return count;
         } catch (error) {
@@ -365,12 +456,16 @@ export async function executeApprovedWrite(target: Target, input: ExecuteInput):
     }
 
     requireGuardCount(input.sql, input.params, "sqlite");
-    const bound = sqliteBound(input.sql.trim().replace(/;+\s*$/u, ""), input.params, "sqlite", { single: true });
     const affected = await withSqliteWrite(target, async (conn) => {
       conn.exec("BEGIN IMMEDIATE");
       try {
-        await verifyOn(input.verify, () => wrapCatalogSession(sqliteSession(conn, target.settings.schema), target));
-        const count = accept(conn.run(bound.sql, bound.params).changes);
+        const session = wrapCatalogSession(sqliteSession(conn, target.settings.schema), target);
+        const again = await verifyOn(input.verify, () => session, input.expectedWitness);
+        if (input.persist && again) await input.persist(again);
+        const count = accept(await casWrite("sqlite", session, input, analysis, async (sql, p) => {
+          const bound = sqliteBound(sql.trim().replace(/;+\s*$/u, ""), p, "sqlite", { single: true });
+          return conn.run(bound.sql, bound.params).changes;
+        }, again));
         conn.exec("COMMIT");
         return count;
       } catch (error) {

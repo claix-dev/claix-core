@@ -18,6 +18,7 @@ type Capture = {
   pk: { column: number; collation: string }[];
   written: number[];
   rows: { before: Cell[]; after: Cell[] }[];
+  cas?: number[];
 };
 
 const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -447,7 +448,7 @@ export function emitSqliteRollbackSql(c: Capture, decisionId: string, capturedAt
     const key = keyPredicate(c.pk, (n) => cols[n], (n) => literal(row[n]));
     const check = exists
       ? `(SELECT count(*) = 1 AND sum(CASE WHEN ${
-        row.map((x, n) => exact(cols[n], x)).join(" AND ")
+        row.flatMap((x, n) => !c.cas?.length || c.cas.includes(n) ? [exact(cols[n], x)] : []).join(" AND ")
       } THEN 1 ELSE 0 END) = 1 FROM ${main} WHERE ${key})`
       : `NOT EXISTS (SELECT 1 FROM ${main} WHERE ${key})`;
     return { key, check };

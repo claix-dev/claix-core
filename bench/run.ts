@@ -161,7 +161,8 @@ function seedSql(engine: Engine): string {
         tenant_id integer not null,
         status text not null,
         amount numeric not null,
-        notes text
+        notes text,
+        updated_at text not null default 't0'
       );
       create index orders_tenant_status on orders (tenant_id, status);
     `;
@@ -174,7 +175,8 @@ function seedSql(engine: Engine): string {
       tenant_id integer not null,
       status text not null,
       amount numeric(12,2) not null,
-      notes text
+      notes text,
+      updated_at text not null default 't0'
     );
     create index orders_tenant_status on ${SCHEMA}.orders (tenant_id, status);
   `;
@@ -465,7 +467,34 @@ async function main() {
     }
     const rollback = summarize("Claix Rollback verify + apply", rollbackSamples);
 
-    const rows = [readBase, retrieve, writeBase, cold, warm, deny, cycle, rollback];
+    let stopUi = false;
+    const uiWaits: number[] = [];
+    const uiWriter = (async () => {
+      const ui = engine === "postgres"
+        ? postgres(adminUrl, { max: 1, onnotice: () => {} })
+        : null;
+      try {
+        while (!stopUi) {
+          const id = pendingId(uiWaits.length);
+          const start = process.hrtime.bigint();
+          if (engine === "postgres") await ui!.unsafe(`update ${SCHEMA}.orders set updated_at = 'ui' where id = ${id}`);
+          else sqlite!.prepare("update orders set updated_at = 'ui' where id = ?").run(id);
+          uiWaits.push(ms(process.hrtime.bigint() - start));
+          await new Promise((resolve) => setTimeout(resolve, 5 + (uiWaits.length % 6)));
+        }
+      } finally {
+        await ui?.end({ timeout: 1 }).catch(() => {});
+      }
+    })();
+    const contended = summarize("Claix Guard execute + concurrent UI updated_at", await timeMany(iterations, async (i) => {
+      const written = await writeApp.call("/check-sql", { sql: `update ${ordersTable} set notes = 'ui-${i}' where id = ${pendingId(i)}` });
+      if (written.body.executed !== true) throw new Error(`expected execute under UI writer, got ${JSON.stringify(written.body)}`);
+    }), writeBase);
+    stopUi = true;
+    await uiWriter;
+    const uiLatency = summarize("UI updated_at writer during Claix execute", uiWaits.length ? uiWaits : [0]);
+
+    const rows = [readBase, retrieve, writeBase, cold, warm, deny, cycle, rollback, contended, uiLatency];
     const envInfo = {
       os: `${process.platform} ${process.arch}`,
       cpu: cpus()[0]?.model ?? "unknown",

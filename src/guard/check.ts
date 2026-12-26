@@ -23,6 +23,7 @@ import type { ActionReservation, ActionScope, ActionWindowStore } from "./action
 import { inspectPlanGuard } from "./plan/inspect.ts";
 import { mergePlanGuards, planGuardActive } from "./plan/types.ts";
 import { buildChangesPreview, mergePreview } from "./preview.ts";
+import { readStateWitness, scopedWitnessColumns, whereColumnsOf, witnessModeOf } from "./witness.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -47,6 +48,8 @@ export type StoredRule = {
   rollbackAllowTriggers?: boolean;
   rollbackAllowCascade?: boolean;
   preview?: import("./preview.ts").PreviewConfig;
+  /** scoped (default) hashes PK + policy/WHERE/SET columns. full_row hashes every stored column. */
+  stateWitness?: import("./witness.ts").WitnessMode;
 };
 
 export type Violation = {
@@ -78,6 +81,9 @@ export type Decision = {
   recentCounts?: Record<string, number>;
   planSummary?: import("./plan/types.ts").PlanSummary | null;
   changesPreview?: import("./preview.ts").ChangesPreview | null;
+  /** sha256:... of the scoped (or full_row) state witness. */
+  stateWitness?: string | null;
+  witness?: import("./witness.ts").StateWitness | null;
 };
 
 export type CheckInput = {
@@ -186,6 +192,8 @@ async function attachRollback(
       maxAgeMs,
       invariants: invariants.length ? invariants : undefined,
       tenantId: tenantIdOf(input.tenant),
+      casColumns: table && analysis.kind === "dml" ? scopedWitnessColumns(matching, table, analysis, input.dialect, input.tenant ? tenantColumns(input.tenant, table.schema, table.name) : [], witnessModeOf(matching)) : undefined,
+      ignoreColumns: input.rollback?.defaults.ignoreColumns,
     });
     return { ...result, rollback };
   } catch (error) {
@@ -945,6 +953,14 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     let rows: RowSet;
     try {
       const needed = neededColumns(main.usable, liveTarget, input.tenant, writtenOf(dialect, analysis.plan));
+      for (const name of whereColumnsOf(dialect, analysis, liveTarget)) {
+        if (!needed.includes(name)) needed.push(name);
+      }
+      if (witnessModeOf(main.usable) === "full_row") {
+        for (const col of liveTarget.columns) {
+          if (!col.generated && !needed.includes(col.name)) needed.push(col.name);
+        }
+      }
       rows = dialect === "postgres"
         ? await buildPgRows(analysis.plan as PgPlan, liveTarget, needed, input.params)
         : buildMysqlRows(analysis.plan as MysqlPlan, liveTarget, needed, input.params, engine);
@@ -1055,6 +1071,28 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     }
 
     const pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);
+    const coveringExecute = covering.some((rule) => rule.executeOnAllow);
+    if (coveringExecute && liveTarget.columns.every((col) => !col.isPrimaryKey)) {
+      return deny("execute_on_allow_requires_pk", "execute_on_allow needs a primary key so the write can be pinned to the rows Guard checked.");
+    }
+    let witness: import("./witness.ts").StateWitness | null = null;
+    try {
+      witness = await readStateWitness({
+        session,
+        dialect,
+        live: liveTarget,
+        analysis,
+        rows,
+        rules: main.usable,
+        tenantColumns: input.tenant ? tenantColumns(input.tenant, liveTarget.schema, liveTarget.name) : [],
+        mode: witnessModeOf(main.usable),
+      });
+    } catch {
+      witness = null;
+    }
+    if (coveringExecute && !witness) {
+      return deny("execute_on_allow_requires_pk", "execute_on_allow needs a readable primary-key witness so the write can be pinned to the rows Guard checked.");
+    }
     const ambiguous = found.filter((item) => item.code === "ambiguous_update_join");
     const violations = [...ambiguous, ...stale, ...found.filter((item) => item.code !== "ambiguous_update_join")];
     const checked: Partial<Decision> & {
@@ -1072,6 +1110,8 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       violations,
       rulesChecked: active.length,
       recentCounts: Object.fromEntries(mainWindow.recent),
+      stateWitness: witness?.hash ?? null,
+      witness,
     };
     if (violations.length > 0) return decision(false, violations[0].code, violations[0].message, checked);
     const mergedPlan = mergePlanGuards(covering.flatMap((rule) => rule.planGuard ? [rule.planGuard] : []));

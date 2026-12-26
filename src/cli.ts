@@ -21,7 +21,7 @@ Usage:
   claix init              Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
   claix init --introspect [--database-url <url>] [--tables a,b] [--schema s] [--dry-run] [--force] [--json]
                           Read the live catalog and draft Retrieve routes, Guard policies and rollback.yaml
-  claix check --sql <statement> [--params <json>] [--dry-run] [--json]
+  claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--json]
                           Run Guard on one statement (READ ONLY unless execute_on_allow)
   claix serve             Start the HTTP server
   claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
@@ -542,12 +542,14 @@ async function checkCommand(argv: string[]) {
       sql: { type: "string" },
       params: { type: "string" },
       "dry-run": { type: "boolean" },
+      "expected-witness": { type: "string" },
+      "preview-id": { type: "string" },
       json: { type: "boolean" },
     },
     allowPositionals: false,
   });
   const sql = args.values.sql?.trim() ?? "";
-  if (!sql) fatal("missing --sql", ["usage: claix check --sql <statement> [--params <json>] [--dry-run] [--json]"]);
+  if (!sql) fatal("missing --sql", ["usage: claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--json]"]);
   let params: unknown[] = [];
   if (args.values.params) {
     try {
@@ -569,6 +571,8 @@ async function checkCommand(argv: string[]) {
       sql,
       params,
       dry_run: args.values["dry-run"] === true,
+      expected_witness: args.values["expected-witness"],
+      preview_id: args.values["preview-id"],
     }));
     if (args.values.json) process.stdout.write(`${JSON.stringify(result)}\n`);
     else {

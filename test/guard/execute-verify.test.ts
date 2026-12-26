@@ -105,14 +105,14 @@ test("H9: a changed pre-image is state_changed even when the rule still allows t
   assert.equal(decision.allowed, true, decision.reason);
   assert.equal(decision.rollback?.status, "ready");
 
-  sql(file, "update items set qty = 21 where id = 2");
+  sql(file, "update items set name = 'other' where id = 2");
   const outcome = await executeApprovedWrite(target, { sql: statement, params: [], expected: 1, dialect: "sqlite", verify: { input, decision } });
   assert.equal(outcome.ok, false);
   if (outcome.ok) return;
   assert.equal(outcome.code, "state_changed");
-  assert.match(outcome.detail ?? "", /pre-image/);
+  assert.match(outcome.detail ?? "", /state witness|pre-image/);
   assert.doesNotMatch(outcome.reason, /21|qty/, "the reason carries no row values");
-  assert.equal(sql(file, "select name from items where id = 2")[0].name, "b");
+  assert.equal(sql(file, "select name from items where id = 2")[0].name, "other");
 });
 
 test("H9: unchanged rows pass the recheck and are written once", async () => {

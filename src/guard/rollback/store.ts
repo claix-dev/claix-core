@@ -50,6 +50,7 @@ export type RollbackDefaults = {
   webhook: RollbackWebhookConfig;
   /** When true, HTTP/MCP may apply a stored rollback. CLI still requires --yes. */
   allowApply: boolean;
+  ignoreColumns?: string[];
 };
 
 export { DEFAULT_WEBHOOK };

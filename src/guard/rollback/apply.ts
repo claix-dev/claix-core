@@ -29,6 +29,9 @@ import { isExpired } from "./age.ts";
 import { probeInvariants } from "./invariants.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
+import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
+import { mysqlSession, pgSession, sqliteSession, sqlServerSession, type Session } from "../session.ts";
+import { pgParam } from "../../db/params.ts";
 
 export type ApplyOk = {
   ok: true;
@@ -83,10 +86,34 @@ export function postgresApplyScript(sql: string): string {
 
 type Attempt = { pgPid: number | null };
 
+class InvariantDrifted extends RollbackApplyRefused {
+  constructor(readonly drifted: string[], readonly failed: { name: string; pk: string }[]) {
+    super("rollback_invariant_drifted", "A rollback invariant no longer holds.");
+  }
+}
+
+async function assertInvariants(session: Session, record: RollbackRecord, which: "parent" | "sibling"): Promise<void> {
+  if (!record.invariants?.length || !record.probes) return;
+  const split = splitInvariants(record.invariants, record.probes.schema, record.probes.table);
+  const list = which === "parent" ? split.parent : split.sibling;
+  if (!list.length) return;
+  const result = await probeInvariants({
+    session,
+    plan: record.probes,
+    invariants: list,
+    tenantId: record.tenantId,
+  });
+  if (!result.ok) {
+    if (result.error) throw new RollbackApplyRefused("rollback_verify_failed", "Core could not read the live invariant probes.", 500);
+    throw new InvariantDrifted(result.drifted, result.failed);
+  }
+}
+
 async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: string, attempt: Attempt): Promise<void> {
   const target = ctx.target;
   if (!target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));
   const dialect = record.dialect || dialectOf(target.settings.engine);
+  const hasInvariants = !!record.invariants?.length;
   if (dialect === "postgres") {
     const script = postgresApplyScript(sql);
     await withPostgresApply(target, async (client) => {
@@ -94,7 +121,23 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
       const pid = Number(rows?.[0]?.pid);
       attempt.pgPid = Number.isSafeInteger(pid) && pid > 0 ? pid : null;
       try {
-        await client.unsafe(script);
+        if (!hasInvariants) {
+          await client.unsafe(script);
+          return;
+        }
+        const parts = splitApplyScript("postgres", script);
+        const session = pgSession(async (text, params) => {
+          const result = await client.unsafe(text, params.map((value, i) => pgParam(value, i)));
+          return Array.isArray(result) ? result as Record<string, unknown>[] : [];
+        });
+        await client.unsafe(parts.prelude);
+        const schema = record.probes?.schema || "public";
+        await client.unsafe(`SET LOCAL search_path = ${schema === "public" ? "public" : `"${schema.replaceAll('"', '""')}"`}, pg_temp`);
+        await assertInvariants(session, record, "parent");
+        await client.unsafe(parts.body);
+        await client.unsafe(`SET LOCAL search_path = ${schema === "public" ? "public" : `"${schema.replaceAll('"', '""')}"`}, pg_temp`);
+        await assertInvariants(session, record, "sibling");
+        await client.unsafe(parts.finale);
       } catch (error) {
         await client.unsafe("ROLLBACK").catch(() => {});
         throw error;
@@ -107,13 +150,29 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
     if (plan.rows.length !== record.rowCount) {
       throw new RollbackApplyRefused("rollback_integrity_failed", "The stored MySQL rollback plan does not match its record.");
     }
-    await withMysqlWrite(target, (conn) => applyMysqlRollback(conn, plan));
+    await withMysqlWrite(target, async (conn) => {
+      const session = mysqlSession(conn, target.settings.engine === "mysql" || target.settings.engine === "mariadb" ? target.settings.database : "");
+      await applyMysqlRollback(conn, plan, hasInvariants ? {
+        beforeDml: () => assertInvariants(session, record, "parent"),
+        afterDml: () => assertInvariants(session, record, "sibling"),
+      } : undefined);
+    });
     return;
   }
   if (dialect === "sqlserver") {
     await withSqlServerWrite(target, async (conn) => {
       try {
-        await conn.exec(sql);
+        if (!hasInvariants) {
+          await conn.exec(sql);
+          return;
+        }
+        const parts = splitApplyScript("sqlserver", sql);
+        const session = sqlServerSession(conn);
+        if (parts.prelude.trim()) await conn.exec(parts.prelude);
+        await assertInvariants(session, record, "parent");
+        await conn.exec(parts.body);
+        await assertInvariants(session, record, "sibling");
+        await conn.exec(parts.finale);
       } catch (error) {
         await conn.query("IF @@TRANCOUNT <> 0 ROLLBACK TRANSACTION;").catch(() => {});
         throw error;
@@ -123,7 +182,17 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
   }
   await withSqliteWrite(target, async (conn) => {
     try {
-      conn.exec(sql);
+      if (!hasInvariants) {
+        conn.exec(sql);
+        return;
+      }
+      const parts = splitApplyScript("sqlite", sql);
+      const session = sqliteSession(conn, target.settings.schema);
+      conn.exec(parts.prelude);
+      await assertInvariants(session, record, "parent");
+      conn.exec(parts.body);
+      await assertInvariants(session, record, "sibling");
+      conn.exec(parts.finale);
     } catch (error) {
       try {
         conn.exec("ROLLBACK");
@@ -465,6 +534,17 @@ export async function applyRollback(
   } catch (error) {
     const detail = oneLine(error);
     ctx.log.warn("rollback.apply_failed", { decision_id: record.decisionId, detail });
+    if (error instanceof InvariantDrifted) {
+      unclaimRollbackApply(root, record.decisionId);
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_invariant_drifted",
+        message: "A rollback invariant no longer holds on a sibling table.",
+        drifted: error.drifted,
+        failed_invariants: error.failed,
+      };
+    }
     if (error instanceof RollbackApplyRefused) {
       unclaimRollbackApply(root, record.decisionId);
       return { ok: false, status: error.status, code: error.code, message: error.message };

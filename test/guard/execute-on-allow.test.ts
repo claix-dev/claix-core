@@ -203,7 +203,7 @@ rules:
   const { call } = testApp({ CLAIX_DB_ENGINE: "sqlite", CLAIX_DB_PATH: file }, cfg);
   const res = await call("POST", "/check-sql", { sql: "delete from items where id = 2" });
   assert.equal(res.body.allowed, false, res.body.reason);
-  assert.equal(res.body.code, "rollback_requires_pk");
+  assert.equal(res.body.code, "execute_on_allow_requires_pk");
   assert.equal(res.body.executed, false);
   assert.equal(count(file), 2);
 });

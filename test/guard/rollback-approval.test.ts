@@ -79,6 +79,8 @@ test("needs_approval redeem captures rollback on the fresh preflight", async () 
   const artifact = await readRollbackSql(root, record!);
   assert.match(artifact, new RegExp(`Decision ID: ${redeemed.body.decision_id}`));
   assert.match(artifact, /Statement Hash:/);
-  assert.match(artifact, /99/);
+  // Inverse UPDATE restores only the SET column. The fresh qty stays in probes.
+  assert.match(artifact, /UPDATE OR ABORT "items" SET "name"/);
+  assert.doesNotMatch(artifact, /SET "name" = .*, "qty"/);
   assert.equal(API_KEY.length > 0, true);
 });

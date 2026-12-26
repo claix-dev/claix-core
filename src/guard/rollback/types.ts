@@ -24,6 +24,7 @@ export type RollbackCapture = {
   written: number[];
   rows: { before: Cell[]; after: Cell[] }[];
   rowsOnly?: boolean;
+  casColumns?: string[];
 };
 
 export type RollbackScope = "rows" | "rows_only" | "schema" | "schema_lossy";
@@ -66,6 +67,8 @@ export type RollbackVerifyPlan = {
   pkTypes?: string[];
   /** MySQL/MariaDB: what the automatic apply re-checks before and after the inverse DML. */
   mysql?: MysqlApplyMeta;
+  /** Columns the CAS compares. UPDATE: PK ∪ SET ∪ witness. INSERT reverse: all stored minus ignore. */
+  casColumns?: string[];
 };
 
 export type RollbackArtifact = {

@@ -80,6 +80,8 @@ function tools(ctx: CoreContext) {
           params: { type: "array", items: {}, description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
           decision_id: { type: "string", description: "Redeem a needs_approval decision_id AFTER a person approved it (the agent cannot approve it). Pending or rejected ids are denied." },
           dry_run: { type: "boolean", description: "When true, run the full READ ONLY preflight and return changes_preview without writing, capturing rollback, consuming recent_actions, or opening an approval." },
+          expected_witness: { type: "string", description: "Optional sha256:... state_witness from a previous preview or check. A mismatch denies with preview_state_drift." },
+          preview_id: { type: "string", description: "Optional preview_id from claix_preview_write. Chain preview then execute: call claix_preview_write, then claix_guard_check with the same sql/params and this preview_id (or expected_witness)." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -92,7 +94,7 @@ function tools(ctx: CoreContext) {
     {
       name: PREVIEW_TOOL,
       title: "Preview a write without running it",
-      description: "READ ONLY preview of an INSERT, UPDATE or DELETE. Runs the same Guard preflight as claix_guard_check with dry_run true: verdict, expected_row_count, plan_summary and a redacted changes_preview. Never writes, never captures rollback, never consumes recent_actions, and never opens an approval.",
+      description: "READ ONLY preview of an INSERT, UPDATE or DELETE. Runs the same Guard preflight as claix_guard_check with dry_run true: verdict, expected_row_count, plan_summary, a redacted changes_preview, state_witness and preview_id. Never writes, never captures rollback, never consumes recent_actions, and never opens an approval. To execute later, call claix_guard_check with the same sql/params plus preview_id or expected_witness.",
       inputSchema: {
         type: "object",
         properties: {
@@ -198,7 +200,7 @@ export async function handleMcpMessage(ctx: CoreContext, message: Message, tenan
             protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: "claix-core", title: "Claix Core", version: VERSION },
-            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_preview_write or claix_guard_check with dry_run true to preview a write without side effects. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. If the check returns executed: true, the write already ran. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
+            instructions: "Use claix_retrieve_ask to read data through the operator's agents. Call claix_preview_write or claix_guard_check with dry_run true to preview a write without side effects. Chain preview to execute with preview_id or expected_witness on claix_guard_check. Call claix_guard_check before running any statement that is not a plain SELECT: writes, schema changes (ALTER, DROP, CREATE, TRUNCATE), RLS policies, grants, and routines. If the check returns executed: true, the write already ran. For dynamic multi-tenant agents, pass x-claix-tenant-conf or x-claix-tenant-vars as HTTP headers on the MCP session — never as tool arguments.",
           },
         };
       }

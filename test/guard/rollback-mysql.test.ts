@@ -172,8 +172,9 @@ test("ON UPDATE CURRENT_TIMESTAMP columns: case-insensitive, must be assigned, D
       10,
     );
     const { sql } = emitMysqlRollbackSql(capture, "dec-2", "2026-12-21T00:00:00Z", "");
-    // updated_at is unchanged but still assigned, so the server cannot rewrite it.
-    assert.match(sql, /UPDATE `shop`\.`ev` SET `qty` = .*, `updated_at` = CAST/);
+    // Inverse UPDATE restores only columns whose captured image changed.
+    assert.match(sql, /UPDATE `shop`\.`ev` SET `qty` = /);
+    assert.doesNotMatch(sql, /UPDATE `shop`\.`ev` SET `qty` = .*, `updated_at` = CAST/);
     const deleted = await captureMysql(session(cols, [row], server), dml("delete"), "DELETE FROM ev WHERE id = 1", [], table, 10);
     assert.equal(deleted.rows.length, 1);
   }

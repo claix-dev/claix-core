@@ -41,6 +41,8 @@ export type ApprovalSnapshot = {
   sql: string;
   params: string;
   preview?: import("./preview.ts").ChangesPreview | null;
+  stateWitness?: string | null;
+  witness?: import("./witness.ts").StateWitness | null;
 };
 
 export type ApprovalRecord = ApprovalSnapshot & {
@@ -119,12 +121,20 @@ export class ApprovalStore {
       decided_at INTEGER,
       note TEXT,
       redeemed_at INTEGER,
-      preview_json TEXT
+      preview_json TEXT,
+      state_witness TEXT,
+      witness_json TEXT
     )`);
     db.exec("CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, created_at)");
     const columns = db.prepare("PRAGMA table_info(approvals)").all() as { name: string }[];
     if (!columns.some((column) => column.name === "preview_json")) {
       db.exec("ALTER TABLE approvals ADD COLUMN preview_json TEXT");
+    }
+    if (!columns.some((column) => column.name === "state_witness")) {
+      db.exec("ALTER TABLE approvals ADD COLUMN state_witness TEXT");
+    }
+    if (!columns.some((column) => column.name === "witness_json")) {
+      db.exec("ALTER TABLE approvals ADD COLUMN witness_json TEXT");
     }
     this.db = db;
     this.persistent = persistent;
@@ -144,8 +154,8 @@ export class ApprovalStore {
     const pending = Number((this.db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'").get() as Row).n ?? 0);
     if (pending >= MAX_PENDING_APPROVALS) return false;
     this.db.prepare(`INSERT INTO approvals
-      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json)
-      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json, state_witness, witness_json)
+      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       id,
       snapshot.statementHash,
       snapshot.rowCount,
@@ -161,6 +171,8 @@ export class ApprovalStore {
       snapshot.sql.slice(0, STATEMENT_KEEP),
       snapshot.params.slice(0, STATEMENT_KEEP),
       snapshot.preview ? JSON.stringify(snapshot.preview).slice(0, 32_000) : null,
+      snapshot.stateWitness ?? null,
+      snapshot.witness ? JSON.stringify(snapshot.witness).slice(0, 64_000) : null,
     );
     return true;
   }
@@ -221,6 +233,17 @@ export class ApprovalStore {
   }
 }
 
+function parseWitness(raw: unknown): ApprovalRecord["witness"] {
+  if (raw == null || raw === "") return null;
+  try {
+    const parsed = JSON.parse(String(raw));
+    if (parsed && typeof parsed === "object" && typeof parsed.hash === "string" && Array.isArray(parsed.rows)) return parsed;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function parsePreview(raw: unknown): ApprovalRecord["preview"] {
   if (raw == null || raw === "") return null;
   try {
@@ -257,6 +280,8 @@ function toRecord(row: Row): ApprovalRecord {
     sql: String(row.sql_text),
     params: String(row.params_text),
     preview: parsePreview(row.preview_json),
+    stateWitness: row.state_witness === null || row.state_witness === undefined ? null : String(row.state_witness),
+    witness: parseWitness(row.witness_json),
     decidedBy: row.decided_by === null || row.decided_by === undefined ? null : String(row.decided_by),
     decidedAt: row.decided_at === null || row.decided_at === undefined ? null : Number(row.decided_at),
     note: row.note === null || row.note === undefined ? null : String(row.note),

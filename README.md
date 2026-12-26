@@ -14,7 +14,7 @@ The agent talks to Claix. Claix talks to your database.
 
 1. **Retrieve** — `POST /retrieve/{agent}` runs scoped reads. Column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL, so an outer `WHERE` / `LIKE` cannot probe the raw value.
 2. **Guard** — `POST /check-sql` parses the statement with the database AST, rebuilds the rows it would touch, and allows only YAML permissions in Git. Optional `plan_guard` runs `EXPLAIN` (never `EXPLAIN ANALYZE`) and can require FK indexes. Allow and `needs_approval` return a redacted `changes_preview`. `dry_run: true` and MCP `claix_preview_write` run that preflight with no write, no rollback file and no approval.
-3. **Rollback** — opt-in reverse SQL captured *before* the write, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. `max_age` expires the artifact. Cross-table `invariants` re-check sibling rows in READ ONLY. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
+3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. `max_age` expires the artifact. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
 
 `claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
 
@@ -135,14 +135,16 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.02 | 2.74 | 3.27 | — |
-| Claix Retrieve | 1000 | 4.47 | 7.30 | 10.54 | 3.45 / 4.56 |
-| Direct UPDATE (txn) | 1000 | 2.21 | 4.39 | 5.41 | — |
-| Claix Guard allow (cold cache) | 1000 | 32.08 | 38.07 | 52.63 | 29.87 / 33.67 |
-| Claix Guard allow (warm cache) | 1000 | 22.54 | 36.79 | 50.46 | 20.34 / 32.39 |
-| Claix Guard deny (blast radius) | 1000 | 10.68 | 13.40 | 19.75 | 8.48 / 9.01 |
-| Claix Guard execute + rollback capture | 1000 | 41.87 | 51.84 | 72.38 | 39.66 / 47.44 |
-| Claix Rollback verify + apply | 1000 | 21.61 | 25.18 | 36.76 | — |
+| Direct SELECT | 1000 | 1.00 | 1.82 | 2.12 | — |
+| Claix Retrieve | 1000 | 4.72 | 8.26 | 12.58 | 3.72 / 6.44 |
+| Direct UPDATE (txn) | 1000 | 2.80 | 5.41 | 7.79 | — |
+| Claix Guard allow (cold cache) | 1000 | 59.72 | 80.75 | 98.89 | 56.93 / 75.34 |
+| Claix Guard allow (warm cache) | 1000 | 39.70 | 56.00 | 69.20 | 36.90 / 50.59 |
+| Claix Guard deny (blast radius) | 1000 | 21.79 | 32.48 | 39.94 | 19.00 / 27.07 |
+| Claix Guard execute + rollback capture | 1000 | 49.90 | 102.85 | 121.06 | 47.10 / 97.44 |
+| Claix Rollback verify + apply | 1000 | 44.56 | 59.11 | 68.61 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 90.69 | 114.93 | 131.22 | 87.89 / 109.52 |
+| UI `updated_at` writer during Claix execute | 8274 | 2.47 | 4.29 | 5.98 | — |
 
 ```sh
 npm run bench
@@ -169,9 +171,9 @@ flowchart LR
   Retrieve -.->|open question or reasoned answer| Llm[Your model key]
 ```
 
-**Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person. Inbound `CASCADE` and user triggers stay denied unless a rule sets `allow_cascade` or `allow_triggers`. `recent_actions` can cap `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. `plan_guard` can deny a full table scan, a high estimated row count or plan cost, and an unindexed foreign key. On allow or `needs_approval`, the response includes `changes_preview`: up to 10 redacted rows, `before` → `after`, only columns whose value changes. **A `needs_approval` verdict waits for a person, not for the agent.** The check opens a *pending* approval bound to the tenant, actor, guard revision and the rules that asked for it, and stores the same redacted preview for `GET /approvals/:id`. Only the operator can approve it (`POST /approvals/:id/approve` with `CLAIX_ADMIN_KEY`, or `claix approvals approve <id>` on the host); then the agent re-checks the same SQL with the `decision_id`. A pending or rejected id is denied (`approval_pending`, `approval_rejected`), an approval redeems once, and if the affected rows changed the verdict is `approval_state_drift`. Approvals persist in `<data dir>/approvals.sqlite` and last one hour. Default is preflight only. Set `execute_on_allow: true` on a DML guard to run the approved write after capture; the response then has `executed: true`. A client must not run the write again when `executed` is already true.
+**Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person. Inbound `CASCADE` and user triggers stay denied unless a rule sets `allow_cascade` or `allow_triggers`. `recent_actions` can cap `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. `plan_guard` can deny a full table scan, a high estimated row count or plan cost, and an unindexed foreign key. On allow or `needs_approval`, the response includes `changes_preview`: up to 10 redacted rows, `before` → `after`, only columns whose value changes. **A `needs_approval` verdict waits for a person, not for the agent.** The check opens a *pending* approval bound to the tenant, actor, guard revision and the rules that asked for it, and stores the same redacted preview for `GET /approvals/:id`. Only the operator can approve it (`POST /approvals/:id/approve` with `CLAIX_ADMIN_KEY`, or `claix approvals approve <id>` on the host); then the agent re-checks the same SQL with the `decision_id`. A pending or rejected id is denied (`approval_pending`, `approval_rejected`), an approval redeems once, and if the affected rows changed the verdict is `approval_state_drift`. Approvals persist in `<data dir>/approvals.sqlite` and last one hour. Default is preflight only. Set `execute_on_allow: true` on a DML guard to run the approved write after a READ COMMITTED recheck; the response then has `executed: true`. A client must not run the write again when `executed` is already true. The table needs a primary key (`execute_on_allow_requires_pk` otherwise). Allow, check-only and `needs_approval` responses include `state_witness` (`sha256:…`) over the scoped columns the write depends on. Chain a preview with `preview_id` or `expected_witness`; a mismatch is `preview_state_drift`. Approvals store the same witness and redeem with `approval_state_drift` if those columns moved. `updated_at` / `last_synced_at` stay out of the default scoped witness.
 
-`dry_run: true` (HTTP, `claix check --dry-run`, MCP `claix_guard_check` or `claix_preview_write`) runs the same READ ONLY preflight and returns the verdict plus `changes_preview`. It never writes, never stores a rollback, never consumes `recent_actions`, and never opens an approval. Combining it with `decision_id` is `400`.
+`dry_run: true` (HTTP, `claix check --dry-run`, MCP `claix_guard_check` or `claix_preview_write`) runs the same READ ONLY preflight and returns the verdict plus `changes_preview`, `state_witness` and `preview_id`. It never writes, never stores a rollback, never consumes `recent_actions`, and never opens an approval. Combining it with `decision_id` is `400`. To execute later, send the same SQL with `preview_id` or `expected_witness`.
 
 **Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). The MCP server has no apply tool: an agent cannot undo or redo writes.
 

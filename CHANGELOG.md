@@ -11,6 +11,7 @@
 - Persistent processes (`claix serve`, `claix mcp`) reuse a live database pool. Catalog cache (15 s) stores table metadata plus inbound FK, trigger and rewrite-rule side effects. The write-transaction recheck skips rebuilding `changes_preview`.
 - Guard fail-closed hardening: TDS `DATE` drift, Unicode comment bypasses, concurrent `recent_actions` rechecks, `FOR KEY SHARE` / `HOLDLOCK` / `TABLOCKX`, and `:pk` inside Postgres dollar quotes. `claix doctor` fails closed when MySQL lists a table but hides its columns.
 - Honest live-pool latency bench: `npm run bench` (PostgreSQL 17, 10,000 rows, 1,000 iterations). See the Performance table in the README.
+- Anti-TOCTOU writes: `execute_on_allow` rechecks in READ COMMITTED, pins UPDATE/DELETE with a per-row CAS, and stores a scoped `state_witness`. Approvals, `preview_id` and `expected_witness` refuse `approval_state_drift` / `preview_state_drift` when those columns move. `updated_at` and `last_synced_at` stay out of the default scoped witness. Rollback apply rechecks sibling invariants inside the same `BEGIN`. `claix doctor` errors with `execute_on_allow_requires_pk` when a write-enabled table has no primary key.
 
 ## 0.3.0
 

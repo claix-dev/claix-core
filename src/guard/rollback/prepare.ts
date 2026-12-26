@@ -34,6 +34,8 @@ export type PrepareRollbackInput = {
   maxAgeMs?: number | null;
   invariants?: import("./invariants.ts").RollbackInvariant[];
   tenantId?: string | null;
+  casColumns?: string[];
+  ignoreColumns?: string[];
 };
 
 function rollbackDenied(error: unknown): never {
@@ -113,14 +115,32 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
         const pgUnsafe = input.dialect === "postgres" && !input.table.pgRollbackSignature;
         if ((effects.triggers.length > 0 || effects.cascade.length > 0 || pgUnsafe) && !triggerHit && !cascadeHit) rowsOnly = true;
       }
+      const casNames = (columns: string[]) => {
+        const ignore = new Set((input.ignoreColumns ?? []).map((name) => name.toLowerCase()));
+        if (input.analysis.kind === "dml" && input.analysis.operation === "update") {
+          return input.casColumns?.length ? input.casColumns : columns;
+        }
+        return columns.filter((name) => !ignore.has(name.toLowerCase()));
+      };
       if (input.dialect === "postgres") {
-        const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        const capture = await capturePg(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly, input.casColumns ?? []);
+        capture.casColumns = casNames(capture.columns.map((column) => column.name));
         artifact = { ...emitRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromPg(capture) };
       } else if (input.dialect === "mysql") {
         const capture = await captureMysql(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        const names = casNames(capture.columns.map((column) => column.name));
+        capture.cas = names.flatMap((name) => {
+          const index = capture.columns.findIndex((column) => column.name === name);
+          return index < 0 ? [] : [index];
+        });
         artifact = { ...emitMysqlRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromMysql(capture) };
       } else if (input.dialect === "sqlite") {
         const capture = await captureSqlite(input.session, input.analysis, input.sql, input.params, input.table, input.maxRows, rowsOnly);
+        const names = casNames(capture.columns.map((column) => column.name));
+        capture.cas = names.flatMap((name) => {
+          const index = capture.columns.findIndex((column) => column.name === name);
+          return index < 0 ? [] : [index];
+        });
         artifact = { ...emitSqliteRollbackSql(capture, input.decisionId, context.capturedAt, input.sql), probes: probesFromSqlite(capture) };
       } else {
         artifact = await prepareSqlServerRollback(
@@ -133,6 +153,9 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
           input.decisionId,
           context.capturedAt,
           rowsOnly,
+          input.casColumns ?? [],
+          input.ignoreColumns ?? [],
+          input.analysis.kind === "dml" ? input.analysis.operation : "update",
         );
       }
       if (explicitRowsOnly && artifact.scope === "rows") artifact = { ...artifact, scope: "rows_only" };
@@ -143,6 +166,13 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
         "rollback_unsupported_ddl",
         "The only inverse for this statement restores the schema but not the data (schema_lossy). Set allow_lossy: true on the guard to accept that.",
       );
+    }
+    if (artifact.probes) {
+      const ignore = new Set((input.ignoreColumns ?? []).map((name) => name.toLowerCase()));
+      const cas = input.analysis.kind === "dml" && input.analysis.operation === "update"
+        ? (input.casColumns?.length ? input.casColumns : artifact.probes.columns)
+        : artifact.probes.columns.filter((name) => !ignore.has(name.toLowerCase()));
+      artifact = { ...artifact, probes: { ...artifact.probes, casColumns: cas } };
     }
     artifact = {
       ...artifact,

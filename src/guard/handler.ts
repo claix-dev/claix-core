@@ -25,13 +25,22 @@ import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
 import { markRollbackExecution } from "./rollback/store.ts";
 import { resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
 import { previewTraceMeta, retrieveMasksFor } from "./preview.ts";
+import { lookupPreview, rememberPreview } from "./preview-bind.ts";
+import { diffWitness, formatWitnessDrift } from "./witness.ts";
 import type { MaskPreset } from "../retrieve/mask.ts";
 
 const MAX_SQL_CHARS = 200_000;
 const MAX_PARAMS = 5_000;
 export const CHECK_MAX_BODY_BYTES = 1_048_576;
 
-export type CheckRequest = { sql: string; params: unknown[]; decisionId: string | null; dryRun?: boolean };
+export type CheckRequest = {
+  sql: string;
+  params: unknown[];
+  decisionId: string | null;
+  dryRun?: boolean;
+  expectedWitness?: string | null;
+  previewId?: string | null;
+};
 
 export type GuardCallContext = {
   tenant?: GuardTenantInput;
@@ -55,7 +64,12 @@ export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
   if (dryRun && decisionId) {
     throw new HttpError(400, "dry_run_decision_conflict", "dry_run cannot be combined with decision_id. Preview the write, or redeem the approval, not both.");
   }
-  return { sql, params, decisionId, dryRun };
+  const expectedWitness = typeof raw.expected_witness === "string" && raw.expected_witness.trim() ? raw.expected_witness.trim() : null;
+  const previewId = typeof raw.preview_id === "string" && raw.preview_id.trim() ? raw.preview_id.trim() : null;
+  if (expectedWitness && !/^sha256:[0-9a-f]{64}$/.test(expectedWitness)) {
+    throw new HttpError(400, "invalid_expected_witness", "\"expected_witness\" must be a sha256: hex digest.");
+  }
+  return { sql, params, decisionId, dryRun, expectedWitness, previewId };
 }
 
 export type CheckResponse = {
@@ -90,6 +104,9 @@ export type CheckResponse = {
   plan_summary?: { scan_type: string; index_used: string | null; estimated_rows: number | null; total_cost: number | null };
   dry_run?: boolean;
   changes_preview?: import("./preview.ts").ChangesPreview;
+  state_witness?: string | null;
+  preview_id?: string | null;
+  witness_drift?: { pk: string; column: string }[];
 };
 
 const APPROVAL_MESSAGES = {
@@ -273,6 +290,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       const ruleIds = ruleIdsOf(result);
       if (rowCount !== snapshot.rowCount || pksHash !== snapshot.pksHash) {
         result = denyRollback(result, "approval_state_drift", "The rows this write would touch changed since the approval was requested.");
+      } else if ((snapshot.stateWitness ?? null) && (result.stateWitness ?? null) !== snapshot.stateWitness) {
+        const detail = snapshot.witness && result.witness ? formatWitnessDrift(diffWitness(snapshot.witness, result.witness)) : "the scoped state witness no longer matches";
+        result = denyRollback(result, "approval_state_drift", `The rows this write would touch changed since the approval was requested (${detail}).`);
       } else if (result.needsApproval && ruleIds.join("\n") !== snapshot.ruleIds.join("\n")) {
         result = denyRollback(result, "approval_state_drift", "A different rule asks for approval now than when the approval was requested.");
       } else if (pksHash === null && rowCount > 0 && result.operation !== "insert") {
@@ -304,6 +324,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       sql: request.sql,
       params: safeJson(request.params),
       preview: result.changesPreview ?? null,
+      stateWitness: result.stateWitness ?? null,
+      witness: result.witness ?? null,
     });
     if (!queued) {
       result = denyRollback(result, "approval_queue_full", "Too many approvals are waiting for a person. Ask the operator to review them, then retry.");
@@ -346,12 +368,27 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
   }
 
   const statementHash = hashStatement(request.sql, request.params);
+  let expectedWitness = request.expectedWitness ?? null;
+  if (request.previewId) {
+    const preview = lookupPreview(request.previewId);
+    if (!preview || preview.statementHash !== statementHash) {
+      result = denyRollback(result, "preview_state_drift", "That preview_id is unknown, expired, or bound to a different statement.");
+    } else {
+      expectedWitness = preview.witness.hash;
+    }
+  }
+  if (expectedWitness && result.stateWitness && result.stateWitness !== expectedWitness && (result.allowed || result.needsApproval)) {
+    const preview = request.previewId ? lookupPreview(request.previewId) : null;
+    const detail = preview && result.witness ? formatWitnessDrift(diffWitness(preview.witness, result.witness)) : "the scoped state witness no longer matches";
+    result = denyRollback(result, "preview_state_drift", `The previewed rows changed before this call (${detail}).`);
+  }
+  const willExecute = !dryRun && result.allowed && !!target && executeOnAllowFor(rules, dialect, result.operation, result.table);
   let rollbackMeta: CheckResponse["rollback"];
   if (dryRun) {
     rollbackMeta = undefined;
   } else if (result.rollback?.status === "plan_disabled") {
     rollbackMeta = { status: "plan_disabled" };
-  } else if (result.rollback?.status === "ready" && result.allowed) {
+  } else if (!willExecute && result.rollback?.status === "ready" && result.allowed) {
     const prepared = result.rollback;
     const artifact = stampArtifact(prepared.artifact, {
       statementHash,
@@ -448,14 +485,100 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
   let executed = false;
   let affectedRowCount: number | undefined;
   let actualRowCount: number | undefined;
-  if (!dryRun && result.allowed && target && executeOnAllowFor(rules, dialect, result.operation, result.table)) {
+  if (willExecute && target) {
     const writeTarget = target;
     const outcome = await executeApprovedWrite(writeTarget, {
       sql: request.sql,
       params: request.params,
       expected: result.rowCount ?? 0,
       dialect,
-      // The write transaction re-runs this decision on the locked rows first.
+      expectedWitness,
+      persist: async (again) => {
+        if (again.rollback?.status !== "ready") return;
+        const prepared = again.rollback;
+        const artifact = stampArtifact(prepared.artifact, {
+          statementHash,
+          expectedRowCount: again.rowCount ?? prepared.artifact.rowCount,
+          pksHash: again.pksHash ?? null,
+          tenant: tenant.tenantKey,
+          actor: call.actorId ?? null,
+          scope: prepared.artifact.scope,
+        });
+        const mode = rollbackCfg.webhook.mode;
+        let pushed = false;
+        if (shouldPushRollback(mode, rollbackCfg.webhook)) {
+          const delivery = await postRollbackWebhook(rollbackCfg.webhook, {
+            decisionId,
+            artifact,
+            capturedAt: prepared.capturedAt,
+            expiresAt: prepared.expiresAt,
+            dialect,
+            operation: again.operation,
+            table: again.table,
+            statementHash,
+            expectedRowCount: again.rowCount ?? artifact.rowCount,
+            pksHash: again.pksHash ?? null,
+            tenant: tenant.tenantKey,
+            actor: call.actorId ?? null,
+          });
+          if (!delivery.ok) {
+            ctx.log.warn("guard.rollback_webhook_failed", {
+              reason: delivery.reason,
+              status: delivery.status,
+              detail: delivery.detail?.slice(0, 200),
+            });
+            if (mode === "push_only") {
+              throw new Error("rollback_webhook_failed");
+            }
+          } else {
+            pushed = true;
+          }
+        }
+        if (shouldStoreRollback(mode)) {
+          let record;
+          try {
+            record = await saveRollback({
+              root: rollbackRoot,
+              decisionId,
+              capturedAt: prepared.capturedAt,
+              operation: again.operation,
+              table: again.table,
+              dialect,
+              artifact,
+              statementHash,
+              expectedRowCount: again.rowCount ?? artifact.rowCount,
+              pksHash: again.pksHash ?? null,
+              tenant: tenant.tenantKey,
+              tenantId: prepared.artifact.tenantId ?? null,
+              actor: call.actorId ?? null,
+            });
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : "unknown";
+            ctx.log.warn("guard.rollback_save_failed", { decision_id: decisionId, detail: detail.slice(0, 300) });
+            throw new Error("rollback_capture_failed");
+          }
+          rollbackMeta = {
+            status: "ready",
+            id: record.id,
+            path: record.relativePath,
+            scope: record.scope,
+            rows: record.rowCount,
+            bytes: record.bytes,
+            stored: true,
+            pushed,
+          };
+        } else if (pushed) {
+          rollbackMeta = {
+            status: "ready",
+            scope: artifact.scope,
+            rows: artifact.rowCount,
+            bytes: Buffer.byteLength(artifact.sql, "utf8"),
+            stored: false,
+            pushed: true,
+          };
+        }
+      },
+      // The write transaction re-runs this decision on the CAS rows first.
       verify: {
         input: {
           dialect,
@@ -543,6 +666,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     ...(result.planSummary ? { plan_summary: result.planSummary } : {}),
     ...(dryRun ? { dry_run: true } : {}),
     ...(result.changesPreview ? { changes_preview: result.changesPreview } : {}),
+    ...(result.stateWitness ? { state_witness: result.stateWitness } : {}),
+    ...(dryRun && result.witness && result.stateWitness ? { preview_id: rememberPreview(statementHash, result.witness) } : {}),
   };
   } finally {
     // A reservation that never reached tracer.write would otherwise occupy the

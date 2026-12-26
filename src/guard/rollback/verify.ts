@@ -181,8 +181,16 @@ async function compare(session: Session, plan: RollbackVerifyPlan): Promise<Roll
   let allBefore = true;
   for (const row of plan.rows) {
     const current = await readCurrent(session, plan, row);
-    const matchesAfter = imagesEqual(current, row.after);
-    const matchesBefore = imagesEqual(current, row.before);
+    const pick = (image: (string | null)[] | null) => {
+      if (!image || !plan.casColumns?.length) return image;
+      return plan.casColumns.map((name) => {
+        const index = plan.columns.findIndex((col) => col === name || col.toLowerCase() === name.toLowerCase());
+        return index < 0 ? null : image[index] ?? null;
+      });
+    };
+    const live = pick(current);
+    const matchesAfter = imagesEqual(live, pick(row.after));
+    const matchesBefore = imagesEqual(live, pick(row.before));
     if (!matchesAfter) allAfter = false;
     if (!matchesBefore) allBefore = false;
     if (!matchesAfter && !matchesBefore) drifted.push(publicDriftKey(plan, row));

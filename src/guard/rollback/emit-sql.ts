@@ -102,7 +102,9 @@ export function emitRollbackSql(c: RollbackCapture, decisionId: string, captured
       const override = c.columns.some((column) => column.identityAlways) ? " OVERRIDING SYSTEM VALUE" : "";
       lines.push(`INSERT INTO ${table} (${every.map(col).join(", ")})${override} VALUES (${every.map((i) => typed(i, row.before[i])).join(", ")});`);
     } else {
-      const match = [...c.pk.map((i) => pk(i, row.after[i])), ...every.map((i) => equal(i, row.after[i]))].join(" AND ");
+      const casIdx = (c as RollbackCapture & { casColumns?: string[] }).casColumns;
+      const casEvery = casIdx?.length ? every.filter((i) => casIdx.includes(c.columns[i].name)) : every;
+      const match = [...c.pk.map((i) => pk(i, row.after[i])), ...casEvery.map((i) => equal(i, row.after[i]))].join(" AND ");
       lines.push(c.operation === "insert" || (c.operation === "upsert" && row.before.length === 0)
         ? `DELETE FROM ${table} WHERE ${match};`
         : `UPDATE ${table} SET ${c.written.map((i) => `${col(i)} = ${typed(i, row.before[i])}`).join(", ")} WHERE ${match};`);

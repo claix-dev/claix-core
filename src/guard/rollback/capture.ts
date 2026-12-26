@@ -92,7 +92,7 @@ async function livePgSignatures(session: Session, table: LiveTable): Promise<{ s
   };
 }
 
-export async function capturePg(session: Session, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false): Promise<RollbackCapture> {
+export async function capturePg(session: Session, dml: Dml, sql: string, params: unknown[], table: LiveTable, maxRows: number, rowsOnly = false, casColumns: string[] = []): Promise<RollbackCapture> {
   if (!session.rollbackRead) ambiguous();
   const live = await livePgSignatures(session, table);
   const signature = rowsOnly ? (live.plain ?? live.safe) : live.safe;
@@ -123,7 +123,7 @@ export async function capturePg(session: Session, dml: Dml, sql: string, params:
   } else {
     if (!simple(plan.where) || (plan.kind === "update" ? plan.from : plan.using).length) ambiguous();
     if (plan.kind === "update") {
-      stored = stored.filter((c) => c.isPrimaryKey || plan.sets.has(c.name));
+      stored = stored.filter((c) => c.isPrimaryKey || plan.sets.has(c.name) || casColumns.some((name) => name === c.name || name.toLowerCase() === c.name.toLowerCase()));
       written = stored.flatMap((c, i) => plan.sets.has(c.name) ? [i] : []);
       if (written.length === 0 || written.length !== plan.sets.size || written.some((i) => stored[i].isPrimaryKey) ||
         [...plan.sets.values()].some((value) => !simple(value))) ambiguous();

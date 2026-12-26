@@ -278,6 +278,10 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
     if (rollbackDml.length && facts.kind === "table" && facts.primaryKey.length === 0) {
       add({ code: "missing_rollback_pk", severity: "error", category: "rollback", target, message: `Table ${label} has no primary key, so guard ${rollbackDml.map((guard) => guard.id).join(", ")} with rollback: true fails closed (rollback_requires_pk). Add a primary key or turn rollback off.` });
     }
+    const executeDml = need.executeGuards.filter((guard) => DML.has(guard.operation));
+    if (executeDml.length && facts.kind === "table" && facts.primaryKey.length === 0) {
+      add({ code: "execute_on_allow_requires_pk", severity: "error", category: "guard", target, message: `Table ${label} has no primary key, so guard ${executeDml.map((guard) => guard.id).join(", ")} with execute_on_allow: true fails closed (execute_on_allow_requires_pk). Add a primary key or set execute_on_allow: false.` });
+    }
     const risky = (action: string) => ["cascade", "set_null", "set_default", "set null", "set default"].includes(action.toLowerCase().replace(/ /g, "_")) || ["cascade", "set null", "set default"].includes(action.toLowerCase());
     const inbound = facts.inboundFks ?? facts.cascadingRefs.map((table) => ({ table, onDelete: "cascade", onUpdate: "no_action" }));
     const deleteCascade = inbound.filter((fk) => risky(fk.onDelete)).map((fk) => fk.table);

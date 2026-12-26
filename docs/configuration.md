@@ -52,11 +52,13 @@ claix version
 
 Operator commands (`demo`, `init --introspect`, `doctor`, `test`) are explained in [cli.md](cli.md).
 
-Writes run at SERIALIZABLE isolation and re-run the check inside the transaction (`state_changed` if the rows, the verdict or the pre-image moved). Timeouts: PostgreSQL statement 5 s, lock 2 s, idle in transaction 5 s (rollback apply 12 s per statement). `write_timeout` means nothing was committed; `outcome_unknown` means COMMIT may have happened, so verify before retrying. The SQLite preflight runs in a child process limited to 5 s. SQL Server statements that Claix executes cannot contain comments or `;`. Database error text goes to the server log only.
+Writes run at READ COMMITTED (SQLite `BEGIN IMMEDIATE`) and re-run the check inside the transaction. UPDATE/DELETE then execute as a PK-and-witness CAS pinned to the rows Guard just rechecked (`state_changed` if the scoped witness, verdict or row set moved). Timeouts: PostgreSQL statement 5 s, lock 2 s, idle in transaction 5 s (rollback apply 12 s per statement). `write_timeout` means nothing was committed; `outcome_unknown` means COMMIT may have happened, so verify before retrying. The SQLite preflight runs in a child process limited to 5 s. SQL Server statements that Claix executes cannot contain comments or `;`. Database error text goes to the server log only.
+
+`state_witness: scoped` (default) hashes PK ∪ WHERE ∪ policy ∪ SET ∪ tenant columns. `full_row` hashes every stored column. Optional `expected_witness` / `preview_id` bind a later execute to that hash (`preview_state_drift` on mismatch). Approvals persist `state_witness` and refuse redeem with `approval_state_drift` when those columns change.
 
 ## Rollback archive (`claix/rollback.yaml`)
 
-When a guard has `rollback: true`, an allowed check captures reverse SQL before the write runs. With `execute_on_allow: true`, Core runs that write after capture.
+When a guard has `rollback: true` and `execute_on_allow: true`, Core re-reads the rows inside the write transaction, persists the `.sql.gz` and `index.sqlite` row, then runs the CAS DML. A disk failure rolls the SQL transaction back. A CAS mismatch or failed COMMIT marks the artifact `not_applied`. Check-only allow still captures from the READ ONLY preflight. Optional `rollback.ignore_columns` drops noise columns from INSERT-undo CAS.
 
 | Field | Default | Purpose |
 | --- | --- | --- |

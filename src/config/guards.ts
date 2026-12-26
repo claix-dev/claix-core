@@ -100,6 +100,7 @@ const guardSchema = z.object({
   allow_lossy: z.boolean().optional(),
   /** Run the approved DML after allow. Default false. DML only. */
   execute_on_allow: z.boolean().optional(),
+  state_witness: z.enum(["scoped", "full_row"]).optional(),
   plan_guard: planGuardSchema.optional(),
   preview: z.unknown().optional(),
   prompt: z.string().max(2000).optional(),
@@ -352,6 +353,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
         allowLossy: rollbackEnabled && parsed.data.allow_lossy === true ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
+        stateWitness: parsed.data.state_witness ?? "scoped",
         planGuard,
         rollbackMaxAgeMs: rollbackEnabled ? rollbackMaxAgeMs : undefined,
         rollbackInvariants: rollbackEnabled && rollbackInvariants.length ? rollbackInvariants : undefined,

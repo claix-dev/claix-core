@@ -8,7 +8,7 @@ These commands sit on top of Guard, Rollback and Retrieve. They call no model. E
 | [`claix init --introspect`](#claix-init---introspect) | Reads the live catalog and drafts fail-closed routes, guards and `rollback.yaml`. |
 | [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
 | [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
-| `claix check --sql <statement> [--params <json>] [--dry-run] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. |
+| `claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. `--expected-witness` / `--preview-id` bind execute to a previous `state_witness`. |
 
 A typical first hour:
 
@@ -166,7 +166,7 @@ claix test --database-url "$DATABASE_URL" --json
 ## `claix check`
 
 ```text
-claix check --sql <statement> [--params <json>] [--dry-run] [--json]
+claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--json]
 ```
 
-Same Guard path as `POST /check-sql`. `--dry-run` returns the verdict and `changes_preview` without writing, capturing rollback, consuming `recent_actions`, or opening an approval.
+Same Guard path as `POST /check-sql`. `--dry-run` returns the verdict, `changes_preview`, `state_witness` and `preview_id` without writing, capturing rollback, consuming `recent_actions`, or opening an approval. A later execute can pass `--preview-id` or `--expected-witness`; a drifted scoped witness is `preview_state_drift`.

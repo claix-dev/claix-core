@@ -33,6 +33,7 @@ type Target = {
   name: string;
   signature: string;
   columns: Column[];
+  cas?: number[];
 };
 
 const ambiguous = () =>
@@ -631,7 +632,7 @@ function snapshotSql(
       AS src (${written.map((i) => `v_${i}`).join(", ")})`
     : `SELECT TOP (${maxRows + 1}) ${
       [...old, ...newInputs].join(", ")
-    } FROM ${table} AS t WITH (TABLOCK, HOLDLOCK) ${where}`;
+    } FROM ${table} AS t ${where}`;
   const columns = [
     ...(insert ? [] : cols.map((c, i) => ({ c, field: `o_${i}` }))),
     ...(del ? [] : cols.map((c, i) => ({ c, field: `n_${i}` }))),
@@ -666,7 +667,7 @@ function snapshotSql(
   });
   const collision = insert
     ? `CASE WHEN COUNT_BIG(*) OVER (PARTITION BY ${key.map((i) => `r.n_${i}`).join(", ")}) <> 1
-      OR EXISTS (SELECT 1 FROM ${table} AS existing WITH (TABLOCK, HOLDLOCK) WHERE ${
+      OR EXISTS (SELECT 1 FROM ${table} AS existing WHERE ${
       key.map((i) => `existing.${quote(cols[i].name)} = r.n_${i}`).join(" AND ")
     })
       THEN 1 ELSE 0 END`
@@ -778,10 +779,11 @@ function emit(
   const typed = (i: number, x: Frame) => restore(cols[i], bytes(x.value));
   const keys = cols.flatMap((c, i) => c.pk ? [i] : []);
   const matchKey = (image: Frame[]) => keys.map((i) => `${col(i)} = ${typed(i, image[i])}`).join(" AND ");
+  const cas = (target as { cas?: number[] }).cas;
   const match = (image: Frame[]) =>
     [
       matchKey(image),
-      ...image.map((f, i) => f.raw === null ? `${col(i)} IS NULL` : same(raw(col(i)), bytes(f.raw))),
+      ...image.flatMap((f, i) => !cas?.length || cas.includes(i) ? [f.raw === null ? `${col(i)} IS NULL` : same(raw(col(i)), bytes(f.raw))] : []),
     ].join(" AND ");
   const identity = operation === "delete" ? cols.findIndex((c) => c.identity) : -1;
   const identityChecks = identity < 0 ? [] : rows.map(({ before }) => {
@@ -869,11 +871,6 @@ SET NUMERIC_ROUNDABORT OFF;
 BEGIN TRY
   BEGIN TRANSACTION;
   ${schemaGuard}
-  EXEC sys.sp_executesql ${
-    unicode(`DECLARE @claix_lock bigint;
-SELECT @claix_lock = COUNT_BIG(*) FROM
-  (SELECT TOP (1) 1 AS row_present FROM ${table} WITH (TABLOCKX, HOLDLOCK)) AS locked;`)
-  };
   ${schemaGuard}
   ${identity < 0 ? "" : checkIdentity}
   EXEC sys.sp_executesql ${unicode(writes)};
@@ -899,6 +896,9 @@ export async function prepareSqlServerRollback(
   decisionId: string,
   capturedAt: string,
   rowsOnly = false,
+  casColumns: string[] = [],
+  ignoreColumns: string[] = [],
+  operationHint: "insert" | "update" | "delete" = "update",
 ): Promise<RollbackArtifact> {
   if (
     !session.rollbackRead || !Number.isSafeInteger(maxRows) || maxRows < 1 ||
@@ -928,8 +928,16 @@ export async function prepareSqlServerRollback(
   if (operation === "insert" && images.length !== plan.values.length) {
     return invalidCapture();
   }
+  const ignore = new Set(ignoreColumns.map((name) => name.toLowerCase()));
+  const wanted = operation === "update"
+    ? (casColumns.length ? casColumns : plan.cols.map((col) => col.name))
+    : plan.cols.map((col) => col.name).filter((name) => !ignore.has(name.toLowerCase()));
+  const cas = wanted.flatMap((name) => {
+    const index = plan.cols.findIndex((col) => col.name === name || col.name.toLowerCase() === name.toLowerCase());
+    return index < 0 ? [] : [index];
+  });
   const artifact = emit(
-    target,
+    { ...target, cas },
     operation,
     plan.cols,
     plan.written,

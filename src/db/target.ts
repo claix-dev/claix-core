@@ -675,9 +675,9 @@ export async function withPostgresWrite<T>(target: Target, work: (run: PgWrite) 
 }
 
 /** Dedicated simple-protocol connection for a stored multi-statement rollback script. */
-export async function withPostgresApply<T>(target: Target, work: (client: { unsafe: (sql: string) => Promise<unknown> }) => Promise<T>): Promise<T> {
+export async function withPostgresApply<T>(target: Target, work: (client: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<T>): Promise<T> {
   return await withPostgresDedicated(target, "claix-guard-apply", APPLY_STATEMENT_TIMEOUT_MS, (run) =>
-    work({ unsafe: (sql) => run(sql, [], true) }));
+    work({ unsafe: (sql, params) => run(sql, params ?? [], !params?.length) }));
 }
 
 /**
