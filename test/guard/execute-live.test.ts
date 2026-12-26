@@ -95,12 +95,24 @@ test("live postgres: write session settings, timeouts, binding, upsert count and
     } as Target;
 
     // H7/M4: the write session carries the preflight formats and server-side timeouts.
-    const settings = await withPostgresWrite(target, async (run) => (await run(
-      "select current_setting('DateStyle') ds, current_setting('IntervalStyle') iv, current_setting('statement_timeout') st, current_setting('lock_timeout') lt, current_setting('idle_in_transaction_session_timeout') it, current_setting('TimeZone') tz",
-    )).rows[0]);
+    const settings = await withPostgresWrite(target, async (run) => {
+      await run("begin");
+      const row = (await run(
+        "select current_setting('DateStyle') ds, current_setting('IntervalStyle') iv, current_setting('statement_timeout') st, current_setting('lock_timeout') lt, current_setting('idle_in_transaction_session_timeout') it, current_setting('TimeZone') tz",
+      )).rows[0];
+      await run("commit");
+      return row;
+    });
     assert.deepEqual(settings, { ds: "ISO, YMD", iv: "iso_8601", st: "5s", lt: "2s", it: "5s", tz: "UTC" });
     const started = Date.now();
-    await assert.rejects(withPostgresWrite(target, (run) => run("select pg_sleep(8)")), (error: unknown) => (error as { code?: string }).code === "57014");
+    await assert.rejects(withPostgresWrite(target, async (run) => {
+      await run("begin");
+      try {
+        await run("select pg_sleep(8)");
+      } finally {
+        await run("rollback").catch(() => {});
+      }
+    }), (error: unknown) => (error as { code?: string }).code === "57014");
     assert.ok(Date.now() - started < 8_000);
 
     // H8: Date and integer parameters go through the shared serializer.

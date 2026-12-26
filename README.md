@@ -135,22 +135,22 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 2.90 | 3.52 | 4.00 | — |
-| Claix Retrieve | 1000 | 5.96 | 9.54 | 14.47 | 3.07 / 6.02 |
-| Direct UPDATE (txn) | 1000 | 4.89 | 7.35 | 10.46 | — |
-| Claix Guard allow (cold cache) | 1000 | 41.54 | 67.89 | 84.78 | 36.65 / 60.53 |
-| Claix Guard allow (warm cache) | 1000 | 28.79 | 40.44 | 50.93 | 23.90 / 33.09 |
-| Claix Guard deny (blast radius) | 1000 | 10.30 | 17.75 | 23.44 | 5.41 / 10.39 |
-| Claix Guard execute + rollback capture | 1000 | 18.46 | 28.59 | 38.07 | 13.56 / 21.24 |
-| Claix Rollback verify + apply | 1000 | 10.64 | 13.89 | 19.88 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 22.08 | 52.47 | 70.93 | 17.19 / 45.12 |
-| UI `updated_at` writer during Claix execute | 2768 | 1.91 | 4.37 | 7.47 | — |
+| Direct SELECT | 1000 | 1.83 | 4.53 | 5.94 | — |
+| Claix Retrieve | 1000 | 3.78 | 6.84 | 8.14 | 1.95 / 2.32 |
+| Direct UPDATE (txn) | 1000 | 3.43 | 6.86 | 9.17 | — |
+| Claix Guard allow (cold cache) | 1000 | 33.76 | 41.61 | 51.61 | 30.34 / 34.75 |
+| Claix Guard allow (warm cache) | 1000 | 17.59 | 22.23 | 31.90 | 14.16 / 15.37 |
+| Claix Guard deny (blast radius) | 1000 | 8.47 | 11.52 | 15.83 | 5.04 / 4.66 |
+| Claix Guard execute + rollback capture | 1000 | 31.20 | 37.84 | 47.12 | 27.77 / 30.98 |
+| Claix Rollback verify + apply | 1000 | 17.15 | 22.02 | 29.02 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 33.39 | 52.91 | 67.05 | 29.96 / 46.05 |
+| UI `updated_at` writer during Claix execute | 3345 | 2.47 | 4.79 | 6.28 | — |
 
 ```sh
 npm run bench
 ```
 
-PostgreSQL clients use `prepare: false`. Read sessions only `SET LOCAL` inside `BEGIN … COMMIT/ROLLBACK`, batched in one round trip. Write sessions keep their GUCs on the pooled connection. Details: [bench/README.md](bench/README.md).
+PostgreSQL clients use `prepare: false`. Read sessions only `SET LOCAL` inside `BEGIN … COMMIT/ROLLBACK`, batched in one round trip. Write sessions also `BEGIN` then `SET LOCAL`, then `ROLLBACK` and a cleanliness check when the pooled connection returns. Details: [bench/README.md](bench/README.md).
 
 ## Architecture
 
@@ -178,6 +178,8 @@ flowchart LR
 **Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). The MCP server has no apply tool: an agent cannot undo or redo writes.
 
 **Rollback.** Opt in per guard with `rollback: true`. On an allow, Core captures inverse SQL (DML on all five engines; structural/DDL on PostgreSQL), then:
+
+Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
 
 | `webhook.mode` | Local archive | Webhook POST |
 | --- | --- | --- |
@@ -313,6 +315,7 @@ A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE
 
 - [Guard rules](docs/guards.md)
 - [Configuration](docs/configuration.md) — env, HTTP, CLI, **rollback + webhook**
+- [Rollbacks](docs/rollbacks.md) — SQL restore scope and sibling-table invariants
 - [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor`, `test`, `check`
 - [Agents and scope](docs/agents.md)
 

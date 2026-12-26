@@ -81,6 +81,8 @@ Apply needs a verified pre-image: it answers 409 `rollback_preimage_unverified` 
 
 If `execute_on_allow` captured a rollback and the write then failed, the `.sql.gz` stays and `index.sqlite` marks `execution_status = not_applied`. Verify then reports `write_not_applied`.
 
+Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
+
 The POST body includes `decision_id` / `log_id` (same UUID as `traces.jsonl`), `rollback_sql`, `operation`, `table`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`. Headers: `X-Claix-Event`, `X-Claix-Timestamp`, `X-Claix-Signature: sha256=…`.
 
 A guard with `rollback: true` uses `rollback_scope: strict` by default: combining it with `allow_cascade` or `allow_triggers` is a config error (`rollback_incompatible_with_side_effects`). Set `rollback_scope: rows_only` to capture only the parent rows and mark that scope in the SQL header, `index.sqlite` and the webhook.

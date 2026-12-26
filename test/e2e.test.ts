@@ -209,6 +209,9 @@ test("e2e: MCP tools reach the database", { skip: !enabled }, async () => {
   const read = await rpc("claix_retrieve_ask", { agent: "shop", route: "order-status", variables: { order_id: 3 } });
   assert.equal(read.isError, false, JSON.stringify(read));
   assert.equal(read.structuredContent.rows[0].customer, "Initech Labs");
+  assert.equal(read.structuredContent.untrusted_data, true);
+  assert.match(String(read.structuredContent.data_boundary), /UNTRUSTED_DATA/);
+  assert.match(String(read.content?.[0]?.text ?? ""), /UNTRUSTED_DATA/);
   const check = await rpc("claix_guard_check", { sql: "delete from orders" });
   assert.equal(check.structuredContent.allowed, false);
   assert.equal(check.structuredContent.code, "not_permitted");

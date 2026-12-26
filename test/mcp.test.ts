@@ -34,6 +34,7 @@ test("mcp: tools/list exposes both tools with agents and their fixed routes", as
   const retrieve = body.result.tools[0];
   assert.deepEqual(retrieve.inputSchema.properties.agent.enum.sort(), ["acme-portal", "shop"]);
   assert.match(retrieve.description, /order-status\(order_id\)/);
+  assert.match(retrieve.description, /untrusted stored data/);
 });
 
 test("mcp: tool errors come back as tool results, protocol errors as JSON-RPC errors", async () => {

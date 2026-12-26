@@ -639,19 +639,17 @@ async function withPostgresDedicated<T>(
       if (!reused) await client.unsafe("select 1");
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
-    // SET LOCAL after BEGIN, in one simple-protocol round trip. Session-level SET
+    // SET LOCAL after BEGIN, in the same simple-protocol round trip. Session-level SET
     // before BEGIN is unsafe on PgBouncer / Supavisor transaction mode (port 6543).
     const setupSql = pgWriteSetup(target, statementMs).join("; ");
     let localReady = false;
     const run = async (sql: string, params: unknown[] = [], simple = false) => {
       noteCommit(gate, sql);
       try {
-        const query = reserved!.unsafe(sql, params);
-        const result = await (simple || params.length === 0 ? query.simple() : query);
-        if (!localReady && /^\s*begin\b/i.test(sql)) {
-          localReady = true;
-          await reserved!.unsafe(setupSql).simple();
-        }
+        const begins = !localReady && params.length === 0 && /^\s*begin\b/i.test(sql);
+        const query = reserved!.unsafe(begins ? `${sql}; ${setupSql}` : sql, params);
+        const result = await (simple || params.length === 0 || begins ? query.simple() : query);
+        if (begins) localReady = true;
         return result;
       } catch (error) {
         throw commitFailure(gate, error);
@@ -663,12 +661,14 @@ async function withPostgresDedicated<T>(
     // full timeout (1s) on every execute_on_allow / rollback apply.
     if (reserved && reused) {
       try {
-        await reserved.unsafe("rollback");
         // SET LOCAL dies with the transaction. A leftover READ ONLY, open txn or
         // altered isolation means the connection is dirty and must not re-enter the pool.
-        const probe = await reserved.unsafe(
-          "select current_setting('transaction_read_only') as ro, txid_current_if_assigned() is not null as in_txn",
-        ) as Record<string, unknown>[];
+        const cleaned = await reserved.unsafe(
+          "rollback; select current_setting('transaction_read_only') as ro, txid_current_if_assigned() is not null as in_txn",
+        ).simple() as unknown;
+        const probe = Array.isArray(cleaned) && Array.isArray(cleaned[1])
+          ? cleaned[1] as Record<string, unknown>[]
+          : Array.isArray(cleaned) ? cleaned as Record<string, unknown>[] : [];
         const row = probe[0] ?? {};
         if (String(row.ro) === "on" || row.in_txn === true || row.in_txn === "t") dirty = true;
       } catch {
