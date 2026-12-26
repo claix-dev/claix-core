@@ -1,6 +1,6 @@
 # Operator CLI
 
-These commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI.
+These commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI. Guard rules: [guards.md](guards.md). Retrieve: [retrieve.md](retrieve.md). Task undo: [rollbacks.md](rollbacks.md#task-undo).
 
 | Command | What it does |
 | --- | --- |

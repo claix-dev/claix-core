@@ -135,18 +135,18 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 3.19 | 4.95 | 6.24 | — |
-| Claix Retrieve | 1000 | 6.83 | 9.49 | 13.17 | 3.64 / 4.55 |
-| Direct UPDATE (txn) | 1000 | 5.67 | 9.94 | 12.52 | — |
-| Claix Guard allow (cold cache) | 1000 | 38.73 | 64.58 | 83.34 | 33.06 / 54.64 |
-| Claix Guard allow (warm cache) | 1000 | 16.31 | 20.93 | 25.08 | 10.64 / 11.00 |
-| Claix Guard deny (blast radius) | 1000 | 7.51 | 9.74 | 11.19 | 1.84 / -0.19 |
-| Claix Guard execute + rollback capture | 1000 | 27.57 | 33.03 | 38.20 | 21.90 / 23.09 |
-| Claix Rollback verify + apply | 1000 | 15.65 | 19.49 | 23.13 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.13 | 35.53 | 40.81 | 22.46 / 25.59 |
-| UI `updated_at` writer during Claix execute | 2921 | 2.00 | 3.23 | 4.41 | — |
+| Direct SELECT | 1000 | 1.65 | 3.57 | 4.09 | — |
+| Claix Retrieve | 1000 | 3.88 | 7.09 | 7.91 | 2.23 / 3.51 |
+| Direct UPDATE (txn) | 1000 | 3.42 | 6.66 | 8.47 | — |
+| Claix Guard allow (cold cache) | 1000 | 30.14 | 40.24 | 48.28 | 26.72 / 33.59 |
+| Claix Guard allow (warm cache) | 1000 | 16.15 | 20.49 | 24.34 | 12.73 / 13.84 |
+| Claix Guard deny (blast radius) | 1000 | 8.64 | 14.30 | 17.01 | 5.22 / 7.64 |
+| Claix Guard execute + rollback capture | 1000 | 27.98 | 33.67 | 40.64 | 24.56 / 27.02 |
+| Claix Rollback verify + apply | 1000 | 15.04 | 18.33 | 21.63 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.00 | 34.02 | 39.21 | 24.58 / 27.36 |
+| UI `updated_at` writer during Claix execute | 2870 | 2.00 | 3.13 | 4.41 | — |
 
-On that run, execute + rollback capture was 27.57 ms p50 and rollback verify + apply was 15.65 ms p50. The concurrent UI `updated_at` writer stayed at 2.00 ms p50. The default scoped witness leaves `updated_at` out, so that writer did not stall for seconds.
+On that run, execute + rollback capture was 27.98 ms p50 and rollback verify + apply was 15.04 ms p50. The concurrent UI `updated_at` writer stayed at 2.00 ms p50. The default scoped witness leaves `updated_at` out, so that writer did not stall for seconds. Full table: [bench/README.md](bench/README.md).
 
 ```sh
 npm run bench
@@ -221,6 +221,8 @@ rollback:
   enabled: true
   dir: .claix/rollbacks
   max_rows: 500
+  max_capture_bytes: 33554432
+  max_task_steps: 100
   retention_days: 7
   max_storage_mb: 100
   allow_apply: false
@@ -236,7 +238,7 @@ CLI: `claix rollback list|show|verify|apply|task|rm|prune|clear`. `verify` re-re
 
 `rollback: true` restores only the parent table rows. Combining it with `allow_cascade` or `allow_triggers` is rejected unless the guard sets `rollback_scope: rows_only`. `max_age` (`30s`, `15m`, `2h`, `1d`) expires verify and apply with `rollback_expired`. Each invariant is a READ ONLY `SELECT` with `:pk`, `:pk_<col>` or `:tenant_id`; a sibling row that no longer matches yields `rollback_invariant_drifted` and apply stays all-or-nothing.
 
-**Retrieve.** Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. `scope` is AND-ed onto every table the agent can see. Column `masks` rewrite PII in the derived-table projection, so an outer `WHERE` / `LIKE` sees the masked value. MCP `claix_retrieve_ask` prefixes the result with `UNTRUSTED_DATA` and sets `untrusted_data: true`, so stored cell text is treated as data. Details: [docs/agents.md](docs/agents.md).
+**Retrieve.** Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. `scope` is AND-ed onto every table the agent can see. Column `masks` rewrite PII in the derived-table projection, so an outer `WHERE` / `LIKE` sees the masked value. MCP `claix_retrieve_ask` prefixes the result with `UNTRUSTED_DATA` and sets `untrusted_data: true`, so stored cell text is treated as data. Details: [docs/retrieve.md](docs/retrieve.md) and [docs/agents.md](docs/agents.md).
 
 ## MCP Server Setup
 
@@ -326,11 +328,13 @@ A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE
 
 ## Docs, and Core versus Cloud
 
-- [Guard rules](docs/guards.md)
-- [Configuration](docs/configuration.md) — env, HTTP, CLI, **rollback + webhook**
-- [Rollbacks](docs/rollbacks.md) — SQL restore scope and sibling-table invariants
-- [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor`, `test`, `check`
-- [Agents and scope](docs/agents.md) — Retrieve routes, tenant scope, PII masks, MCP `UNTRUSTED_DATA`
+- [Guard rules](docs/guards.md) — Read-Only Advisory, Managed CAS Execution, `state_witness`, `expected_witness`, `volatile_predicate_denied`
+- [Rollbacks](docs/rollbacks.md) — SQL restore scope, `max_capture_bytes`, session-level task undo
+- [Retrieve](docs/retrieve.md) — scoped reads, PII masks, MCP `UNTRUSTED_DATA`
+- [Agents and scope](docs/agents.md) — agent files, tenant scope, routes
+- [Configuration](docs/configuration.md) — env, HTTP, CLI, rollback + webhook
+- [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor`, `test`, `check`, `rollback task`
+- [Bench](bench/README.md) — PostgreSQL 17 latency, 1,000 iterations
 
 | | Claix Core | [Claix Cloud](https://www.claix.dev) |
 | --- | --- | --- |

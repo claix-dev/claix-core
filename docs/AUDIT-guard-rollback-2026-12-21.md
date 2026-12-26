@@ -1,5 +1,6 @@
 # Auditoría de Claix Core: Guard y Rollback
 
+> Historical audit of commit `8a1eab4` (0.2.0). Current Guard, Rollback, Retrieve and task-undo contracts are in [guards.md](guards.md), [rollbacks.md](rollbacks.md), [retrieve.md](retrieve.md) and the README. Do not treat the findings below as the current product surface.
 
 > **Estado (21 dic 2026): corregido en 0.2.0.** Todos los hallazgos de Core (C1-C7, H1-H13, M1-M17, L1-L21) están arreglados, cada uno con su test de regresión (e2e en PostgreSQL, MySQL y MariaDB; SQL Server solo con tests unitarios, sin servidor). La sección Cloud es informativa y no se corrige aquí. El detalle de cada cambio está en el CHANGELOG. Las descripciones de abajo se conservan tal como se auditaron.
 

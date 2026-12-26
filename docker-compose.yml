@@ -18,7 +18,7 @@ services:
       - "127.0.0.1:8787:8787"
     environment:
       # Two keys: the agent calls /check-sql, /retrieve and /mcp with CLAIX_API_KEY; only
-      # the operator holds CLAIX_ADMIN_KEY (approvals, rollback apply, guard authoring, data map).
+      # the operator holds CLAIX_ADMIN_KEY (approvals, rollback apply, task apply, guard authoring, data map).
       # The defaults are for this local demo (the port is published on 127.0.0.1 only).
       # CLAIX_BIND is 0.0.0.0 inside the container, so the demo keys need the flag below;
       # remove the flag and set real keys before you publish the port anywhere else.
