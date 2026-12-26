@@ -79,10 +79,25 @@ export type RollbackRecord = {
   expiresAt: string | null;
   invariants: import("./invariants.ts").RollbackInvariant[] | null;
   tenantId: string | null;
+  taskId: string | null;
+  taskSeq: number | null;
+  targetKey: string | null;
   /** True only after Core executed the write itself and re-verified the pre-image under lock. */
   preimageVerified: boolean;
   /** "missing" for rows written before the index carried a MAC. */
   integrity: "ok" | "missing" | "invalid";
+};
+
+export type TaskWriteRecord = {
+  taskId: string;
+  taskSeq: number;
+  decisionId: string;
+  targetKey: string | null;
+  operation: string | null;
+  tableName: string | null;
+  kind: "artifact" | "gap";
+  reason: string | null;
+  createdAt: string;
 };
 
 export class AmbiguousRollbackId extends Error {
@@ -117,11 +132,28 @@ create table if not exists rollbacks (
   preimage_verified text,
   mac text,
   invariants_json text,
-  tenant_id text
+  tenant_id text,
+  task_id text,
+  task_seq integer,
+  target_key text
 );
 create index if not exists rollbacks_created_at on rollbacks (created_at);
 create index if not exists rollbacks_table on rollbacks (table_name);
 create index if not exists rollbacks_short_id on rollbacks (id);
+create index if not exists rollbacks_task on rollbacks (task_id, task_seq);
+create table if not exists task_writes (
+  task_id text not null,
+  task_seq integer not null,
+  decision_id text not null,
+  target_key text,
+  operation text,
+  table_name text,
+  kind text not null,
+  reason text,
+  created_at text not null,
+  primary key (task_id, task_seq)
+);
+create index if not exists task_writes_decision on task_writes (decision_id);
 `;
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -225,11 +257,13 @@ const MAC_FIELDS = [
 ] as const;
 
 const MAC_FIELDS_V2 = [...MAC_FIELDS, "invariants_json", "tenant_id"] as const;
+const MAC_FIELDS_V3 = [...MAC_FIELDS_V2, "task_id", "task_seq", "target_key"] as const;
 
-function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 = 1): string {
-  const names = version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
+function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 | 3 = 1): string {
+  const names = version === 3 ? MAC_FIELDS_V3 : version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
   const fields = names.map((name) => raw[name] == null ? null : String(raw[name]));
-  return createHmac("sha256", key).update(JSON.stringify([version === 2 ? "claix-rollback-v2" : "claix-rollback-v1", ...fields])).digest("hex");
+  const label = version === 3 ? "claix-rollback-v3" : version === 2 ? "claix-rollback-v2" : "claix-rollback-v1";
+  return createHmac("sha256", key).update(JSON.stringify([label, ...fields])).digest("hex");
 }
 
 function preimageToken(key: Buffer, decisionId: string): string {
@@ -249,9 +283,26 @@ function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
 function ensureApplyColumns(db: DatabaseSync) {
   const names = new Set(tableColumns(db).map((column) => column.name));
   if (names.size === 0) return;
-  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id"]) {
+  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key"]) {
     if (!names.has(name)) db.exec(`alter table rollbacks add column ${name} text`);
   }
+  if (!names.has("task_seq")) db.exec("alter table rollbacks add column task_seq integer");
+  db.exec(`
+    create index if not exists rollbacks_task on rollbacks (task_id, task_seq);
+    create table if not exists task_writes (
+      task_id text not null,
+      task_seq integer not null,
+      decision_id text not null,
+      target_key text,
+      operation text,
+      table_name text,
+      kind text not null,
+      reason text,
+      created_at text not null,
+      primary key (task_id, task_seq)
+    );
+    create index if not exists task_writes_decision on task_writes (decision_id);
+  `);
 }
 
 const APPLYING_STALE_MS = 60_000;
@@ -309,7 +360,10 @@ function migrateIndex(db: DatabaseSync) {
       preimage_verified text,
       mac text,
       invariants_json text,
-      tenant_id text
+      tenant_id text,
+      task_id text,
+      task_seq integer,
+      target_key text
     );
   `);
   const short = names.has("id") ? "id" : "substr(replace(decision_id, '-', ''), 1, 8)";
@@ -424,7 +478,7 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
   const mac = typeof raw.mac === "string" ? raw.mac : null;
   const integrity = mac === null
     ? "missing"
-    : sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
+    : sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
       ? "ok"
       : "invalid";
   const verified = typeof raw.preimage_verified === "string" &&
@@ -452,6 +506,9 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
     expiresAt: raw.expires_at == null ? null : String(raw.expires_at),
     invariants: integrity === "invalid" ? null : parseInvariants(raw.invariants_json),
     tenantId: raw.tenant_id == null ? null : String(raw.tenant_id),
+    taskId: raw.task_id == null ? null : String(raw.task_id),
+    taskSeq: raw.task_seq == null ? null : Number(raw.task_seq),
+    targetKey: raw.target_key == null ? null : String(raw.target_key),
     preimageVerified: verified,
     integrity,
   };
@@ -529,6 +586,9 @@ export async function saveRollback(input: {
     expiresAt: input.expiresAt ?? input.artifact.expiresAt ?? null,
     invariants: input.artifact.invariants ?? null,
     tenantId: input.tenantId ?? input.artifact.tenantId ?? null,
+    taskId: null,
+    taskSeq: null,
+    targetKey: null,
     preimageVerified: false,
     integrity: "ok",
   };
@@ -555,7 +615,10 @@ export async function saveRollback(input: {
     expires_at: record.expiresAt,
     invariants_json: invariantsJson,
     tenant_id: record.tenantId,
-  }, 2);
+    task_id: record.taskId,
+    task_seq: record.taskSeq,
+    target_key: record.targetKey,
+  }, 3);
 
   try {
     const db = openIndex(root);
@@ -564,8 +627,8 @@ export async function saveRollback(input: {
         decision_id, id, created_at, operation, table_name, scope,
         row_count, bytes, dialect, sha256, relative_path,
         statement_hash, expected_row_count, pks_hash, tenant, actor, probes_json,
-        expires_at, mac, invariants_json, tenant_id
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        expires_at, mac, invariants_json, tenant_id, task_id, task_seq, target_key
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       on conflict(decision_id) do update set
         id=excluded.id,
         created_at=excluded.created_at,
@@ -587,6 +650,9 @@ export async function saveRollback(input: {
         mac=excluded.mac,
         invariants_json=excluded.invariants_json,
         tenant_id=excluded.tenant_id,
+        task_id=excluded.task_id,
+        task_seq=excluded.task_seq,
+        target_key=excluded.target_key,
         preimage_verified=null,
         execution_status=null,
         applied_at=null,
@@ -613,6 +679,9 @@ export async function saveRollback(input: {
       mac,
       invariantsJson,
       record.tenantId,
+      record.taskId,
+      record.taskSeq,
+      record.targetKey,
     );
   } catch (error) {
     try {
@@ -852,4 +921,194 @@ export function formatRollbackTable(records: RollbackRecord[]): string {
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
   const line = (cols: string[]) => cols.map((c, i) => c.padEnd(widths[i])).join("  ");
   return [line(header), ...rows.map(line)].join("\n");
+}
+
+function macRaw(record: RollbackRecord, probesJson: string | null, invariantsJson: string | null) {
+  return {
+    decision_id: record.decisionId,
+    id: record.id,
+    created_at: record.createdAt,
+    operation: record.operation,
+    table_name: record.tableName,
+    scope: record.scope,
+    row_count: record.rowCount,
+    bytes: record.bytes,
+    dialect: record.dialect,
+    sha256: record.sha256,
+    relative_path: record.relativePath,
+    statement_hash: record.statementHash,
+    expected_row_count: record.expectedRowCount,
+    pks_hash: record.pksHash,
+    tenant: record.tenant,
+    actor: record.actor,
+    probes_json: probesJson,
+    expires_at: record.expiresAt,
+    invariants_json: invariantsJson,
+    tenant_id: record.tenantId,
+    task_id: record.taskId,
+    task_seq: record.taskSeq,
+    target_key: record.targetKey,
+  };
+}
+
+function nextTaskSeq(db: DatabaseSync, taskId: string): number {
+  const row = db.prepare("select coalesce(max(task_seq), 0) as n from task_writes where task_id = ?").get(taskId) as { n: number };
+  return Number(row.n) + 1;
+}
+
+export function listTaskWrites(root: string, taskId: string): TaskWriteRecord[] {
+  if (!existsSync(path.join(root, "index.sqlite"))) return [];
+  const db = openIndex(root);
+  return (db.prepare("select * from task_writes where task_id = ? order by task_seq asc").all(taskId) as Record<string, unknown>[]).map((row) => ({
+    taskId: String(row.task_id),
+    taskSeq: Number(row.task_seq),
+    decisionId: String(row.decision_id),
+    targetKey: row.target_key == null ? null : String(row.target_key),
+    operation: row.operation == null ? null : String(row.operation),
+    tableName: row.table_name == null ? null : String(row.table_name),
+    kind: row.kind === "gap" ? "gap" : "artifact",
+    reason: row.reason == null ? null : String(row.reason),
+    createdAt: String(row.created_at),
+  }));
+}
+
+export function listTaskRollbacks(root: string, taskId: string): RollbackRecord[] {
+  if (!existsSync(path.join(root, "index.sqlite"))) return [];
+  const key = indexKey(root);
+  const db = openIndex(root);
+  return (db.prepare("select * from rollbacks where task_id = ? order by task_seq asc").all(taskId) as Record<string, unknown>[]).map((row) => rowOf(row, key));
+}
+
+/** Records one executed task step. Artifact steps also stamp the rollback index row. */
+export function recordTaskWrite(root: string, input: {
+  taskId: string;
+  decisionId: string;
+  targetKey: string | null;
+  operation: string | null;
+  tableName: string | null;
+  kind: "artifact" | "gap";
+  reason?: string | null;
+}): TaskWriteRecord {
+  const key = indexKey(root);
+  const db = openIndex(root);
+  db.exec("begin immediate");
+  try {
+    const existing = db.prepare("select * from task_writes where decision_id = ?").get(input.decisionId) as Record<string, unknown> | undefined;
+    if (existing) {
+      db.exec("commit");
+      return {
+        taskId: String(existing.task_id),
+        taskSeq: Number(existing.task_seq),
+        decisionId: String(existing.decision_id),
+        targetKey: existing.target_key == null ? null : String(existing.target_key),
+        operation: existing.operation == null ? null : String(existing.operation),
+        tableName: existing.table_name == null ? null : String(existing.table_name),
+        kind: existing.kind === "gap" ? "gap" : "artifact",
+        reason: existing.reason == null ? null : String(existing.reason),
+        createdAt: String(existing.created_at),
+      };
+    }
+    const taskSeq = nextTaskSeq(db, input.taskId);
+    const createdAt = new Date().toISOString();
+    db.prepare(`
+      insert into task_writes (task_id, task_seq, decision_id, target_key, operation, table_name, kind, reason, created_at)
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(input.taskId, taskSeq, input.decisionId, input.targetKey, input.operation, input.tableName, input.kind, input.reason ?? null, createdAt);
+    if (input.kind === "artifact") {
+      const raw = db.prepare("select * from rollbacks where decision_id = ?").get(input.decisionId) as Record<string, unknown> | undefined;
+      if (raw) {
+        const record = rowOf(raw, key);
+        record.taskId = input.taskId;
+        record.taskSeq = taskSeq;
+        record.targetKey = input.targetKey;
+        const probesJson = record.probes ? JSON.stringify(record.probes) : (raw.probes_json == null ? null : String(raw.probes_json));
+        const invariantsJson = record.invariants ? JSON.stringify(record.invariants) : (raw.invariants_json == null ? null : String(raw.invariants_json));
+        db.prepare("update rollbacks set task_id = ?, task_seq = ?, target_key = ?, mac = ? where decision_id = ?")
+          .run(input.taskId, taskSeq, input.targetKey, macOf(key, macRaw(record, probesJson, invariantsJson), 3), input.decisionId);
+      }
+    }
+    db.exec("commit");
+    return {
+      taskId: input.taskId,
+      taskSeq,
+      decisionId: input.decisionId,
+      targetKey: input.targetKey,
+      operation: input.operation,
+      tableName: input.tableName,
+      kind: input.kind,
+      reason: input.reason ?? null,
+      createdAt,
+    };
+  } catch (error) {
+    db.exec("rollback");
+    throw error;
+  }
+}
+
+export function claimTaskRollback(root: string, decisionIds: string[]): boolean {
+  if (decisionIds.length === 0) return false;
+  const key = indexKey(root);
+  const db = openIndex(root);
+  const now = new Date().toISOString();
+  db.exec("begin immediate");
+  try {
+    for (const decisionId of decisionIds) {
+      const result = db.prepare(`
+        update rollbacks
+        set execution_status = 'applying', applying_at = ?
+        where decision_id = ? and applied_at is null
+          and preimage_verified = ?
+          and ifnull(execution_status, '') != 'not_applied'
+          and (expires_at is null or expires_at > ?)
+          and (
+            ifnull(execution_status, '') != 'applying'
+            or applying_at is null
+            or applying_at <= ?
+          )
+      `).run(now, decisionId, preimageToken(key, decisionId), now, staleApplyingBefore()) as { changes?: number };
+      if (Number(result.changes ?? 0) !== 1) {
+        db.exec("rollback");
+        return false;
+      }
+    }
+    db.exec("commit");
+    return true;
+  } catch (error) {
+    db.exec("rollback");
+    throw error;
+  }
+}
+
+export function unclaimTaskRollback(root: string, decisionIds: string[]) {
+  const db = openIndex(root);
+  db.exec("begin immediate");
+  try {
+    const stmt = db.prepare(`
+      update rollbacks
+      set applied_at = null, execution_status = 'executed', applying_at = null
+      where decision_id = ? and execution_status = 'applying'
+    `);
+    for (const decisionId of decisionIds) stmt.run(decisionId);
+    db.exec("commit");
+  } catch (error) {
+    db.exec("rollback");
+    throw error;
+  }
+}
+
+export function markTaskRollbackApplied(root: string, decisionIds: string[], appliedAt: string) {
+  const db = openIndex(root);
+  db.exec("begin immediate");
+  try {
+    const stmt = db.prepare(`
+      update rollbacks
+      set applied_at = ?, execution_status = 'applied', applying_at = null
+      where decision_id = ?
+    `);
+    for (const decisionId of decisionIds) stmt.run(appliedAt, decisionId);
+    db.exec("commit");
+  } catch (error) {
+    db.exec("rollback");
+    throw error;
+  }
 }

@@ -175,11 +175,13 @@ flowchart LR
 
 `dry_run: true` (HTTP, `claix check --dry-run`, MCP `claix_guard_check` or `claix_preview_write`) runs the same READ ONLY preflight and returns the verdict plus `changes_preview`, `state_witness` and `preview_id`. It never writes, never stores a rollback, never consumes `recent_actions`, and never opens an approval. Combining it with `decision_id` is `400`. To execute later, send the same SQL with `preview_id` or `expected_witness`.
 
-**Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). The MCP server has no apply tool: an agent cannot undo or redo writes.
+**Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). HTTP apply stays operator-only. MCP exposes `claix_verify_task_rollback` and `claix_apply_task_rollback` for a `task_id` chain; apply still requires `rollback.allow_apply`.
 
 **Rollback.** Opt in per guard with `rollback: true`. On an allow, Core captures inverse SQL (DML on all five engines; structural/DDL on PostgreSQL), then:
 
 Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
+
+A shared `task_id` records each executed write as `task_seq`. `POST /rollback/task/:taskId/verify` folds that chain in `READ ONLY`; `POST /rollback/task/:taskId/apply` undoes `N → 1` in one transaction. CLI: `claix rollback task <task_id>`.
 
 | `webhook.mode` | Local archive | Webhook POST |
 | --- | --- | --- |
@@ -219,7 +221,7 @@ rollback:
 
 Webhook JSON includes `event: "guard.rollback.created"`, **`decision_id` and `log_id`** (same UUID), `rollback_sql`, `operation`, `table`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`. Sign with HMAC-SHA256 over `{timestamp}.{body}`; header `X-Claix-Signature: sha256=…`.
 
-CLI: `claix rollback list|show|verify|apply|rm|prune|clear`. `verify` re-reads the captured rows in a READ ONLY session and prints `ready_to_revert`, `write_not_applied` or `drifted`. `apply` runs only after `ready_to_revert`, and only when `allow_apply: true` (HTTP, operator key) or the CLI is given `--yes`. Apply is not exposed over MCP. Apply claims the `decision_id` as `applying` so two restores cannot run together; a crash leaves that claim recoverable after 60 seconds. A failed apply does not set `applied_at`. MySQL and MariaDB apply execute the stored CAS DML; they do not create the procedure kept in the `.sql.gz` for manual review, and they do not need `CREATE ROUTINE` or `ALTER ROUTINE`. `claix init` writes `claix/rollback.yaml` and gitignores `.claix/rollbacks/`.
+CLI: `claix rollback list|show|verify|apply|task|rm|prune|clear`. `verify` re-reads the captured rows in a READ ONLY session and prints `ready_to_revert`, `write_not_applied` or `drifted`. `apply` runs only after `ready_to_revert`, and only when `allow_apply: true` (HTTP, operator key) or the CLI is given `--yes`. Single-step apply stays off MCP. Task apply is available as MCP `claix_apply_task_rollback` and still requires `rollback.allow_apply`. Apply claims the `decision_id` as `applying` so two restores cannot run together; a crash leaves that claim recoverable after 60 seconds. A failed apply does not set `applied_at`. MySQL and MariaDB apply execute the stored CAS DML; they do not create the procedure kept in the `.sql.gz` for manual review, and they do not need `CREATE ROUTINE` or `ALTER ROUTINE`. `claix init` writes `claix/rollback.yaml` and gitignores `.claix/rollbacks/`.
 
 `rollback: true` restores only the parent table rows. Combining it with `allow_cascade` or `allow_triggers` is rejected unless the guard sets `rollback_scope: rows_only`. `max_age` (`30s`, `15m`, `2h`, `1d`) expires verify and apply with `rollback_expired`. Each invariant is a READ ONLY `SELECT` with `:pk`, `:pk_<col>` or `:tenant_id`; a sibling row that no longer matches yields `rollback_invariant_drifted` and apply stays all-or-nothing.
 

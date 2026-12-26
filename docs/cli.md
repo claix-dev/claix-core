@@ -9,6 +9,7 @@ These commands sit on top of Guard, Rollback and Retrieve. They call no model. E
 | [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
 | [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
 | `claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. `--expected-witness` / `--preview-id` bind execute to a previous `state_witness`. |
+| `claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]` | Shows, verifies in `READ ONLY`, or applies the reverse chain of one `task_id`. `--sql` prints the combined `N → 1` script. |
 
 A typical first hour:
 

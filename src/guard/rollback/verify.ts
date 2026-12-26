@@ -44,6 +44,17 @@ function verifyColumns(plan: RollbackVerifyPlan): string[] {
   return plan.casColumns.filter((name) => plan.columns.some((col) => col === name || col.toLowerCase() === name.toLowerCase()));
 }
 
+export async function readRollbackRow(
+  session: Session,
+  plan: RollbackVerifyPlan,
+  row: RollbackProbeRow,
+): Promise<(string | null)[] | null> {
+  if (plan.dialect === "postgres" && session.rollbackRead) {
+    return await withPgRollbackFormat(session.rollbackRead.bind(session), () => readCurrent(session, plan, row));
+  }
+  return await readCurrent(session, plan, row);
+}
+
 async function readCurrent(
   session: Session,
   plan: RollbackVerifyPlan,

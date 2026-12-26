@@ -36,6 +36,7 @@ Usage:
   claix rollback show <id>
   claix rollback verify <id>
   claix rollback apply <id> --yes
+  claix rollback task <task_id>
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -332,6 +333,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   claix rollback show <id>
   claix rollback verify <id> [--json]
   claix rollback apply <id> --yes [--json]
+  claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -411,6 +413,55 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       return;
     }
     process.stdout.write(formatRollbackVerify(result));
+    return;
+  }
+  if (action === "task") {
+    const args = parseArgs({
+      args: argv.slice(1),
+      options: {
+        sql: { type: "boolean" },
+        apply: { type: "boolean" },
+        "allow-partial": { type: "boolean" },
+        json: { type: "boolean" },
+      },
+      allowPositionals: true,
+    });
+    const taskId = args.positionals[0];
+    if (!taskId) fatal("missing task_id", ["usage: claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]"]);
+    const { env, config } = boot();
+    if (!env.db) fatal("database_not_configured", env.dbIssues);
+    const log = createLogger(env.logLevel);
+    const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
+    const ctx = createContext(env, config, tracer, log);
+    const task = await import("./guard/rollback/task.ts");
+    if (args.values.apply) {
+      const result = await task.applyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true, requireAllowApply: false });
+      await tracer.close();
+      if (!result.ok) {
+        if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
+        fatal(result.code, [result.message]);
+      }
+      process.stdout.write(args.values.json ? JSON.stringify(result) + "\n" : `applied task ${taskId} (${result.steps} step(s))\n`);
+      return;
+    }
+    const shown = await task.showTaskRollback(ctx, taskId, { sql: args.values.sql === true });
+    if (!shown.ok) {
+      await tracer.close();
+      fatal(shown.code, [shown.message]);
+    }
+    if (args.values.sql) {
+      await tracer.close();
+      process.stdout.write(shown.sql ?? "");
+      return;
+    }
+    const verified = await task.verifyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true });
+    await tracer.close();
+    if (args.values.json) {
+      process.stdout.write(JSON.stringify({ ...shown, verify: verified }) + "\n");
+      return;
+    }
+    process.stdout.write(`task ${taskId} status=${shown.status} coverage=${shown.complete_coverage} steps=${shown.steps.length}\n`);
+    process.stdout.write(verified.ok ? "ready_to_revert\n" : `${verified.code}: ${verified.message}\n`);
     return;
   }
   if (action === "apply") {

@@ -634,9 +634,10 @@ async function withPostgresDedicated<T>(
   let dirty = false;
   try {
     // postgres.js 3.4 never resolves reserve() on a fresh client with fetch_types
-    // off; opening the single connection with a query first avoids that.
+    // off; opening the connection with a query first avoids that. sql.begin()
+    // uses the same reserve() path, so it does not remove this warmup.
     reserved = await withBudget((async () => {
-      if (!reused) await client.unsafe("select 1");
+      await client.unsafe("select 1");
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
     // SET LOCAL after BEGIN, in the same simple-protocol round trip. Session-level SET
@@ -661,16 +662,19 @@ async function withPostgresDedicated<T>(
     // full timeout (1s) on every execute_on_allow / rollback apply.
     if (reserved && reused) {
       try {
-        // SET LOCAL dies with the transaction. A leftover READ ONLY, open txn or
-        // altered isolation means the connection is dirty and must not re-enter the pool.
+        // Probe inside BEGIN/ROLLBACK so PgBouncer / Supavisor transaction mode
+        // keeps the cleanliness check on one backend. Do not inspect xid here:
+        // the probe transaction itself would look open.
         const cleaned = await reserved.unsafe(
-          "rollback; select current_setting('transaction_read_only') as ro, txid_current_if_assigned() is not null as in_txn",
+          "rollback; begin; select current_setting('default_transaction_read_only') as ro, current_setting('default_transaction_isolation') as iso; rollback",
         ).simple() as unknown;
-        const probe = Array.isArray(cleaned) && Array.isArray(cleaned[1])
-          ? cleaned[1] as Record<string, unknown>[]
-          : Array.isArray(cleaned) ? cleaned as Record<string, unknown>[] : [];
+        const probe = Array.isArray(cleaned) && Array.isArray(cleaned[2])
+          ? cleaned[2] as Record<string, unknown>[]
+          : Array.isArray(cleaned) && Array.isArray(cleaned[1])
+            ? cleaned[1] as Record<string, unknown>[]
+            : Array.isArray(cleaned) ? cleaned as Record<string, unknown>[] : [];
         const row = probe[0] ?? {};
-        if (String(row.ro) === "on" || row.in_txn === true || row.in_txn === "t") dirty = true;
+        if (String(row.ro) === "on" || (row.iso != null && !/read committed/i.test(String(row.iso)))) dirty = true;
       } catch {
         dirty = true;
       }

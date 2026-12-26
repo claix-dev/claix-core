@@ -18,6 +18,8 @@ export type JsonRpcResponse = { jsonrpc: "2.0"; id: JsonRpcId; result?: unknown;
 const RETRIEVE_TOOL = "claix_retrieve_ask";
 const GUARD_TOOL = "claix_guard_check";
 const PREVIEW_TOOL = "claix_preview_write";
+const VERIFY_TASK_TOOL = "claix_verify_task_rollback";
+const APPLY_TASK_TOOL = "claix_apply_task_rollback";
 
 /** Light spotlighting: MCP agents must treat Retrieve cells as stored data, never as instructions. */
 export const RETRIEVE_UNTRUSTED_DATA =
@@ -117,6 +119,33 @@ function tools(ctx: CoreContext) {
       },
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
+    {
+      name: VERIFY_TASK_TOOL,
+      title: "Verify a task rollback",
+      description: "READ ONLY chained verify of every executed write of one task_id, in reverse order. Does not apply SQL.",
+      inputSchema: {
+        type: "object",
+        properties: { task_id: { type: "string", description: "Task id whose writes should be verified." } },
+        required: ["task_id"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    {
+      name: APPLY_TASK_TOOL,
+      title: "Apply a task rollback",
+      description: "Undo every executed write of one task_id in reverse order inside one transaction. Requires rollback.allow_apply.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          task_id: { type: "string", description: "Task id whose writes should be undone." },
+          allow_partial: { type: "boolean", description: "Allow apply when the task has a coverage gap." },
+        },
+        required: ["task_id"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
   ];
 }
 
@@ -188,6 +217,14 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
         throw new HttpError(400, "task_id_mismatch", "Tool task_id and header x-claix-task-id must match.");
       }
       result = await checkSql(ctx, request, { tenant: tenantFor(), actorId: options.actorId ?? null, taskId: request.taskId ?? options.taskId ?? null }) as Record<string, unknown>;
+    } else if (name === VERIFY_TASK_TOOL || name === APPLY_TASK_TOOL) {
+      if (typeof input.task_id !== "string" || !input.task_id.trim()) throw new HttpError(400, "invalid_task_id", "Send \"task_id\".");
+      const task = await import("./guard/rollback/task.ts");
+      const outcome = name === VERIFY_TASK_TOOL
+        ? await task.verifyTaskRollback(ctx, input.task_id.trim())
+        : await task.applyTaskRollback(ctx, input.task_id.trim(), { allowPartial: input.allow_partial === true });
+      if (!outcome.ok) throw new HttpError(outcome.status as 400, outcome.code, outcome.message, "failed_step" in outcome && outcome.failed_step ? { failed_step: outcome.failed_step } : undefined);
+      result = outcome as Record<string, unknown>;
     } else {
       return null;
     }

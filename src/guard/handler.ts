@@ -22,7 +22,7 @@ import { guardRevision, hashStatement, type ApprovalRecord } from "./approval.ts
 import { stampArtifact } from "./rollback/meta.ts";
 import { describeDbError, dialectOf, withGuardSession } from "./session.ts";
 import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
-import { markRollbackExecution } from "./rollback/store.ts";
+import { markRollbackExecution, recordTaskWrite } from "./rollback/store.ts";
 import { parseTaskId, resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
 import { previewTraceMeta, retrieveMasksFor } from "./preview.ts";
 import { lookupPreview, rememberPreview } from "./preview-bind.ts";
@@ -660,6 +660,23 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     ms: latency,
     rollback_pushed: rollbackMeta?.pushed === true,
   });
+  const taskId = call.taskId ?? request.taskId ?? null;
+  if (taskId && !dryRun && result.allowed && !(result.needsApproval && !executed)) {
+    const applicable = executed && rollbackMeta?.stored === true;
+    if (applicable || executed || (!executeAfterCheck && result.allowed)) {
+      if (!(willExecute && !executed)) {
+        recordTaskWrite(rollbackRoot, {
+          taskId,
+          decisionId,
+          targetKey: target ? targetKeyOf(target.settings) : null,
+          operation: result.operation,
+          tableName: result.table,
+          kind: applicable ? "artifact" : "gap",
+          reason: applicable ? null : executed ? "executed_without_rollback" : "check_only_allow",
+        });
+      }
+    }
+  }
   return {
     allowed: result.allowed,
     needs_approval: result.needsApproval,

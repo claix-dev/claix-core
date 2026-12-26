@@ -1129,13 +1129,15 @@ const sameImage = (row: RecordRow | undefined, image: Image | null, width: numbe
 export async function applyMysqlRollback(
   conn: Pick<MysqlConnection, "query" | "write" | "rollback" | "commit">,
   plan: MysqlRollbackPlan,
-  hooks?: { beforeDml?: () => Promise<void>; afterDml?: () => Promise<void> },
+  hooks?: { beforeDml?: () => Promise<void>; afterDml?: () => Promise<void>; nested?: boolean },
 ): Promise<number> {
   const steps = rollbackSteps(plan);
   if (!steps.length) return 0;
   for (const statement of MYSQL_ROLLBACK_SESSION) await conn.query(statement);
-  await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-  await conn.query("START TRANSACTION READ WRITE");
+  if (!hooks?.nested) {
+    await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    await conn.query("START TRANSACTION READ WRITE");
+  }
   try {
     let ranDml = false;
     for (const step of steps) {
@@ -1167,9 +1169,9 @@ export async function applyMysqlRollback(
       }
     }
     if (hooks?.afterDml) await hooks.afterDml();
-    await conn.commit();
+    if (!hooks?.nested) await conn.commit();
   } catch (error) {
-    await conn.rollback().catch(() => {});
+    if (!hooks?.nested) await conn.rollback().catch(() => {});
     throw error;
   }
   return plan.rows.length;

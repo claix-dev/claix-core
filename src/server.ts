@@ -7,6 +7,7 @@ import { AUTHOR_MAX_BODY_BYTES, authorGuard, parseAuthorRequest } from "./guard/
 import { CHECK_MAX_BODY_BYTES, checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { applyRollback, type ApplyOptions } from "./guard/rollback/apply.ts";
 import { showRollback, verifyStoredRollback } from "./guard/rollback/inspect.ts";
+import { applyTaskRollback, showTaskRollback, verifyTaskRollback } from "./guard/rollback/task.ts";
 import { parseActorId, parseTaskId, resolveGuardTenant } from "./guard/tenant.ts";
 import { approvalView, type ApprovalStatus } from "./guard/approval.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
@@ -67,13 +68,14 @@ export function llmStatus(ctx: CoreContext) {
 /** Routes only the operator may call: approvals, rollback apply, guard authoring and the data map. */
 function isAdminPath(path: string): boolean {
   if (/^\/rollback\/[^/]+$/.test(path) || /^\/rollback\/[^/]+\/verify$/.test(path)) return false;
+  if (/^\/rollback\/task\/[^/]+$/.test(path) || /^\/rollback\/task\/[^/]+\/verify$/.test(path)) return false;
   return /^\/approvals(\/|$)/.test(path) || /^\/rollback(\/|$)/.test(path) || /^\/guards(\/|$)/.test(path) || path === "/data-map";
 }
 
 /** Show and verify accept either key. Apply stays operator-only. */
 function isSharedRollbackPath(method: string, path: string): boolean {
-  return (method === "GET" && /^\/rollback\/[^/]+$/.test(path))
-    || (method === "POST" && /^\/rollback\/[^/]+\/verify$/.test(path));
+  return (method === "GET" && (/^\/rollback\/[^/]+$/.test(path) || /^\/rollback\/task\/[^/]+$/.test(path)))
+    || (method === "POST" && (/^\/rollback\/[^/]+\/verify$/.test(path) || /^\/rollback\/task\/[^/]+\/verify$/.test(path)));
 }
 
 function approverOf(header: (name: string) => string | undefined): string {
@@ -199,6 +201,29 @@ export function createApp(ctx: CoreContext) {
       actorId: actor,
       taskId: request.taskId ?? headerTask,
     }));
+  });
+
+  app.get("/rollback/task/:taskId", async (c) => {
+    const result = await showTaskRollback(ctx, c.req.param("taskId"), { sql: c.req.query("sql") === "1" });
+    if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
+    const { ok: _ok, ...body } = result;
+    return c.json(body);
+  });
+
+  app.post("/rollback/task/:taskId/verify", async (c) => {
+    const result = await verifyTaskRollback(ctx, c.req.param("taskId"));
+    if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
+    const { ok: _ok, ...body } = result;
+    return c.json(body);
+  });
+
+  app.post("/rollback/task/:taskId/apply", async (c) => {
+    const raw = await c.req.text();
+    const body = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
+    const result = await applyTaskRollback(ctx, c.req.param("taskId"), { allowPartial: body.allow_partial === true });
+    if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
+    const { ok: _ok, ...okBody } = result;
+    return c.json(okBody);
   });
 
   app.get("/rollback/:id", async (c) => {

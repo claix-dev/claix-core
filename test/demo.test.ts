@@ -236,7 +236,7 @@ test("claix demo --mcp answers tools/list with clean JSON-RPC on stdout", async 
   });
 
   const tools = ((listed.result as { tools: { name: string }[] }).tools).map((tool) => tool.name);
-  assert.deepEqual(tools, ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write"]);
+  assert.deepEqual(tools, ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write", "claix_verify_task_rollback", "claix_apply_task_rollback"]);
   for (const line of stdout.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
 
   child.stdin.end();
