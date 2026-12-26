@@ -146,6 +146,8 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 | Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.13 | 35.53 | 40.81 | 22.46 / 25.59 |
 | UI `updated_at` writer during Claix execute | 2921 | 2.00 | 3.23 | 4.41 | — |
 
+On that run, execute + rollback capture was 27.57 ms p50 and rollback verify + apply was 15.65 ms p50. The concurrent UI `updated_at` writer stayed at 2.00 ms p50. The default scoped witness leaves `updated_at` out, so that writer did not stall for seconds.
+
 ```sh
 npm run bench
 ```
@@ -171,17 +173,26 @@ flowchart LR
   Retrieve -.->|open question or reasoned answer| Llm[Your model key]
 ```
 
-**Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person. Inbound `CASCADE` and user triggers stay denied unless a rule sets `allow_cascade` or `allow_triggers`. `recent_actions` can cap `scope` (`global`, `tenant`, `actor`), `max_rows`, and `max_sum`. `plan_guard` can deny a full table scan, a high estimated row count or plan cost, and an unindexed foreign key. On allow or `needs_approval`, the response includes `changes_preview`: up to 10 redacted rows, `before` → `after`, only columns whose value changes. **A `needs_approval` verdict waits for a person, not for the agent.** The check opens a *pending* approval bound to the tenant, actor, guard revision and the rules that asked for it, and stores the same redacted preview for `GET /approvals/:id`. Only the operator can approve it (`POST /approvals/:id/approve` with `CLAIX_ADMIN_KEY`, or `claix approvals approve <id>` on the host); then the agent re-checks the same SQL with the `decision_id`. A pending or rejected id is denied (`approval_pending`, `approval_rejected`), an approval redeems once, and if the affected rows changed the verdict is `approval_state_drift`. Approvals persist in `<data dir>/approvals.sqlite` and last one hour. Default is preflight only. Set `execute_on_allow: true` on a DML guard to run the approved write after a READ COMMITTED recheck; the response then has `executed: true`. A client must not run the write again when `executed` is already true. The table needs a primary key (`execute_on_allow_requires_pk` otherwise). Allow, check-only and `needs_approval` responses include `state_witness` (`sha256:…`) over the scoped columns the write depends on. Chain a preview with `preview_id` or `expected_witness`; a mismatch is `preview_state_drift`. Approvals store the same witness and redeem with `approval_state_drift` if those columns moved. `updated_at` / `last_synced_at` stay out of the default scoped witness.
+**Guard.** The AST names the operation and the actions inside it. For a row write, Claix rebuilds the affected rows as a read and evaluates `allow_when`. No matching permission is a deny. `needs_approval_when` stops at a person. Inbound `CASCADE` and user triggers stay denied unless a rule sets `allow_cascade` or `allow_triggers`. `recent_actions` can cap `scope` (`global`, `tenant`, `actor`, `task`), `max_rows`, and `max_sum`. `scope: task` needs `task_id` (JSON body, `x-claix-task-id`, CLI `--task-id`, or MCP `task_id`); a missing id is `missing_task_id`. `plan_guard` can deny a full table scan, a high estimated row count or plan cost, and an unindexed foreign key. UPDATE/DELETE whose `WHERE` calls a volatile function (`random`, `gen_random_uuid`, `clock_timestamp`, …) is `volatile_predicate_denied`. On allow or `needs_approval`, the response includes `changes_preview`: up to 10 redacted rows, `before` → `after`, only columns whose value changes.
+
+Guard has two write modes:
+
+| Mode | Flag | What Core does |
+| --- | --- | --- |
+| Read-Only Advisory | `execute_on_allow: false` (default) | READ ONLY preflight. Returns the verdict, `expected_row_count` and `state_witness`. The caller runs the write, or does not. |
+| Managed CAS Execution | `execute_on_allow: true` | Rechecks in a READ COMMITTED write transaction, persists rollback from that read, then runs UPDATE/DELETE as a CAS on `(primary key + scoped witness)`. The response has `executed: true`. The table needs a primary key (`execute_on_allow_requires_pk` otherwise). |
+
+**A `needs_approval` verdict waits for a person, not for the agent.** The check opens a *pending* approval bound to the tenant, actor, guard revision, `task_id` and the rules that asked for it, stores the SHA-256 `state_witness`, and stores the same redacted preview for `GET /approvals/:id`. Only the operator can approve it (`POST /approvals/:id/approve` with `CLAIX_ADMIN_KEY`, or `claix approvals approve <id>` on the host); then the agent re-checks the same SQL with the `decision_id`. A pending or rejected id is denied (`approval_pending`, `approval_rejected`), an approval redeems once, and if the affected rows changed the verdict is `approval_state_drift`. If that `task_id` was already rolled back, redeem is `approval_task_reverted`. Approvals persist in `<data dir>/approvals.sqlite` and last one hour. A client must not run the write again when `executed` is already true. Allow, check-only and `needs_approval` responses include `state_witness` (`sha256:…`) over the scoped columns the write depends on. Chain a preview with `preview_id` or `expected_witness`; a mismatch is `preview_state_drift`. `updated_at` / `last_synced_at` stay out of the default scoped witness.
 
 `dry_run: true` (HTTP, `claix check --dry-run`, MCP `claix_guard_check` or `claix_preview_write`) runs the same READ ONLY preflight and returns the verdict plus `changes_preview`, `state_witness` and `preview_id`. It never writes, never stores a rollback, never consumes `recent_actions`, and never opens an approval. Combining it with `decision_id` is `400`. To execute later, send the same SQL with `preview_id` or `expected_witness`.
 
-**Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). HTTP apply stays operator-only. MCP exposes `claix_verify_task_rollback` and `claix_apply_task_rollback` for a `task_id` chain; apply still requires `rollback.allow_apply`.
+**Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `POST /rollback/task/:taskId/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id`, `POST /rollback/:id/verify`, `GET /rollback/task/:taskId` and `POST /rollback/task/:taskId/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). HTTP apply stays operator-only. MCP exposes `claix_verify_task_rollback` and `claix_apply_task_rollback` for a `task_id` chain; apply still requires `rollback.allow_apply`.
 
 **Rollback.** Opt in per guard with `rollback: true`. On an allow, Core captures inverse SQL (DML on all five engines; structural/DDL on PostgreSQL), then:
 
 Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
 
-A shared `task_id` records each executed write as `task_seq`, isolated by tenant. `GET /rollback/task/:taskId?sql=1` returns the manifest and the combined `N → 1` script. `POST /rollback/task/:taskId/verify` folds that chain in `READ ONLY`; `POST /rollback/task/:taskId/apply` undoes it in one transaction. CLI: `claix rollback task job-42 --sql` and `claix rollback task job-42 --apply`. MCP: `claix_verify_task_rollback` and `claix_apply_task_rollback`.
+**Session-level undo.** Checks that share a `task_id` record each executed write as `task_seq` in `index.sqlite`, keyed by `(task_id, tenant_key, task_seq)`. The id may arrive as JSON `task_id`, header `x-claix-task-id`, CLI `--task-id`, or MCP `task_id`. `GET /rollback/task/:taskId?sql=1` returns the manifest and the combined `N → 1` script. `POST /rollback/task/:taskId/verify` folds that chain backwards in `READ ONLY`. `POST /rollback/task/:taskId/apply` claims every executed artifact and undoes `N → 1` in one transaction. CLI: `claix rollback task job-42`, `--sql`, `--apply`, `--allow-partial`. MCP: `claix_verify_task_rollback` and `claix_apply_task_rollback`. A tenant caller sees only its own `tenant_key`. An operator call without tenant headers fails closed with `task_rollback_ambiguous_tenant` when the same `task_id` exists for two tenants. `max_task_steps` (default 100) returns `task_rollback_too_many_steps` before any `.sql.gz` is read. `max_capture_bytes` still caps each statement. Details: [docs/rollbacks.md](docs/rollbacks.md).
 
 | `webhook.mode` | Local archive | Webhook POST |
 | --- | --- | --- |
@@ -225,7 +236,7 @@ CLI: `claix rollback list|show|verify|apply|task|rm|prune|clear`. `verify` re-re
 
 `rollback: true` restores only the parent table rows. Combining it with `allow_cascade` or `allow_triggers` is rejected unless the guard sets `rollback_scope: rows_only`. `max_age` (`30s`, `15m`, `2h`, `1d`) expires verify and apply with `rollback_expired`. Each invariant is a READ ONLY `SELECT` with `:pk`, `:pk_<col>` or `:tenant_id`; a sibling row that no longer matches yields `rollback_invariant_drifted` and apply stays all-or-nothing.
 
-**Retrieve.** Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. `scope` is AND-ed onto every table the agent can see. Details: [docs/agents.md](docs/agents.md).
+**Retrieve.** Fixed routes bind `:name` as literals. Open routes may only emit one `SELECT`, checked by `sql-guard`. `scope` is AND-ed onto every table the agent can see. Column `masks` rewrite PII in the derived-table projection, so an outer `WHERE` / `LIKE` sees the masked value. MCP `claix_retrieve_ask` prefixes the result with `UNTRUSTED_DATA` and sets `untrusted_data: true`, so stored cell text is treated as data. Details: [docs/agents.md](docs/agents.md).
 
 ## MCP Server Setup
 
@@ -252,7 +263,7 @@ Copy this into Claude Desktop, Claude Code, or Cursor. The `env` block is requir
 }
 ```
 
-Call `claix_preview_write`, or `claix_guard_check` with `dry_run: true`, to preview a write. Call `claix_guard_check` before any statement that is not a plain `SELECT`. If `executed` is true, Core already ran the write. Otherwise run the SQL only when `allowed` is true. On `needs_approval`, a person approves the `decision_id` (`claix approvals approve <id>`); the agent cannot. For tenants, stdio reads `CLAIX_TENANT_CONF` / `CLAIX_TENANT_VARS` and `CLAIX_ACTOR_ID`; over HTTP send `x-claix-tenant-vars` and `x-claix-actor-id`. Remote Cloud: `"url": "https://www.claix.dev/mcp"` with `x-api-key`.
+Call `claix_preview_write`, or `claix_guard_check` with `dry_run: true`, to preview a write. Call `claix_guard_check` before any statement that is not a plain `SELECT`. If `executed` is true, Core already ran the write. Otherwise run the SQL only when `allowed` is true. On `needs_approval`, a person approves the `decision_id` (`claix approvals approve <id>`); the agent cannot. `claix_retrieve_ask` returns row values as untrusted stored data (`UNTRUSTED_DATA`). Task undo: `claix_verify_task_rollback` and `claix_apply_task_rollback`. For tenants, stdio reads `CLAIX_TENANT_CONF` / `CLAIX_TENANT_VARS`, `CLAIX_ACTOR_ID` and `CLAIX_TASK_ID`; over HTTP send `x-claix-tenant-vars`, `x-claix-actor-id` and `x-claix-task-id`. Remote Cloud: `"url": "https://www.claix.dev/mcp"` with `x-api-key`.
 
 ## Configuration is a file
 
@@ -298,7 +309,7 @@ A `DROP`, `ALTER`, `GRANT`, or `TRUNCATE` is denied unless a guard of that type 
 | `dry_run` | True when the call asked for a preview with no side effects. |
 | `code` / `reason` | Machine and human explanation. |
 
-`POST /check-sql` takes `{ "sql", "params", "decision_id", "dry_run" }`.
+`POST /check-sql` takes `{ "sql", "params", "decision_id", "dry_run", "expected_witness", "preview_id", "task_id" }`. The same task id may arrive as `x-claix-task-id`.
 
 Operations the checker classifies on **PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite**:
 
@@ -319,7 +330,7 @@ A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE
 - [Configuration](docs/configuration.md) — env, HTTP, CLI, **rollback + webhook**
 - [Rollbacks](docs/rollbacks.md) — SQL restore scope and sibling-table invariants
 - [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor`, `test`, `check`
-- [Agents and scope](docs/agents.md)
+- [Agents and scope](docs/agents.md) — Retrieve routes, tenant scope, PII masks, MCP `UNTRUSTED_DATA`
 
 | | Claix Core | [Claix Cloud](https://www.claix.dev) |
 | --- | --- | --- |

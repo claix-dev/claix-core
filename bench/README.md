@@ -15,7 +15,8 @@ After a warmup it times each operation with `process.hrtime.bigint()` and report
 | Direct UPDATE | Single-row `UPDATE` inside a transaction |
 | Claix Guard allow (cold / warm cache) | Check-only `READ ONLY` preflight (`execute_on_allow: false`). Cold clears the catalog metadata cache before each call |
 | Claix Guard deny | Same preflight; the statement would touch every pending row of the tenant and is denied by `row_count` |
-| Claix Guard execute + rollback | `execute_on_allow` write (READ COMMITTED recheck, `.sql.gz` persisted inside the write transaction, then PK CAS) plus `rollback apply` (`READ ONLY` drift probe and CAS revert) |
+| Claix Guard execute + rollback capture | `execute_on_allow` write: READ COMMITTED recheck, `.sql.gz` persisted, then PK CAS |
+| Claix Rollback verify + apply | `READ ONLY` drift probe, then CAS revert of the captured write |
 | Claix Guard execute + concurrent UI `updated_at` | Same execute path while a second connection updates `updated_at` every 5–10 ms |
 | UI `updated_at` writer during Claix execute | Latency of that second connection's `UPDATE … SET updated_at` |
 
@@ -25,16 +26,18 @@ Measured on Windows x64, 12th Gen Intel Core i7-1255U, Node v24.18.1, PostgreSQL
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.83 | 4.53 | 5.94 | — |
-| Claix Retrieve | 1000 | 3.78 | 6.84 | 8.14 | 1.95 / 2.32 |
-| Direct UPDATE (txn) | 1000 | 3.43 | 6.86 | 9.17 | — |
-| Claix Guard allow (cold cache) | 1000 | 33.76 | 41.61 | 51.61 | 30.34 / 34.75 |
-| Claix Guard allow (warm cache) | 1000 | 17.59 | 22.23 | 31.90 | 14.16 / 15.37 |
-| Claix Guard deny (blast radius) | 1000 | 8.47 | 11.52 | 15.83 | 5.04 / 4.66 |
-| Claix Guard execute + rollback capture | 1000 | 31.20 | 37.84 | 47.12 | 27.77 / 30.98 |
-| Claix Rollback verify + apply | 1000 | 17.15 | 22.02 | 29.02 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 33.39 | 52.91 | 67.05 | 29.96 / 46.05 |
-| UI `updated_at` writer during Claix execute | 3345 | 2.47 | 4.79 | 6.28 | — |
+| Direct SELECT | 1000 | 3.19 | 4.95 | 6.24 | — |
+| Claix Retrieve | 1000 | 6.83 | 9.49 | 13.17 | 3.64 / 4.55 |
+| Direct UPDATE (txn) | 1000 | 5.67 | 9.94 | 12.52 | — |
+| Claix Guard allow (cold cache) | 1000 | 38.73 | 64.58 | 83.34 | 33.06 / 54.64 |
+| Claix Guard allow (warm cache) | 1000 | 16.31 | 20.93 | 25.08 | 10.64 / 11.00 |
+| Claix Guard deny (blast radius) | 1000 | 7.51 | 9.74 | 11.19 | 1.84 / -0.19 |
+| Claix Guard execute + rollback capture | 1000 | 27.57 | 33.03 | 38.20 | 21.90 / 23.09 |
+| Claix Rollback verify + apply | 1000 | 15.65 | 19.49 | 23.13 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.13 | 35.53 | 40.81 | 22.46 / 25.59 |
+| UI `updated_at` writer during Claix execute | 2921 | 2.00 | 3.23 | 4.41 | — |
+
+On that run, `execute + rollback capture` was 27.57 ms p50 and `rollback verify + apply` was 15.65 ms p50. The concurrent UI `updated_at` writer stayed at 2.00 ms p50; the scoped witness ignores `updated_at`, so that writer did not stall for seconds.
 
 Claix Retrieve, Guard and Rollback are timed with a live connection pool, the same condition as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client. One-shot CLI commands still open and close a connection per call.
 

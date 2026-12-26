@@ -9,7 +9,7 @@ These commands sit on top of Guard, Rollback and Retrieve. They call no model. E
 | [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
 | [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
 | `claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. `--expected-witness` / `--preview-id` bind execute to a previous `state_witness`. |
-| `claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]` | Shows, verifies in `READ ONLY`, or applies the reverse chain of one `task_id`. `--sql` prints the combined `N → 1` script. |
+| `claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]` | Shows, verifies in `READ ONLY`, or applies the reverse chain of one `task_id`. `--sql` prints the combined `N → 1` script with one outer transaction. `--apply` needs `rollback.allow_apply: true` on HTTP/MCP; the host CLI does not ask for `--yes`. `--allow-partial` reverts steps that still have artifacts and reports `skipped_steps`. |
 
 A typical first hour:
 
@@ -170,4 +170,4 @@ claix test --database-url "$DATABASE_URL" --json
 claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]
 ```
 
-Same Guard path as `POST /check-sql`. `--dry-run` returns the verdict, `changes_preview`, `state_witness` and `preview_id` without writing, capturing rollback, consuming `recent_actions`, or opening an approval. A later execute can pass `--preview-id` or `--expected-witness`; a drifted scoped witness is `preview_state_drift`.
+Same Guard path as `POST /check-sql`. `--dry-run` returns the verdict, `changes_preview`, `state_witness` and `preview_id` without writing, capturing rollback, consuming `recent_actions`, or opening an approval. A later execute can pass `--preview-id` or `--expected-witness`; a drifted scoped witness is `preview_state_drift`. `--task-id` is the same session id as JSON `task_id` and header `x-claix-task-id`. After the writes of that id, `claix rollback task <task_id>` inspects or reverts the chain. See [rollbacks.md](rollbacks.md#task-undo).

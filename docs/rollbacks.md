@@ -6,7 +6,34 @@ Rollback reverts SQL state and verifies sibling tables through `invariants` (for
 
 ## Task undo
 
-When checks carry the same `task_id`, Core records a monotonic `task_seq` in `index.sqlite`, scoped by `tenant_key`. `GET /rollback/task/:taskId`, `POST /rollback/task/:taskId/verify` and `claix rollback task <task_id>` inspect that chain. Verify folds each step backwards in `READ ONLY` so a later write on the same primary key does not look like drift. A sibling invariant that a later step of the same task still explains is reported as `deferred_to_apply`; apply re-checks it inside the real transaction after undoing that later step. Apply claims every executed artifact, then undoes `N → 1` in one transaction on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite. Combined `--sql` emits one outer `BEGIN`/`COMMIT` and no inner transaction markers. A coverage gap (`task_rollback_incomplete_coverage`), mixed `target_key` (`task_rollback_multiple_targets`), mixed tenants without a tenant header (`task_rollback_ambiguous_tenant`), more than `max_task_steps` writes (`task_rollback_too_many_steps`, default 100), a LIFO hole (`task_rollback_out_of_order_applied`) or a primary-key mutation (`task_rollback_pk_changed`) fails closed. `allow_partial: true` reverts the steps that still have artifacts and returns `partial: true` plus `skipped_steps`. A pending approval of a reverted task cannot be redeemed (`approval_task_reverted`).
+Session-level undo groups the writes of one agent task and restores them together.
+
+1. The check carries `task_id` in the JSON body, header `x-claix-task-id`, CLI `--task-id`, or MCP `task_id`. A `recent_actions` rule with `scope: task` requires that id (`missing_task_id` otherwise).
+2. After an executed write, Core records `task_seq` in `index.sqlite` under `(task_id, tenant_key, task_seq)`. A deny, a `dry_run`, or a pending unredeemed `needs_approval` does not add a step. A write that ran without a rollback artifact is stored as a coverage gap.
+3. `GET /rollback/task/:taskId` returns the manifest. `?sql=1` adds the combined reverse script. `POST /rollback/task/:taskId/verify` folds the chain backwards in `READ ONLY`, so a later write on the same primary key is not treated as drift. `claix rollback task <task_id>` prints the manifest and then runs that same READ ONLY verify.
+4. `POST /rollback/task/:taskId/apply`, `claix rollback task <task_id> --apply`, or MCP `claix_apply_task_rollback` claims every pending executed artifact (`execution_status = applying`) and undoes `N → 1` in one transaction on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite. Combined `--sql` emits one outer `BEGIN` / `COMMIT` and no inner transaction markers.
+
+Tenant isolation: a caller with tenant headers sees only that `tenant_key`. An operator call without tenant headers fails closed with `task_rollback_ambiguous_tenant` when the same `task_id` string exists for two tenants. Guessing another tenant's `task_id` returns `404 task_rollback_not_found` when the caller is scoped.
+
+Fail-closed answers:
+
+| Code | When |
+| --- | --- |
+| `task_rollback_incomplete_coverage` | A recorded write has no applicable rollback artifact. |
+| `task_rollback_multiple_targets` | The task wrote to more than one database target. |
+| `task_rollback_too_many_steps` | The task has more writes than `max_task_steps` (default 100). Core answers before reading `.sql.gz` files. |
+| `task_rollback_out_of_order_applied` | An earlier step was applied while a later step is still executed. |
+| `task_rollback_pk_changed` | A step changed a primary key. |
+| `task_rollback_already_applied` | Every executed step was already applied. |
+| `rollback_apply_in_progress` | A task apply or a single-step apply already claimed a step. |
+
+If a later step of the same task still explains a sibling invariant, READ ONLY verify reports that invariant as `deferred_to_apply`. Apply re-checks it inside the real transaction after undoing the later step.
+
+`allow_partial: true` (HTTP body, CLI `--allow-partial`, MCP `allow_partial`) skips the coverage-gap refusal, reverts the steps that still have artifacts in `N → 1` order, and returns `partial: true` plus `skipped_steps`. A CAS failure still rolls the whole transaction back.
+
+A pending approval stores the `task_id`. After that task has an applied rollback, redeeming the old `decision_id` is `approval_task_reverted`.
+
+`max_capture_bytes` (default 32 MiB) still caps each statement's captured rows and SQL.
 
 ```http
 GET /rollback/task/job-42?sql=1
@@ -16,9 +43,10 @@ POST /rollback/task/job-42/apply
 ```
 
 ```bash
+claix check --sql "update orders set status = 'cancelled' where id = 101" --task-id job-42
 claix rollback task job-42
 claix rollback task job-42 --sql
 claix rollback task job-42 --apply --allow-partial
 ```
 
-MCP: `claix_verify_task_rollback` `{ "task_id": "job-42" }` and `claix_apply_task_rollback` `{ "task_id": "job-42", "allow_partial": true }`.
+MCP: `claix_verify_task_rollback` `{ "task_id": "job-42" }` and `claix_apply_task_rollback` `{ "task_id": "job-42", "allow_partial": true }`. HTTP task apply stays operator-only and requires `rollback.allow_apply: true`.

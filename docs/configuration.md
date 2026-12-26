@@ -4,8 +4,8 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAIX_API_KEY` / `_FILE` | The **agent** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens `/check-sql`, `/retrieve`, `/mcp`, `GET /rollback/:id` and `POST /rollback/:id/verify`. |
-| `CLAIX_ADMIN_KEY` / `_FILE` | The **operator** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens `/approvals`, `POST /rollback/:id/apply`, `/guards/author` and `/data-map`. `GET /rollback/:id` and `POST /rollback/:id/verify` also accept this key. Without it the admin-only routes answer `403 admin_disabled`. Never give it to an agent. |
+| `CLAIX_API_KEY` / `_FILE` | The **agent** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens `/check-sql`, `/retrieve`, `/mcp`, `GET /rollback/:id`, `POST /rollback/:id/verify`, `GET /rollback/task/:taskId` and `POST /rollback/task/:taskId/verify`. |
+| `CLAIX_ADMIN_KEY` / `_FILE` | The **operator** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens `/approvals`, `POST /rollback/:id/apply`, `POST /rollback/task/:taskId/apply`, `/guards/author` and `/data-map`. Show and verify of a rollback or a task also accept this key. Without it the admin-only routes answer `403 admin_disabled`. Never give it to an agent. |
 | `CLAIX_ALLOW_QUICKSTART_KEY` | Default `false`. Placeholder keys (`quickstart-key-change-me`, anything containing `change-me`, a single repeated character) are refused when `CLAIX_BIND` is not loopback. Set `true` only for a local demo. The quickstart compose file sets it. |
 | `CLAIX_REQUIRE_TENANT` | Default `false`. Deny every Guard check that arrives without a tenant. A `claix/tenant.yaml` already makes the tenant mandatory (`missing_tenant`) and refuses a caller-written `x-claix-tenant-conf` (`tenant_conf_not_allowed`). |
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address. `127.0.0.1` by default, `0.0.0.0` in the image. |
@@ -36,7 +36,7 @@ claix init --introspect  draft routes, guards and rollback.yaml from the live ca
 claix serve             HTTP server (the CLI default; the image default is mcp)
 claix mcp               MCP on stdin/stdout
 claix validate          config plus the live schema
-claix check --sql <statement> [--params <json>] [--dry-run] [--task-id <id>] [--json]
+claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]
                           Guard preflight; --dry-run returns changes_preview with no write
 claix doctor [--json] [--strict]   audit the database role's real privileges against routes, guards and rollback
 claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
@@ -45,6 +45,7 @@ claix rollback list     saved rollback scripts
 claix rollback show <id>
 claix rollback verify <id>
 claix rollback apply <id> --yes
+claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]
 claix rollback rm|prune|clear
 claix approvals list|show|approve|reject   operator actions on needs_approval writes
 claix version
@@ -101,13 +102,13 @@ A `needs_approval` verdict opens a pending approval (at most 500 pending; then `
 | Approve | `POST /approvals/:id/approve` `{ "note"? }`, optional header `x-claix-approver` | `claix approvals approve <id>` |
 | Reject | `POST /approvals/:id/reject` | `claix approvals reject <id>` |
 
-After approval the agent repeats the same SQL, params and `decision_id` on `/check-sql`. The decision is denied with `approval_pending`, `approval_rejected`, `approval_unknown` (expired after 1 h, or already redeemed), `approval_tenant_mismatch`, `approval_actor_mismatch`, `approval_revision_changed` (a guard was edited), `approval_state_drift` (the statement, rows or asking rules changed) or `approval_unverifiable` (an UPDATE/DELETE whose rows cannot be pinned by primary key). It redeems once. Records live in `CLAIX_DATA_DIR/approvals.sqlite` and are kept 7 days for audit.
+After approval the agent repeats the same SQL, params and `decision_id` on `/check-sql`. The decision is denied with `approval_pending`, `approval_rejected`, `approval_unknown` (expired after 1 h, or already redeemed), `approval_tenant_mismatch`, `approval_actor_mismatch`, `approval_revision_changed` (a guard was edited), `approval_state_drift` (the statement, rows or asking rules changed), `approval_task_reverted` (that `task_id` was already rolled back) or `approval_unverifiable` (an UPDATE/DELETE whose rows cannot be pinned by primary key). It redeems once. Records live in `CLAIX_DATA_DIR/approvals.sqlite` and are kept 7 days for audit. Approvals store the SHA-256 `state_witness` of the reviewed rows.
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `/health` | No key |
 | `GET` | `/status` | Either key. What is configured. No secrets. |
-| `POST` | `/check-sql` | Agent key. `{ sql, params?, decision_id?, dry_run? }`. Returns `executed`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-actor-id`. |
+| `POST` | `/check-sql` | Agent key. `{ sql, params?, decision_id?, dry_run?, expected_witness?, preview_id?, task_id? }`. Returns `executed`, `state_witness`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-actor-id`, `x-claix-task-id`. |
 | `POST` | `/retrieve/<agent>` | Agent key. A route, questions, or both |
 | `POST` | `/mcp` | Agent key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. |
 | `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Operator key |
