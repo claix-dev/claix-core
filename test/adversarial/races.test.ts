@@ -74,7 +74,7 @@ test("adversarial race: 50 concurrent rollback applies revert the row exactly on
   assert.equal(refused.length, 49);
   for (const item of refused) {
     assert.equal(item.status, 409, JSON.stringify(item.body));
-    assert.match(String(item.body.error ?? item.body.code), /rollback_already_applied|rollback_apply_busy|rollback_drifted|rollback_write_not_applied/);
+    assert.match(String(item.body.error ?? item.body.code), /rollback_already_applied|rollback_apply_in_progress|rollback_apply_busy|rollback_drifted|rollback_write_not_applied/);
   }
   assert.equal(orderRow(app.file, 2)?.amount, 60);
   const record = findRollback(resolveRollbackRoot(app.dataDir, ".claix/rollbacks"), written.body.decision_id);

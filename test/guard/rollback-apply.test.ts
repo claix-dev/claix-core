@@ -192,7 +192,7 @@ test("concurrent apply claims once and the loser gets rollback_already_applied",
   const statuses = [first.status, second.status].sort();
   assert.deepEqual(statuses, [200, 409], JSON.stringify({ first: first.body, second: second.body }));
   const loser = first.status === 409 ? first : second;
-  assert.equal(loser.body.error, "rollback_already_applied");
+  assert.match(String(loser.body.error), /rollback_apply_in_progress|rollback_already_applied/);
   assert.equal(qty(file, 2), 20);
 });
 
@@ -391,7 +391,7 @@ test("a stale applying claim can be retried after 60 seconds", async () => {
   index.close();
   const blocked = await callAdmin("POST", `/rollback/${written.body.decision_id}/apply`);
   assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
-  assert.equal(blocked.body.error, "rollback_already_applied");
+  assert.equal(blocked.body.error, "rollback_apply_in_progress");
   assert.equal(qty(file, 2), 7);
 
   const stale = new DatabaseSync(path.join(root, "index.sqlite"));

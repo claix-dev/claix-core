@@ -71,7 +71,8 @@ When a guard has `rollback: true` and `execute_on_allow: true`, Core re-reads th
 | `webhook.mode` | `local` | `local`, `local_and_push`, or `push_only`. |
 | `webhook.url` | — | HTTPS endpoint (or `http://localhost…`). |
 | `webhook.secret_env` | `CLAIX_ROLLBACK_WEBHOOK_SECRET` | HMAC signing secret from the environment. |
-| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` (operator key). There is no MCP apply tool: an agent cannot restore. CLI still requires `--yes`. |
+| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` and `POST /rollback/task/:taskId/apply` (operator key). MCP `claix_apply_task_rollback` also requires this flag. CLI task apply does not need `--yes`. |
+| `max_task_steps` | `100` | Hard cap on writes of one `task_id`. Above the cap, task show/verify/apply answer `409 task_rollback_too_many_steps` before reading `.sql.gz` files. |
 
 `push_only` does not keep a local copy: if the webhook does not return 2xx, Guard denies the write and does not open the write transaction. `local_and_push` stores locally and still POSTs; a webhook failure is logged and the check stays allowed.
 
@@ -113,6 +114,9 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 | `GET` | `/rollback/:id` | Either key. Safe metadata and inverse SQL when the archive is intact. No connection secrets. |
 | `POST` | `/rollback/:id/verify` | Either key. Live READ ONLY verify: `ready_to_revert`, `drifted`, `write_not_applied`, `not_applied`, `applied`. |
 | `POST` | `/rollback/:id/apply` | Operator key. Requires `allow_apply: true`. Verifies, then applies. |
+| `GET` | `/rollback/task/:taskId` | Either key. Task manifest. `?sql=1` adds the combined reverse script. |
+| `POST` | `/rollback/task/:taskId/verify` | Either key. READ ONLY chained verify. |
+| `POST` | `/rollback/task/:taskId/apply` | Operator key. Requires `allow_apply: true`. Optional `{ "allow_partial": true }`. |
 | `POST` | `/guards/author` | Operator key. Needs a model key. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
 | `POST` | `/data-map` | Operator key. Needs a model key |
 

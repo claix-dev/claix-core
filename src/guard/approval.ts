@@ -43,6 +43,7 @@ export type ApprovalSnapshot = {
   preview?: import("./preview.ts").ChangesPreview | null;
   stateWitness?: string | null;
   witness?: import("./witness.ts").StateWitness | null;
+  taskId?: string | null;
 };
 
 export type ApprovalRecord = ApprovalSnapshot & {
@@ -52,6 +53,7 @@ export type ApprovalRecord = ApprovalSnapshot & {
   decidedAt: number | null;
   note: string | null;
   redeemedAt: number | null;
+  taskId: string | null;
 };
 
 export type ApprovalView = {
@@ -136,6 +138,9 @@ export class ApprovalStore {
     if (!columns.some((column) => column.name === "witness_json")) {
       db.exec("ALTER TABLE approvals ADD COLUMN witness_json TEXT");
     }
+    if (!columns.some((column) => column.name === "task_id")) {
+      db.exec("ALTER TABLE approvals ADD COLUMN task_id TEXT");
+    }
     this.db = db;
     this.persistent = persistent;
   }
@@ -154,8 +159,8 @@ export class ApprovalStore {
     const pending = Number((this.db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'").get() as Row).n ?? 0);
     if (pending >= MAX_PENDING_APPROVALS) return false;
     this.db.prepare(`INSERT INTO approvals
-      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json, state_witness, witness_json)
-      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json, state_witness, witness_json, task_id)
+      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       id,
       snapshot.statementHash,
       snapshot.rowCount,
@@ -173,6 +178,7 @@ export class ApprovalStore {
       snapshot.preview ? JSON.stringify(snapshot.preview).slice(0, 32_000) : null,
       snapshot.stateWitness ?? null,
       snapshot.witness ? JSON.stringify(snapshot.witness).slice(0, 64_000) : null,
+      snapshot.taskId ?? null,
     );
     return true;
   }
@@ -286,6 +292,7 @@ function toRecord(row: Row): ApprovalRecord {
     decidedAt: row.decided_at === null || row.decided_at === undefined ? null : Number(row.decided_at),
     note: row.note === null || row.note === undefined ? null : String(row.note),
     redeemedAt: row.redeemed_at === null || row.redeemed_at === undefined ? null : Number(row.redeemed_at),
+    taskId: row.task_id === null || row.task_id === undefined ? null : String(row.task_id),
   };
 }
 

@@ -124,6 +124,7 @@ const APPROVAL_MESSAGES = {
   approval_unknown: "That decision_id is unknown, expired, or already redeemed. Ask for a new approval.",
   approval_pending: "That decision_id is still waiting for a person to approve it. An operator approves it with POST /approvals/:id/approve; the agent cannot.",
   approval_rejected: "A person rejected that decision_id. Do not run the write.",
+  approval_task_reverted: "That task was already rolled back. Ask for a new approval.",
 } as const;
 
 function ruleIdsOf(result: Decision): string[] {
@@ -237,6 +238,13 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     const record = found.record;
     if (record.tenantKey !== tenant.tenantKey) return earlyDeny("approval_tenant_mismatch", "That approval was granted to a different tenant.");
     if ((record.actorId ?? null) !== (call.actorId ?? null)) return earlyDeny("approval_actor_mismatch", "That approval was granted to a different actor.");
+    if (record.taskId) {
+      const { resolveRollbackRoot, taskHasApplied } = await import("./rollback/store.ts");
+      const root = resolveRollbackRoot(ctx.env.dataDir, ctx.config.rollback.dir);
+      if (taskHasApplied(root, record.taskId, record.tenantKey)) {
+        return earlyDeny("approval_task_reverted", "That task was already rolled back. Ask for a new approval.");
+      }
+    }
     if (record.revision !== revision) return earlyDeny("approval_revision_changed", "The guards changed since the approval was requested. Ask for a new approval.");
     claimed = ctx.approvals.redeem(request.decisionId);
     if (!claimed) return earlyDeny("approval_unknown", APPROVAL_MESSAGES.approval_unknown);
@@ -339,6 +347,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       preview: result.changesPreview ?? null,
       stateWitness: result.stateWitness ?? null,
       witness: result.witness ?? null,
+      taskId: call.taskId ?? request.taskId ?? null,
     });
     if (!queued) {
       result = denyRollback(result, "approval_queue_full", "Too many approvals are waiting for a person. Ask the operator to review them, then retry.");
@@ -669,6 +678,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           taskId,
           decisionId,
           targetKey: target ? targetKeyOf(target.settings) : null,
+          tenantKey: tenant.tenantKey,
           operation: result.operation,
           tableName: result.table,
           kind: applicable ? "artifact" : "gap",

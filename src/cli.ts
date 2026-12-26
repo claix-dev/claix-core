@@ -426,8 +426,12 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       },
       allowPositionals: true,
     });
-    const taskId = args.positionals[0];
-    if (!taskId) fatal("missing task_id", ["usage: claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]"]);
+    const rawTaskId = args.positionals[0];
+    if (!rawTaskId) fatal("missing task_id", ["usage: claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]"]);
+    const { parseTaskId } = await import("./guard/tenant.ts");
+    const parsedTask = parseTaskId(rawTaskId);
+    if (!parsedTask || parsedTask === "invalid") fatal("invalid_task_id", ["task_id is empty, too long, or contains control characters."]);
+    const taskId = parsedTask;
     const { env, config } = boot();
     if (!env.db) fatal("database_not_configured", env.dbIssues);
     const log = createLogger(env.logLevel);

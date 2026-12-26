@@ -19,6 +19,7 @@ export const DEFAULT_ROLLBACK: RollbackDefaults = {
   webhook: { ...DEFAULT_WEBHOOK },
   allowApply: false,
   ignoreColumns: [],
+  maxTaskSteps: 100,
 };
 
 const webhookSchema = z.object({
@@ -38,6 +39,7 @@ const schema = z.object({
   webhook: webhookSchema.optional(),
   allow_apply: z.boolean().optional(),
   ignore_columns: z.array(z.string().trim().min(1).max(63)).max(50).optional(),
+  max_task_steps: z.number().int().min(1).max(1_000).optional(),
 }).strict();
 
 function loadWebhook(raw: z.infer<typeof webhookSchema> | undefined, file: string, issues: ConfigIssue[]): RollbackWebhookConfig {
@@ -87,5 +89,6 @@ export function loadRollbackDefaults(configDir: string, issues: ConfigIssue[]): 
     webhook: loadWebhook(parsed.data.webhook, doc.file, issues),
     allowApply: parsed.data.allow_apply === true,
     ignoreColumns: parsed.data.ignore_columns ?? [],
+    maxTaskSteps: parsed.data.max_task_steps ?? DEFAULT_ROLLBACK.maxTaskSteps,
   };
 }

@@ -1126,6 +1126,14 @@ const sameImage = (row: RecordRow | undefined, image: Image | null, width: numbe
  * pre-verify, the inverse DML, and a post-verify compared here. Any mismatch
  * rolls back.
  */
+/** Inverse DML of one stored MySQL/MariaDB plan, without START TRANSACTION or COMMIT. */
+export function mysqlInverseSql(plan: MysqlRollbackPlan): string {
+  return rollbackSteps(plan)
+    .filter((step): step is { kind: "dml"; sql: string } => step.kind === "dml")
+    .map((step) => `${step.sql};`)
+    .join("\n");
+}
+
 export async function applyMysqlRollback(
   conn: Pick<MysqlConnection, "query" | "write" | "rollback" | "commit">,
   plan: MysqlRollbackPlan,

@@ -335,6 +335,7 @@ export function persistentPoolsEnabled(): boolean {
 type PgPoolRole = "read" | "write";
 
 type PgPool = { client: PgClient; ready: Promise<void> };
+const warmedPgClients = new WeakSet<object>();
 
 const pgPools = new Map<string, PgPool>();
 
@@ -342,6 +343,13 @@ function pgPoolKey(target: Target, address: string, role: PgPoolRole): string {
   const settings = target.settings;
   if (settings.engine !== "postgres") fail("host_not_allowed");
   return [role, address, settings.port, settings.database, settings.user, settings.ssl, settings.ca ?? ""].join("\0");
+}
+
+async function warmPgPool(client: PgClient, slots: number) {
+  // postgres.js 3.4 hangs reserve() until that connection has run a query.
+  // Concurrent SELECT 1 opens every pool slot through the normal query path.
+  await Promise.all(Array.from({ length: Math.max(1, slots) }, () => client.unsafe("select 1")));
+  warmedPgClients.add(client);
 }
 
 async function acquirePgPool(target: Target, address: string, role: PgPoolRole): Promise<PgClient> {
@@ -358,7 +366,7 @@ async function acquirePgPool(target: Target, address: string, role: PgPoolRole):
       }) as unknown as PgClient;
       created.client = client;
       try {
-        await client.unsafe("select 1");
+        await warmPgPool(client, poolMax);
       } catch (error) {
         pgPools.delete(key);
         await client.end({ timeout: 1 }).catch(() => {});
@@ -637,7 +645,12 @@ async function withPostgresDedicated<T>(
     // off; opening the connection with a query first avoids that. sql.begin()
     // uses the same reserve() path, so it does not remove this warmup.
     reserved = await withBudget((async () => {
-      await client.unsafe("select 1");
+      // postgres.js 3.4 hangs reserve() only until this client has opened its
+      // first connection. A warm persistent pool already ran SELECT 1 at create.
+      if (!warmedPgClients.has(client)) {
+        await client.unsafe("select 1");
+        warmedPgClients.add(client);
+      }
       return await client.reserve();
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
     // SET LOCAL after BEGIN, in the same simple-protocol round trip. Session-level SET

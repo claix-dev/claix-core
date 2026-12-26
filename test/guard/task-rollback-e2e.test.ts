@@ -205,6 +205,9 @@ test("live MT3: intra-task refund undoes; external refund aborts", { skip: skipL
   try {
     assert.equal((await app.call("POST", "/check-sql", { sql: `update task_orders set status = ${lit("cancelled")} where id = 101`, task_id: "mt3" })).body.executed, true);
     assert.equal((await app.call("POST", "/check-sql", { sql: `insert into task_refunds (id, order_id) values (1, 101)`, task_id: "mt3" })).body.executed, true);
+    const verified = await app.callAdmin("POST", "/rollback/task/mt3/verify");
+    assert.equal(verified.status, 200, JSON.stringify(verified.body));
+    assert.equal(verified.body.deferred_invariants?.[0]?.status, "deferred_to_apply");
     const ok = await app.callAdmin("POST", "/rollback/task/mt3/apply", {});
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(statusOf(101), "pending");
@@ -275,6 +278,33 @@ test("live MT6: concurrent task apply lets one winner through", { skip: skipLive
     ]);
     const statuses = [left.status, right.status].sort();
     assert.deepEqual(statuses, [200, 409], JSON.stringify({ left: left.body, right: right.body }));
+  } finally {
+    await app.close();
+  }
+});
+
+test("live task --sql has one BEGIN and one COMMIT", { skip: skipLive }, async () => {
+  seedScratch();
+  const app = testApp(db, configDir());
+  try {
+    assert.equal((await app.call("POST", "/check-sql", { sql: `update task_orders set status = ${lit("sql1")} where id = 101`, task_id: "sql-task" })).body.executed, true);
+    assert.equal((await app.call("POST", "/check-sql", { sql: `update task_orders set status = ${lit("sql2")} where id = 102`, task_id: "sql-task" })).body.executed, true);
+    const shown = await app.callAdmin("GET", "/rollback/task/sql-task?sql=1");
+    assert.equal(shown.status, 200, JSON.stringify(shown.body));
+    const sql = String(shown.body.sql ?? "");
+    const text = sql.replace(/--.*$/gm, "");
+    const dialect = engine === "sqlserver" ? "sqlserver" : engine === "postgres" ? "postgres" : "mysql";
+    const begin = dialect === "sqlserver"
+      ? (text.match(/\bBEGIN TRANSACTION\b/gi) ?? []).length
+      : dialect === "mysql"
+        ? (text.match(/\bSTART TRANSACTION\b/gi) ?? []).length
+        : (text.match(/\bBEGIN\b/gi) ?? []).length;
+    const commit = dialect === "sqlserver"
+      ? (text.match(/\bCOMMIT TRANSACTION\b/gi) ?? []).length
+      : (text.match(/\bCOMMIT\b/gi) ?? []).length;
+    assert.equal(begin, 1, sql);
+    assert.equal(commit, 1, sql);
+    if (dialect === "mysql") assert.doesNotMatch(sql, /CREATE PROCEDURE/i);
   } finally {
     await app.close();
   }

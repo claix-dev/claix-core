@@ -232,5 +232,24 @@ export function parseActorId(raw: string | undefined): string | null | "invalid"
 
 /** Same shape as actor ids: optional, trimmed, fail-closed when malformed. */
 export function parseTaskId(raw: string | undefined): string | null | "invalid" {
-  return parseActorId(raw);
+  if (raw === undefined) return null;
+  const value = raw.trim();
+  if (!value) return null;
+  if (value.length > 200 || /[\u0000-\u001f\u007f]/.test(value)) return "invalid";
+  return value;
+}
+
+/** Decode a path `task_id` and reject empty, oversized, or control-character values. */
+export function parseTaskIdParam(raw: string | undefined): string | "invalid" {
+  if (raw === undefined) return "invalid";
+  let value = raw;
+  if (/%[0-9A-Fa-f]{2}/.test(raw)) {
+    try {
+      value = decodeURIComponent(raw);
+    } catch {
+      return "invalid";
+    }
+  }
+  const parsed = parseTaskId(value);
+  return parsed && parsed !== "invalid" ? parsed : "invalid";
 }

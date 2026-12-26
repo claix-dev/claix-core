@@ -135,16 +135,16 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.83 | 4.53 | 5.94 | — |
-| Claix Retrieve | 1000 | 3.78 | 6.84 | 8.14 | 1.95 / 2.32 |
-| Direct UPDATE (txn) | 1000 | 3.43 | 6.86 | 9.17 | — |
-| Claix Guard allow (cold cache) | 1000 | 33.76 | 41.61 | 51.61 | 30.34 / 34.75 |
-| Claix Guard allow (warm cache) | 1000 | 17.59 | 22.23 | 31.90 | 14.16 / 15.37 |
-| Claix Guard deny (blast radius) | 1000 | 8.47 | 11.52 | 15.83 | 5.04 / 4.66 |
-| Claix Guard execute + rollback capture | 1000 | 31.20 | 37.84 | 47.12 | 27.77 / 30.98 |
-| Claix Rollback verify + apply | 1000 | 17.15 | 22.02 | 29.02 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 33.39 | 52.91 | 67.05 | 29.96 / 46.05 |
-| UI `updated_at` writer during Claix execute | 3345 | 2.47 | 4.79 | 6.28 | — |
+| Direct SELECT | 1000 | 3.19 | 4.95 | 6.24 | — |
+| Claix Retrieve | 1000 | 6.83 | 9.49 | 13.17 | 3.64 / 4.55 |
+| Direct UPDATE (txn) | 1000 | 5.67 | 9.94 | 12.52 | — |
+| Claix Guard allow (cold cache) | 1000 | 38.73 | 64.58 | 83.34 | 33.06 / 54.64 |
+| Claix Guard allow (warm cache) | 1000 | 16.31 | 20.93 | 25.08 | 10.64 / 11.00 |
+| Claix Guard deny (blast radius) | 1000 | 7.51 | 9.74 | 11.19 | 1.84 / -0.19 |
+| Claix Guard execute + rollback capture | 1000 | 27.57 | 33.03 | 38.20 | 21.90 / 23.09 |
+| Claix Rollback verify + apply | 1000 | 15.65 | 19.49 | 23.13 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.13 | 35.53 | 40.81 | 22.46 / 25.59 |
+| UI `updated_at` writer during Claix execute | 2921 | 2.00 | 3.23 | 4.41 | — |
 
 ```sh
 npm run bench
@@ -181,7 +181,7 @@ flowchart LR
 
 Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
 
-A shared `task_id` records each executed write as `task_seq`. `POST /rollback/task/:taskId/verify` folds that chain in `READ ONLY`; `POST /rollback/task/:taskId/apply` undoes `N → 1` in one transaction. CLI: `claix rollback task <task_id>`.
+A shared `task_id` records each executed write as `task_seq`, isolated by tenant. `GET /rollback/task/:taskId?sql=1` returns the manifest and the combined `N → 1` script. `POST /rollback/task/:taskId/verify` folds that chain in `READ ONLY`; `POST /rollback/task/:taskId/apply` undoes it in one transaction. CLI: `claix rollback task job-42 --sql` and `claix rollback task job-42 --apply`. MCP: `claix_verify_task_rollback` and `claix_apply_task_rollback`.
 
 | `webhook.mode` | Local archive | Webhook POST |
 | --- | --- | --- |

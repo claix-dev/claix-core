@@ -16,12 +16,13 @@ import { isExpired } from "./age.ts";
 import { postgresApplyScript } from "./apply.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
 import { bindInvariantSql, probeInvariants, invariantTables, type RollbackInvariant } from "./invariants.ts";
-import { applyMysqlRollback, mysqlPlanFromProbes } from "./mysql.ts";
+import { applyMysqlRollback, mysqlInverseSql, mysqlPlanFromProbes } from "./mysql.ts";
 import { imagesEqual, sqliteDisplayKey } from "./probes.ts";
 import {
   claimTaskRollback,
   findRollback,
   listTaskRollbacks,
+  listTaskTenants,
   listTaskWrites,
   markTaskRollbackApplied,
   readRollbackSql,
@@ -37,6 +38,16 @@ import { readRollbackRow } from "./verify.ts";
 export type TaskRollbackOptions = {
   allowPartial?: boolean;
   requireAllowApply?: boolean;
+  /** When true, list and apply only this tenant_key (null = unscoped writes). */
+  tenantScoped?: boolean;
+  tenantKey?: string | null;
+};
+
+type DeferredInvariant = {
+  task_seq: number;
+  rollback_id: string;
+  name: string;
+  status: "deferred_to_apply";
 };
 
 type StepFail = {
@@ -134,12 +145,25 @@ function coverageGap(writes: TaskWriteRecord[], allowPartial: boolean): { ok: tr
   };
 }
 
-function loadTask(ctx: CoreContext, taskId: string, allowPartial: boolean) {
+function loadTask(ctx: CoreContext, taskId: string, allowPartial: boolean, options: TaskRollbackOptions = {}) {
   const root = rollbackRoot(ctx);
-  const writes = listTaskWrites(root, taskId);
-  const records = listTaskRollbacks(root, taskId);
+  let tenantKey = options.tenantKey ?? null;
+  if (!options.tenantScoped) {
+    const tenants = listTaskTenants(root, taskId);
+    if (tenants.length > 1) {
+      return { ok: false as const, status: 409, code: "task_rollback_ambiguous_tenant", message: `Task "${taskId}" has writes from more than one tenant. Send the tenant headers used by the original checks.` };
+    }
+    if (tenants.length === 1) tenantKey = tenants[0];
+  }
+  const scoped = options.tenantScoped || listTaskTenants(root, taskId).length === 1;
+  const writes = scoped ? listTaskWrites(root, taskId, tenantKey) : listTaskWrites(root, taskId);
+  const records = scoped ? listTaskRollbacks(root, taskId, tenantKey) : listTaskRollbacks(root, taskId);
   if (writes.length === 0 && records.length === 0) {
     return { ok: false as const, status: 404, code: "task_rollback_not_found", message: `No rollback task matches "${taskId}".` };
+  }
+  const maxSteps = ctx.config.rollback.maxTaskSteps ?? 100;
+  if (writes.length > maxSteps) {
+    return { ok: false as const, status: 409, code: "task_rollback_too_many_steps", message: `Task "${taskId}" has ${writes.length} writes; max_task_steps is ${maxSteps}.` };
   }
   const targets = [...new Set(writes.map((write) => write.targetKey).filter((value): value is string => !!value))];
   if (targets.length > 1) {
@@ -148,7 +172,43 @@ function loadTask(ctx: CoreContext, taskId: string, allowPartial: boolean) {
   const gap = coverageGap(writes, allowPartial);
   if (!gap.ok) return gap;
   const executed = records.filter((record) => record.executionStatus === "executed" || record.executionStatus === "applying" || record.appliedAt);
-  return { ok: true as const, root, writes, records, executed, target: targets[0] ?? targetKeyOf(ctx) };
+  const order = lifoOrder(executed);
+  if (!order.ok) return order;
+  return { ok: true as const, root, writes, records, executed, target: targets[0] ?? targetKeyOf(ctx), tenantKey };
+}
+
+function lifoOrder(executed: RollbackRecord[]) {
+  const pending = executed.filter((record) => !record.appliedAt);
+  const applied = executed.filter((record) => record.appliedAt);
+  if (!pending.length || !applied.length) return { ok: true as const };
+  const maxPending = Math.max(...pending.map((record) => record.taskSeq ?? 0));
+  const broken = applied.find((record) => (record.taskSeq ?? 0) < maxPending);
+  if (!broken) return { ok: true as const };
+  return {
+    ok: false as const,
+    status: 409,
+    code: "task_rollback_out_of_order_applied",
+    message: `Step ${broken.taskSeq} was applied while a later step is still executed. Undo the remaining suffix in LIFO order, or apply the missing later steps first.`,
+    failed_step: stepOf(broken, "task_rollback_out_of_order_applied"),
+  };
+}
+
+function pkChanged(plan: RollbackVerifyPlan, row: RollbackProbeRow): boolean {
+  if (!row.before || !row.after) return false;
+  return plan.pk.some((name) => {
+    const index = plan.columns.findIndex((col) => col === name || col.toLowerCase() === name.toLowerCase());
+    return index >= 0 && row.before![index] !== row.after![index];
+  });
+}
+
+function skippedSteps(writes: TaskWriteRecord[]) {
+  return writes.filter((write) => write.kind === "gap").map((write) => ({
+    task_seq: write.taskSeq,
+    rollback_id: write.decisionId,
+    table: write.tableName,
+    operation: write.operation,
+    reason: write.reason ?? "no_rollback_artifact",
+  }));
 }
 
 function tableColumnsUnion(steps: RollbackRecord[], schema: string, table: string): string[] {
@@ -167,8 +227,9 @@ function tableColumnsUnion(steps: RollbackRecord[], schema: string, table: strin
   return names;
 }
 
-async function foldVerify(session: Session, steps: RollbackRecord[]): Promise<{ ok: true } | { ok: false; code: string; message: string; failed_step: StepFail }> {
+async function foldVerify(session: Session, steps: RollbackRecord[]): Promise<{ ok: true; deferred: DeferredInvariant[] } | { ok: false; code: string; message: string; failed_step: StepFail }> {
   const virtual = new Map<string, VirtualRow>();
+  const deferred: DeferredInvariant[] = [];
   const ordered = [...steps].sort((a, b) => (b.taskSeq ?? 0) - (a.taskSeq ?? 0));
   for (const record of ordered) {
     const plan = record.probes;
@@ -181,6 +242,14 @@ async function foldVerify(session: Session, steps: RollbackRecord[]): Promise<{ 
       };
     }
     for (const row of plan.rows) {
+      if (pkChanged(plan, row)) {
+        return {
+          ok: false,
+          code: "task_rollback_pk_changed",
+          message: `Step ${record.taskSeq} changed a primary key. Task undo fails closed on primary-key mutation.`,
+          failed_step: { task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, table: record.tableName, code: "task_rollback_pk_changed", pk: displayPk(row) },
+        };
+      }
       const key = rowKey(plan, row);
       if (!virtual.has(key)) {
         const wide = { ...plan, columns: tableColumnsUnion(ordered, plan.schema, plan.table), casColumns: undefined };
@@ -222,9 +291,10 @@ async function foldVerify(session: Session, steps: RollbackRecord[]): Promise<{ 
           },
         };
       }
+      deferred.push(...checked.deferred);
     }
   }
-  return { ok: true };
+  return { ok: true, deferred };
 }
 
 function drift(record: RollbackRecord, row: RollbackProbeRow, live: (string | null)[] | null, expected: (string | null)[] | null) {
@@ -247,18 +317,29 @@ function drift(record: RollbackRecord, row: RollbackProbeRow, live: (string | nu
 async function probeTaskInvariants(session: Session, record: RollbackRecord, laterInserts: RollbackRecord[]) {
   const plan = record.probes!;
   const split = splitInvariants(record.invariants ?? [], plan.schema, plan.table);
+  const deferred: DeferredInvariant[] = [];
   for (const which of [split.parent, split.sibling]) {
     if (!which.length) continue;
     const result = await probeInvariants({ session, plan, invariants: which, tenantId: record.tenantId });
     if (result.ok) continue;
-    if (result.error) return { ok: false as const, code: "rollback_verify_failed", message: "Core could not read the live invariant probes." };
+    if (result.error) return { ok: false as const, code: "rollback_verify_failed", message: "Core could not read the live invariant probes.", deferred };
     if (which === split.sibling && laterInserts.length && which.every((item) => item.expect === "empty")) {
       const explained = await siblingExplainedByLaterInserts(session, plan, which, laterInserts, record.tenantId);
-      if (explained) continue;
+      if (explained) {
+        for (const item of which) {
+          deferred.push({
+            task_seq: record.taskSeq ?? 0,
+            rollback_id: record.decisionId,
+            name: item.name,
+            status: "deferred_to_apply",
+          });
+        }
+        continue;
+      }
     }
-    return { ok: false as const, code: "rollback_invariant_drifted", message: "A rollback invariant no longer holds on a sibling table." };
+    return { ok: false as const, code: "rollback_invariant_drifted", message: "A rollback invariant no longer holds on a sibling table.", deferred };
   }
-  return { ok: true as const };
+  return { ok: true as const, deferred };
 }
 
 async function siblingExplainedByLaterInserts(
@@ -298,14 +379,15 @@ async function siblingExplainedByLaterInserts(
   return true;
 }
 
-export async function showTaskRollback(ctx: CoreContext, taskId: string, options: { sql?: boolean } = {}) {
-  const loaded = loadTask(ctx, taskId, true);
+export async function showTaskRollback(ctx: CoreContext, taskId: string, options: { sql?: boolean } & TaskRollbackOptions = {}) {
+  const loaded = loadTask(ctx, taskId, true, options);
   if (!loaded.ok) return loaded;
   const steps = [...loaded.executed].sort((a, b) => (b.taskSeq ?? 0) - (a.taskSeq ?? 0));
+  const pending = steps.filter((step) => !step.appliedAt);
   const complete = !loaded.writes.some((write) => write.kind === "gap");
   const status = steps.length && steps.every((step) => step.appliedAt) ? "applied" : "executed";
   let sql: string | null = null;
-  if (options.sql) sql = await combinedTaskSql(loaded.root, steps);
+  if (options.sql) sql = await combinedTaskSql(loaded.root, pending);
   return {
     ok: true as const,
     task_id: taskId,
@@ -324,23 +406,106 @@ export async function showTaskRollback(ctx: CoreContext, taskId: string, options
   };
 }
 
+function sqliteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function sqliteLiteral(cell: string | null): string {
+  if (cell == null) return "NULL";
+  if (cell.startsWith("i:") || cell.startsWith("r:")) return cell.slice(2);
+  const text = sqliteDisplayKey(cell) ?? cell;
+  return `'${text.replaceAll("'", "''")}'`;
+}
+
+function decodePg(cell: string | null): string | null {
+  if (cell == null) return null;
+  if (/^(?:[0-9a-f]{2})*$/i.test(cell) && cell.length % 2 === 0) return Buffer.from(cell, "hex").toString("utf8");
+  return cell;
+}
+
+function sqlLiteral(cell: string | null): string {
+  if (cell == null) return "NULL";
+  return `'${cell.replaceAll("'", "''")}'`;
+}
+
+function inverseFromProbes(plan: RollbackVerifyPlan, ident: (name: string) => string, value: (cell: string | null) => string, qualify: string): string {
+  const pkWhere = (row: RollbackProbeRow) => plan.pk.map((name) => {
+    const index = plan.columns.findIndex((col) => col === name || col.toLowerCase() === name.toLowerCase());
+    const image = row.after ?? row.before;
+    return `${ident(name)} IS NOT DISTINCT FROM ${value(image?.[index] ?? null)}`;
+  }).join(" AND ");
+  return plan.rows.map((row) => {
+    if (row.after && !row.before) return `DELETE FROM ${qualify} WHERE ${pkWhere(row)};`;
+    if (row.before && !row.after) {
+      return `INSERT INTO ${qualify} (${plan.columns.map(ident).join(", ")}) VALUES (${row.before.map(value).join(", ")});`;
+    }
+    const sets = plan.columns.flatMap((name, i) => row.before && row.after && row.before[i] !== row.after[i] ? [`${ident(name)} = ${value(row.before[i])}`] : []);
+    return `UPDATE ${qualify} SET ${sets.join(", ") || `${ident(plan.pk[0])} = ${ident(plan.pk[0])}`} WHERE ${pkWhere(row)};`;
+  }).join("\n");
+}
+
+function sqliteInverseSql(plan: RollbackVerifyPlan): string {
+  return inverseFromProbes(plan, sqliteIdent, sqliteLiteral, `${sqliteIdent(plan.schema)}.${sqliteIdent(plan.table)}`);
+}
+
+function postgresInverseSql(plan: RollbackVerifyPlan): string {
+  const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
+  return inverseFromProbes(plan, ident, (cell) => sqlLiteral(decodePg(cell)), `${ident(plan.schema)}.${ident(plan.table)}`);
+}
+
+function sqlServerInverseSql(plan: RollbackVerifyPlan): string {
+  const ident = (name: string) => `[${name.replaceAll("]", "]]")}]`;
+  return inverseFromProbes(
+    { ...plan, rows: plan.rows.map((row) => ({ ...row, before: row.before?.map((cell, i) => plan.pk.includes(plan.columns[i]) ? (row.displayKey?.[plan.pk.indexOf(plan.columns[i])] ?? cell) : cell) ?? null, after: row.after })) },
+    ident,
+    sqlLiteral,
+    `${ident(plan.schema)}.${ident(plan.table)}`,
+  ).replaceAll(" IS NOT DISTINCT FROM ", " = ");
+}
+
+function stripTxnMarkers(sql: string): string {
+  return sql
+    .replace(/^\s*(BEGIN(?:\s+IMMEDIATE|\s+TRANSACTION)?|START TRANSACTION(?:\s+READ WRITE)?)\s*;\s*$/gim, "")
+    .replace(/^\s*(COMMIT(?:\s+TRANSACTION)?)\s*;\s*$/gim, "")
+    .replace(/^\s*SET XACT_ABORT ON\s*;\s*$/gim, "")
+    .replace(/^\s*SET LOCAL\b.*$/gim, "");
+}
+
 async function combinedTaskSql(root: string, steps: RollbackRecord[]): Promise<string> {
   if (!steps.length) return "";
   const dialect = steps[0].dialect;
   const bodies: string[] = [];
   for (const step of steps) {
+    if (dialect === "mysql" || dialect === "mariadb") {
+      if (!step.probes) throw new HttpError(409, "rollback_apply_unsupported_scope", `Step ${step.taskSeq} has no row probes.`);
+      bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${mysqlInverseSql(mysqlPlanFromProbes(step.probes))}`);
+      continue;
+    }
+    if (!step.probes) throw new HttpError(409, "rollback_apply_unsupported_scope", `Step ${step.taskSeq} has no row probes.`);
+    if (dialect === "sqlite") {
+      bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${sqliteInverseSql(step.probes)}`);
+      continue;
+    }
+    if (dialect === "postgres") {
+      bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${postgresInverseSql(step.probes)}`);
+      continue;
+    }
+    if (dialect === "sqlserver") {
+      bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${sqlServerInverseSql(step.probes)}`);
+      continue;
+    }
     const sql = await readRollbackSql(root, step);
-    const parts = splitApplyScript(dialect === "mariadb" ? "mysql" : dialect as "postgres" | "mysql" | "sqlite" | "sqlserver", sql);
-    bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${parts.body.trim()}`);
+    const parts = splitApplyScript(dialect as "postgres" | "mysql" | "sqlite" | "sqlserver", sql);
+    bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${stripTxnMarkers(parts.body).trim()}`);
   }
   if (dialect === "postgres") return `BEGIN;\n${bodies.join("\n")}\nCOMMIT;\n`;
   if (dialect === "sqlite") return `BEGIN IMMEDIATE;\n${bodies.join("\n")}\nCOMMIT;\n`;
-  if (dialect === "sqlserver") return `BEGIN TRANSACTION;\n${bodies.join("\n")}\nCOMMIT TRANSACTION;\n`;
+  if (dialect === "sqlserver") return `SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n${bodies.join("\n")}\nCOMMIT TRANSACTION;\n`;
   return `START TRANSACTION;\n${bodies.join("\n")}\nCOMMIT;\n`;
 }
 
 export async function verifyTaskRollback(ctx: CoreContext, taskId: string, options: TaskRollbackOptions = {}) {
-  const loaded = loadTask(ctx, taskId, options.allowPartial === true);
+  const loaded = loadTask(ctx, taskId, options.allowPartial === true, options);
   if (!loaded.ok) return loaded;
   const pending = loaded.executed.filter((record) => !record.appliedAt);
   if (loaded.executed.length && pending.length === 0) {
@@ -363,7 +528,16 @@ export async function verifyTaskRollback(ctx: CoreContext, taskId: string, optio
     if (!folded.ok) {
       return { ok: false as const, status: 409, code: folded.code === "intra_task_state_drift" ? "rollback_drifted" : folded.code, message: folded.message, failed_step: folded.failed_step };
     }
-    return { ok: true as const, task_id: taskId, status: "ready_to_revert", steps: pending.length };
+    return {
+      ok: true as const,
+      task_id: taskId,
+      status: "ready_to_revert",
+      steps: pending.length,
+      ...(folded.deferred.length ? { deferred_invariants: folded.deferred } : {}),
+      ...(options.allowPartial && loaded.writes.some((write) => write.kind === "gap")
+        ? { partial: true, skipped_steps: skippedSteps(loaded.writes) }
+        : {}),
+    };
   } catch (error) {
     if (isDbPermissionError(error)) return { ok: false as const, status: 403, code: "db_permission_denied", message: DB_PERMISSION_DENIED };
     return { ok: false as const, status: 500, code: "rollback_verify_failed", message: "Core could not read the live rows to verify the task rollback." };
@@ -380,7 +554,7 @@ export async function applyTaskRollback(ctx: CoreContext, taskId: string, option
   }
   const verified = await verifyTaskRollback(ctx, taskId, options);
   if (!verified.ok) return verified;
-  const loaded = loadTask(ctx, taskId, options.allowPartial === true);
+  const loaded = loadTask(ctx, taskId, options.allowPartial === true, options);
   if (!loaded.ok) return loaded;
   const pending = loaded.executed.filter((record) => !record.appliedAt).sort((a, b) => (b.taskSeq ?? 0) - (a.taskSeq ?? 0));
   const ids = pending.map((record) => record.decisionId);
@@ -390,7 +564,14 @@ export async function applyTaskRollback(ctx: CoreContext, taskId: string, option
   try {
     await runTaskApply(ctx, loaded.root, pending);
     markTaskRollbackApplied(loaded.root, ids, new Date().toISOString());
-    return { ok: true as const, task_id: taskId, status: "applied" as const, steps: pending.length };
+    const skipped = skippedSteps(loaded.writes);
+    return {
+      ok: true as const,
+      task_id: taskId,
+      status: "applied" as const,
+      steps: pending.length,
+      ...(options.allowPartial && skipped.length ? { partial: true, skipped_steps: skipped } : {}),
+    };
   } catch (error) {
     unclaimTaskRollback(loaded.root, ids);
     const failed = error instanceof TaskStepError ? error.step : stepOf(pending[0], "rollback_apply_failed");

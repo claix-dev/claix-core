@@ -394,12 +394,20 @@ export async function applyRollback(
   if (verified.status !== "ready_to_revert") {
     // A concurrent apply may have restored the rows after this request read the record.
     const latest = findRollback(root, record.decisionId, { prefix: false });
-    if (latest?.appliedAt || latest?.executionStatus === "applying") {
+    if (latest?.appliedAt) {
       return {
         ok: false,
         status: 409,
         code: "rollback_already_applied",
-        message: "That rollback was already applied or is being applied.",
+        message: "That rollback was already applied.",
+      };
+    }
+    if (latest?.executionStatus === "applying") {
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_apply_in_progress",
+        message: "That rollback is already being applied.",
       };
     }
   }
@@ -457,6 +465,14 @@ export async function applyRollback(
         status: 409,
         code: "rollback_expired",
         message: "That rollback is past its retention period and is no longer applied automatically.",
+      };
+    }
+    if (latest?.executionStatus === "applying" && !latest.appliedAt) {
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_apply_in_progress",
+        message: "That rollback is already being applied.",
       };
     }
     return {

@@ -3,7 +3,7 @@
 // the same JSON-RPC over stdio for clients that launch a local process.
 import type { CoreContext } from "./context.ts";
 import { checkSql, parseCheckRequest } from "./guard/handler.ts";
-import { parseActorId, parseTaskId } from "./guard/tenant.ts";
+import { parseActorId, parseTaskId, resolveGuardTenant } from "./guard/tenant.ts";
 import { errorBody, HttpError } from "./http.ts";
 import { findAgent, parseRetrieveRequest, retrieve, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
@@ -218,11 +218,20 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
       }
       result = await checkSql(ctx, request, { tenant: tenantFor(), actorId: options.actorId ?? null, taskId: request.taskId ?? options.taskId ?? null }) as Record<string, unknown>;
     } else if (name === VERIFY_TASK_TOOL || name === APPLY_TASK_TOOL) {
-      if (typeof input.task_id !== "string" || !input.task_id.trim()) throw new HttpError(400, "invalid_task_id", "Send \"task_id\".");
+      if (typeof input.task_id !== "string") throw new HttpError(400, "invalid_task_id", "Send \"task_id\".");
+      const parsedTask = parseTaskId(input.task_id);
+      if (!parsedTask || parsedTask === "invalid") throw new HttpError(400, "invalid_task_id", "task_id is empty, too long, or contains control characters.");
+      const tenantHeadersForTask = tenantFor();
+      let tenantScope: { tenantScoped: boolean; tenantKey: string | null } = { tenantScoped: false, tenantKey: null };
+      if (tenantHeadersForTask?.confPresent || tenantHeadersForTask?.varsPresent || ctx.config.tenantTemplate != null || ctx.env.requireTenant) {
+        const tenant = resolveGuardTenant(ctx.config.tenantTemplate, tenantHeadersForTask, { requireTenant: ctx.env.requireTenant });
+        if (!tenant.ok) throw new HttpError(403, tenant.code, tenant.reason);
+        tenantScope = { tenantScoped: true, tenantKey: tenant.tenantKey };
+      }
       const task = await import("./guard/rollback/task.ts");
       const outcome = name === VERIFY_TASK_TOOL
-        ? await task.verifyTaskRollback(ctx, input.task_id.trim())
-        : await task.applyTaskRollback(ctx, input.task_id.trim(), { allowPartial: input.allow_partial === true });
+        ? await task.verifyTaskRollback(ctx, parsedTask, tenantScope)
+        : await task.applyTaskRollback(ctx, parsedTask, { allowPartial: input.allow_partial === true, ...tenantScope });
       if (!outcome.ok) throw new HttpError(outcome.status as 400, outcome.code, outcome.message, "failed_step" in outcome && outcome.failed_step ? { failed_step: outcome.failed_step } : undefined);
       result = outcome as Record<string, unknown>;
     } else {

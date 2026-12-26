@@ -52,6 +52,8 @@ export type RollbackDefaults = {
   /** When true, HTTP/MCP may apply a stored rollback. CLI still requires --yes. */
   allowApply: boolean;
   ignoreColumns?: string[];
+  /** Hard cap on executed steps of one task_id. Default 100. */
+  maxTaskSteps?: number;
 };
 
 export { DEFAULT_WEBHOOK };
@@ -93,6 +95,7 @@ export type TaskWriteRecord = {
   taskSeq: number;
   decisionId: string;
   targetKey: string | null;
+  tenantKey: string | null;
   operation: string | null;
   tableName: string | null;
   kind: "artifact" | "gap";
@@ -146,12 +149,13 @@ create table if not exists task_writes (
   task_seq integer not null,
   decision_id text not null,
   target_key text,
+  tenant_key text not null default '',
   operation text,
   table_name text,
   kind text not null,
   reason text,
   created_at text not null,
-  primary key (task_id, task_seq)
+  primary key (task_id, tenant_key, task_seq)
 );
 create index if not exists task_writes_decision on task_writes (decision_id);
 `;
@@ -294,13 +298,44 @@ function ensureApplyColumns(db: DatabaseSync) {
       task_seq integer not null,
       decision_id text not null,
       target_key text,
+      tenant_key text not null default '',
       operation text,
       table_name text,
       kind text not null,
       reason text,
       created_at text not null,
-      primary key (task_id, task_seq)
+      primary key (task_id, tenant_key, task_seq)
     );
+    create index if not exists task_writes_decision on task_writes (decision_id);
+  `);
+  migrateTaskWrites(db);
+}
+
+function migrateTaskWrites(db: DatabaseSync) {
+  const columns = db.prepare("pragma table_info(task_writes)").all() as { name: string; pk: number }[];
+  if (columns.length === 0) return;
+  const names = new Set(columns.map((column) => column.name));
+  const pk = columns.filter((column) => Number(column.pk) > 0).map((column) => column.name);
+  if (names.has("tenant_key") && pk.includes("tenant_key")) return;
+  db.exec(`
+    create table task_writes_v2 (
+      task_id text not null,
+      task_seq integer not null,
+      decision_id text not null,
+      target_key text,
+      tenant_key text not null default '',
+      operation text,
+      table_name text,
+      kind text not null,
+      reason text,
+      created_at text not null,
+      primary key (task_id, tenant_key, task_seq)
+    );
+    insert into task_writes_v2 (task_id, task_seq, decision_id, target_key, tenant_key, operation, table_name, kind, reason, created_at)
+      select task_id, task_seq, decision_id, target_key, ${names.has("tenant_key") ? "coalesce(tenant_key, '')" : "''"}, operation, table_name, kind, reason, created_at
+      from task_writes;
+    drop table task_writes;
+    alter table task_writes_v2 rename to task_writes;
     create index if not exists task_writes_decision on task_writes (decision_id);
   `);
 }
@@ -951,32 +986,58 @@ function macRaw(record: RollbackRecord, probesJson: string | null, invariantsJso
   };
 }
 
-function nextTaskSeq(db: DatabaseSync, taskId: string): number {
-  const row = db.prepare("select coalesce(max(task_seq), 0) as n from task_writes where task_id = ?").get(taskId) as { n: number };
+function tenantScope(tenantKey: string | null | undefined): string {
+  return tenantKey ?? "";
+}
+
+function nextTaskSeq(db: DatabaseSync, taskId: string, tenantKey: string | null): number {
+  const row = db.prepare("select coalesce(max(task_seq), 0) as n from task_writes where task_id = ? and tenant_key = ?").get(taskId, tenantScope(tenantKey)) as { n: number };
   return Number(row.n) + 1;
 }
 
-export function listTaskWrites(root: string, taskId: string): TaskWriteRecord[] {
-  if (!existsSync(path.join(root, "index.sqlite"))) return [];
-  const db = openIndex(root);
-  return (db.prepare("select * from task_writes where task_id = ? order by task_seq asc").all(taskId) as Record<string, unknown>[]).map((row) => ({
+function mapTaskWrite(row: Record<string, unknown>): TaskWriteRecord {
+  return {
     taskId: String(row.task_id),
     taskSeq: Number(row.task_seq),
     decisionId: String(row.decision_id),
     targetKey: row.target_key == null ? null : String(row.target_key),
+    tenantKey: row.tenant_key == null || row.tenant_key === "" ? null : String(row.tenant_key),
     operation: row.operation == null ? null : String(row.operation),
     tableName: row.table_name == null ? null : String(row.table_name),
     kind: row.kind === "gap" ? "gap" : "artifact",
     reason: row.reason == null ? null : String(row.reason),
     createdAt: String(row.created_at),
-  }));
+  };
 }
 
-export function listTaskRollbacks(root: string, taskId: string): RollbackRecord[] {
+export function listTaskWrites(root: string, taskId: string, tenantKey?: string | null): TaskWriteRecord[] {
+  if (!existsSync(path.join(root, "index.sqlite"))) return [];
+  const db = openIndex(root);
+  const rows = tenantKey === undefined
+    ? db.prepare("select * from task_writes where task_id = ? order by task_seq asc").all(taskId)
+    : db.prepare("select * from task_writes where task_id = ? and tenant_key = ? order by task_seq asc").all(taskId, tenantScope(tenantKey));
+  return (rows as Record<string, unknown>[]).map(mapTaskWrite);
+}
+
+export function listTaskTenants(root: string, taskId: string): (string | null)[] {
+  if (!existsSync(path.join(root, "index.sqlite"))) return [];
+  const db = openIndex(root);
+  const rows = db.prepare("select distinct tenant_key from task_writes where task_id = ?").all(taskId) as { tenant_key: string }[];
+  return rows.map((row) => row.tenant_key === "" ? null : row.tenant_key);
+}
+
+export function listTaskRollbacks(root: string, taskId: string, tenantKey?: string | null): RollbackRecord[] {
   if (!existsSync(path.join(root, "index.sqlite"))) return [];
   const key = indexKey(root);
   const db = openIndex(root);
-  return (db.prepare("select * from rollbacks where task_id = ? order by task_seq asc").all(taskId) as Record<string, unknown>[]).map((row) => rowOf(row, key));
+  const rows = tenantKey === undefined
+    ? db.prepare("select * from rollbacks where task_id = ? order by task_seq asc").all(taskId)
+    : db.prepare("select * from rollbacks where task_id = ? and ifnull(tenant, '') = ? order by task_seq asc").all(taskId, tenantScope(tenantKey));
+  return (rows as Record<string, unknown>[]).map((row) => rowOf(row, key));
+}
+
+export function taskHasApplied(root: string, taskId: string, tenantKey?: string | null): boolean {
+  return listTaskRollbacks(root, taskId, tenantKey).some((record) => !!record.appliedAt);
 }
 
 /** Records one executed task step. Artifact steps also stamp the rollback index row. */
@@ -984,6 +1045,7 @@ export function recordTaskWrite(root: string, input: {
   taskId: string;
   decisionId: string;
   targetKey: string | null;
+  tenantKey?: string | null;
   operation: string | null;
   tableName: string | null;
   kind: "artifact" | "gap";
@@ -1001,6 +1063,7 @@ export function recordTaskWrite(root: string, input: {
         taskSeq: Number(existing.task_seq),
         decisionId: String(existing.decision_id),
         targetKey: existing.target_key == null ? null : String(existing.target_key),
+        tenantKey: existing.tenant_key == null || existing.tenant_key === "" ? null : String(existing.tenant_key),
         operation: existing.operation == null ? null : String(existing.operation),
         tableName: existing.table_name == null ? null : String(existing.table_name),
         kind: existing.kind === "gap" ? "gap" : "artifact",
@@ -1008,12 +1071,13 @@ export function recordTaskWrite(root: string, input: {
         createdAt: String(existing.created_at),
       };
     }
-    const taskSeq = nextTaskSeq(db, input.taskId);
+    const tenantKey = input.tenantKey ?? null;
+    const taskSeq = nextTaskSeq(db, input.taskId, tenantKey);
     const createdAt = new Date().toISOString();
     db.prepare(`
-      insert into task_writes (task_id, task_seq, decision_id, target_key, operation, table_name, kind, reason, created_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(input.taskId, taskSeq, input.decisionId, input.targetKey, input.operation, input.tableName, input.kind, input.reason ?? null, createdAt);
+      insert into task_writes (task_id, task_seq, decision_id, target_key, tenant_key, operation, table_name, kind, reason, created_at)
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(input.taskId, taskSeq, input.decisionId, input.targetKey, tenantScope(tenantKey), input.operation, input.tableName, input.kind, input.reason ?? null, createdAt);
     if (input.kind === "artifact") {
       const raw = db.prepare("select * from rollbacks where decision_id = ?").get(input.decisionId) as Record<string, unknown> | undefined;
       if (raw) {
@@ -1033,6 +1097,7 @@ export function recordTaskWrite(root: string, input: {
       taskSeq,
       decisionId: input.decisionId,
       targetKey: input.targetKey,
+      tenantKey,
       operation: input.operation,
       tableName: input.tableName,
       kind: input.kind,
