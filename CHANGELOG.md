@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2
+
+- Zero-config `claix doctor --audit --dsn` scans SQL exposure with no prior `claix.yaml`. `--emit-sql` writes a least-privilege `claix_agent` script. SQL Server grants column `SELECT` only and never `GRANT SELECT ON SCHEMA`. `--emit-config` writes a `claix/` tree that `claix validate` accepts.
+- `claix test --red-team` builds a deterministic adversarial matrix from the loaded policies, including identity / RLS vectors (missing `principal_id`, forged, expired or tampered HMAC, header mismatch, `alg: none`).
+- Human → agent lineage: `principal_id`, `agent_id`, `claims`, optional HS256 / `clx1` token. PostgreSQL `claix/rls_bridge.yaml` applies transaction-local GUCs (`preset: supabase` or `set_local`). Rollback artifacts store that identity; User B cannot apply User A's artifact or task. The local operator may omit `--principal-id` and Core restores the identity recorded on the artifact.
+- Supabase / Postgres RLS auto-map: `--audit` detects `auth.uid()` / `authenticated` and `current_setting('app.*')` policies, notes protected tables versus public tables without RLS, writes `rls_bridge.yaml`, and emits `GRANT "authenticated" TO "claix_agent"` when that role exists.
+- Optional OpenTelemetry export over OTLP/HTTP JSON (`telemetry.otlp_endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT`). Inbound W3C `traceparent` becomes the parent span. SQL text, parameters, DSNs and row payloads stay out unless `include_sql: true`. A collector failure never fails the request. No `@opentelemetry/*` packages.
+- Core keeps its own operational state on the host: SQLite files `approvals.sqlite` and rollback `index.sqlite`, plus the local append-only file `traces.jsonl`. Customer databases stay on PostgreSQL, MySQL, MariaDB, SQL Server or SQLite as configured.
+
 ## 0.4.1
 
 - Anti-TOCTOU writes: Read-Only Advisory (`execute_on_allow: false`) stays the default. Managed CAS Execution (`execute_on_allow: true`) rechecks in READ COMMITTED, persists rollback from that read, and pins UPDATE/DELETE to `(primary key + scoped witness)`. The table needs a primary key (`execute_on_allow_requires_pk` otherwise).

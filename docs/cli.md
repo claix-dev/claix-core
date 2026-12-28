@@ -1,6 +1,6 @@
 # Operator CLI
 
-These commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI. Guard rules: [guards.md](guards.md). Retrieve: [retrieve.md](retrieve.md). Task undo: [rollbacks.md](rollbacks.md#task-undo).
+These commands sit on top of Guard, Rollback and Retrieve. They call no model. Each one is deterministic and safe to run locally or in CI. Guard rules: [guards.md](guards.md). Retrieve: [retrieve.md](retrieve.md). Task undo: [rollbacks.md](rollbacks.md#task-undo). Core's own approvals and rollback index live in local SQLite; traces go to the local file `traces.jsonl`. See [configuration.md](configuration.md#local-sqlite-and-traces).
 
 | Command | What it does |
 | --- | --- |

@@ -10,8 +10,8 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_REQUIRE_TENANT` | Default `false`. Deny every Guard check that arrives without a tenant. A `claix/tenant.yaml` already makes the tenant mandatory (`missing_tenant`) and refuses a caller-written `x-claix-tenant-conf` (`tenant_conf_not_allowed`). |
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address. `127.0.0.1` by default, `0.0.0.0` in the image. |
 | `CLAIX_CONFIG_DIR` | YAML root. Default `./claix`. |
-| `CLAIX_DATA_DIR` | `traces.jsonl`, `approvals.sqlite` and relative `rollback.dir`. Default `./data`. Keep it on a volume: pending approvals live there. |
-| `CLAIX_TRACES`, `CLAIX_LOG_LEVEL` | Tracing, and `debug` / `info` / `warn`. |
+| `CLAIX_DATA_DIR` | Local Core state: `traces.jsonl`, `approvals.sqlite` and relative `rollback.dir`. Default `./data`. Keep it on a volume: pending approvals live there. |
+| `CLAIX_TRACES`, `CLAIX_LOG_LEVEL` | `CLAIX_TRACES` writes the local `traces.jsonl` file (`true` by default). `CLAIX_LOG_LEVEL` is `debug` / `info` / `warn`. |
 | `CLAIX_DB_ENGINE` | `postgres`, `mysql`, `mariadb`, `sqlserver`, or `sqlite`. |
 | `CLAIX_DB_HOST`, `PORT`, `NAME`, `USER` | The database agents read. Not used for SQLite. |
 | `CLAIX_DB_PASSWORD` / `_FILE` | Not used for SQLite. |
@@ -57,6 +57,12 @@ Operator commands (`demo`, `init --introspect`, `doctor`, `test`) are explained 
 Default Guard mode is Read-Only Advisory (`execute_on_allow: false`): Core returns the verdict and does not write. Managed CAS Execution (`execute_on_allow: true`) runs at READ COMMITTED (SQLite `BEGIN IMMEDIATE`) and re-runs the check inside the transaction. UPDATE/DELETE then execute as a PK-and-witness CAS pinned to the rows Guard just rechecked (`state_changed` if the scoped witness, verdict or row set moved). The table needs a primary key (`execute_on_allow_requires_pk` otherwise). Timeouts: PostgreSQL statement 5 s, lock 2 s, idle in transaction 5 s (rollback apply 12 s per statement). `write_timeout` means nothing was committed; `outcome_unknown` means COMMIT may have happened, so verify before retrying. The SQLite preflight runs in a child process limited to 5 s. SQL Server statements that Claix executes cannot contain comments or `;`. Database error text goes to the server log only.
 
 `state_witness: scoped` (default) hashes PK ∪ WHERE ∪ policy ∪ SET ∪ tenant columns. `full_row` hashes every stored column. The default scoped witness leaves `updated_at` and `last_synced_at` out. Optional `expected_witness` / `preview_id` bind a later execute to that hash (`preview_state_drift` on mismatch). Approvals persist `state_witness` and refuse redeem with `approval_state_drift` when those columns change.
+
+## Local SQLite and traces
+
+Core does not send its operational store to Claix Cloud. Approvals live in SQLite at `CLAIX_DATA_DIR/approvals.sqlite`. The rollback archive keeps gzip SQL plus a SQLite index at `<rollback.dir>/index.sqlite` (task undo, `principal_id`, `agent_id`, `claims`). Verdict metadata is appended to the local file `CLAIX_DATA_DIR/traces.jsonl`: same `decision_id` / `log_id` as the rollback artifact, counts and column names, never SQL text or row payloads. `CLAIX_TRACES=false` disables that file.
+
+These SQLite files are Core's own indexes. They are not your application database. When `CLAIX_DB_ENGINE=sqlite`, the customer database is a separate file at `CLAIX_DB_PATH`. In Docker, mount a writable volume on `CLAIX_DATA_DIR` (image default `/data`). Optional OTLP export is documented below; the local `traces.jsonl` file stays the on-host audit log.
 
 ## Identity (`claix/identity.yaml`)
 
@@ -172,7 +178,7 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 
 A key on the other scope gets `403 insufficient_scope`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`).
 
-Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.1` (`npx @claix-dev/core@0.4.1`, `ghcr.io/claix-dev/claix-core:0.4.1`).
+Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.2` (`npx @claix-dev/core@0.4.2`, `ghcr.io/claix-dev/claix-core:0.4.2`).
 
 ## `claix init --introspect`
 

@@ -1,6 +1,6 @@
 # Claix Core
 
-> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow. 0.4.1 adds Managed CAS Execution and session-level task undo.
+> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow. 0.4.2 adds human-to-agent identity, PostgreSQL / Supabase RLS, zero-config audit, and optional OTLP traces.
 
 ```sh
 npx @claix-dev/core demo
@@ -18,13 +18,16 @@ The agent talks to Claix. Claix talks to your database.
 
 `claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
 
-## 0.4.1
+## 0.4.2
 
-0.4.1 is the release that pins managed writes to the rows Guard checked, and that can undo every executed write of one agent task.
+0.4.2 is the release that binds each agent call to a human principal, reuses existing PostgreSQL / Supabase RLS, and can export traces without adding OpenTelemetry packages.
 
-- **Managed CAS Execution.** `execute_on_allow: true` rechecks in `READ COMMITTED`, stores rollback from that read, then runs UPDATE/DELETE as a CAS on `(primary key + scoped witness)`. A concurrent change returns `state_changed`. The default remains Read-Only Advisory. Details: [docs/guards.md](docs/guards.md#write-modes-and-anti-toctou).
-- **Scoped `state_witness`.** Allow, check-only and `needs_approval` return `sha256:…`. Chain `dry_run` / `claix_preview_write` with `preview_id` or `expected_witness`. `updated_at` and `last_synced_at` stay out of the default scoped witness.
-- **Session-level task undo.** Pass `task_id`, `x-claix-task-id`, `--task-id` or MCP `task_id`. `claix rollback task <task_id> [--sql] [--apply] [--allow-partial]`, `/rollback/task/...` and MCP `claix_verify_task_rollback` / `claix_apply_task_rollback` fold and revert `N → 1`, isolated by tenant. Details: [docs/rollbacks.md](docs/rollbacks.md#task-undo).
+- **Identity and RLS bridge.** A request may carry `principal_id`, `agent_id` and `claims`, optionally signed (`x-claix-identity-token`). On PostgreSQL, `claix/rls_bridge.yaml` sets transaction-local GUCs (`preset: supabase` for `auth.uid()`, or `set_local` such as `app.user_id: principal_id`). A call without `principal_id` is `missing_principal_id` before the database opens. Rollback artifacts store that identity; another principal cannot apply them. Details: [docs/configuration.md](docs/configuration.md#identity-claixidentityyaml).
+- **Zero-config Supabase audit.** `claix doctor --audit --dsn "$DATABASE_URL" --out-sql ./claix_agent.sql --out-config ./claix` detects `auth.uid()` / `authenticated` and `current_setting('app.*')` policies, writes `rls_bridge.yaml`, and grants `authenticated` to `claix_agent`. SQL Server `--emit-sql` grants column `SELECT` only. Details: [docs/cli.md](docs/cli.md#claix-doctor---audit).
+- **Optional OTLP traces.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `claix/telemetry.yaml`. Inbound W3C `traceparent` becomes the parent of `claix.retrieve`, `claix.guard.check`, `claix.guard.execute`, `claix.rollback.apply` and `claix.rollback.task_apply`. SQL text, parameters, DSNs and row payloads stay out by default. Details: [docs/configuration.md](docs/configuration.md#opentelemetry-otlphttp-json).
+- **Local SQLite and traces.** Core stores approvals and the rollback index in SQLite, and writes verdict metadata to the local file `traces.jsonl`. See [Local SQLite and traces](#local-sqlite-and-traces).
+
+0.4.1 remains the release that pins managed writes to the rows Guard checked (`execute_on_allow`, `state_witness`) and that can undo every executed write of one agent task. Details: [docs/guards.md](docs/guards.md#write-modes-and-anti-toctou) and [docs/rollbacks.md](docs/rollbacks.md#task-undo).
 
 Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
@@ -116,7 +119,7 @@ curl -s localhost:8787/retrieve/acme-portal \
 { "rows": [] }
 ```
 
-Without Docker: `npx -y @claix-dev/core@0.4.1` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core:0.4.1`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
+Without Docker: `npx -y @claix-dev/core@0.4.2` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core:0.4.2`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
 
 ## Operator commands
 
@@ -261,7 +264,7 @@ Copy this into Claude Desktop, Claude Code, or Cursor. The `env` block is requir
   "mcpServers": {
     "claix": {
       "command": "npx",
-      "args": ["-y", "@claix-dev/core@0.4.1", "mcp"],
+      "args": ["-y", "@claix-dev/core@0.4.2", "mcp"],
       "env": {
         "CLAIX_CONFIG_DIR": "/absolute/path/to/claix",
         "CLAIX_DB_ENGINE": "postgres",
@@ -307,7 +310,8 @@ A `DROP`, `ALTER`, `GRANT`, or `TRUNCATE` is denied unless a guard of that type 
 | Version check | One anonymous GET at `serve`/`mcp` start: version, command, OS, whether it looks like CI, and a random install id. Opt out with `CLAIX_NO_TELEMETRY=1` or `DO_NOT_TRACK=1`. |
 | Retrieve, route mode (`raw`) | No. SQL runs on your database. |
 | Retrieve, open `question` or reasoned answer | Yes. The question and the rows needed to answer it go to the provider of `USER_LLM_KEY`. |
-| `traces.jsonl` | No. Verdict metadata only — no SQL text or row payloads. |
+| `traces.jsonl` | No. Verdict metadata only — no SQL text or row payloads. The file stays under `CLAIX_DATA_DIR`. |
+| OTLP traces | Only when you set `OTEL_EXPORTER_OTLP_ENDPOINT` or `telemetry.otlp_endpoint`. Spans carry verdict metadata, never SQL parameters, DSNs or row payloads by default. |
 
 ## What a check can say
 
@@ -338,13 +342,26 @@ Operations the checker classifies on **PostgreSQL, MySQL, MariaDB, SQL Server, a
 
 A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, and `START TRANSACTION` are session statements (allowed). Dangerous session/server changes stay locked (denied while any guard is configured). A write is allowed only when a permission covers that table and operation. Structural/DDL **rollback capture** is PostgreSQL-only (same as Cloud); DML rollback works on all five engines.
 
+## Local SQLite and traces
+
+Claix Core keeps its own operational state on the host. That store is separate from your application database (PostgreSQL, MySQL, MariaDB, SQL Server, or a SQLite file at `CLAIX_DB_PATH`).
+
+| Store | Path | What it holds |
+| --- | --- | --- |
+| SQLite | `CLAIX_DATA_DIR/approvals.sqlite` | Pending and decided `needs_approval` records. Default data dir is `./data` (`/data` in the image). |
+| SQLite | `<rollback.dir>/index.sqlite` | Rollback index, task undo (`task_id`, `task_seq`), `principal_id`, `agent_id` and `claims`. Default `rollback.dir` is `.claix/rollbacks` under `CLAIX_DATA_DIR`. |
+| Local file | `CLAIX_DATA_DIR/traces.jsonl` | Append-only verdict metadata keyed by `decision_id` / `log_id`. Counts and column names only: no SQL text and no row payloads. `CLAIX_TRACES=false` turns writing off. |
+| Gzip files | `<rollback.dir>/**/*.sql.gz` | Inverse SQL captured before a managed write. |
+
+Mount a writable volume for `CLAIX_DATA_DIR` in Docker so approvals, the rollback index and traces survive a restart. Optional OTLP export copies the same safe span attributes to your collector; the local `traces.jsonl` file remains the on-host audit log. Details: [docs/configuration.md](docs/configuration.md#local-sqlite-and-traces).
+
 ## Docs, and Core versus Cloud
 
 - [Guard rules](docs/guards.md) — Read-Only Advisory, Managed CAS Execution, `state_witness`, `expected_witness`, `volatile_predicate_denied`
 - [Rollbacks](docs/rollbacks.md) — SQL restore scope, `max_capture_bytes`, session-level task undo
 - [Retrieve](docs/retrieve.md) — scoped reads, PII masks, MCP `UNTRUSTED_DATA`
 - [Agents and scope](docs/agents.md) — agent files, tenant scope, routes
-- [Configuration](docs/configuration.md) — env, HTTP, CLI, rollback + webhook
+- [Configuration](docs/configuration.md) — env, HTTP, CLI, local SQLite and traces, identity, RLS bridge, OTLP, rollback + webhook
 - [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor`, `test`, `check`, `rollback task`
 - [Bench](bench/README.md) — PostgreSQL 17 latency, 1,000 iterations
 
@@ -355,7 +372,8 @@ A plain `SELECT` is a read on every engine. `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVE
 | Rollback SQL | Local `.sql.gz` + `claix rollback` CLI + optional webhook | Encrypted storage + webhook |
 | Approvals | `needs_approval` → operator key (`/approvals`) or `claix approvals` | Slack approvals |
 | Authoring | Files, or `POST /guards/author` | Visual policy UI |
-| Audit | `traces.jsonl` | Central audit log |
+| Audit | Local `traces.jsonl` (and optional OTLP export) | Central audit log |
+| Operational store | Local SQLite (`approvals.sqlite`, rollback `index.sqlite`) | Hosted |
 | Model keys | Yours, optional, never used by `/check-sql` | Hosted |
 
 ## SQL Server and SQLite
@@ -384,7 +402,7 @@ Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core:0.4.1
+    image: ghcr.io/claix-dev/claix-core:0.4.2
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}
