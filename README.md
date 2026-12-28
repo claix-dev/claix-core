@@ -26,16 +26,7 @@ The agent talks to Claix. Claix talks to your database.
 - **Mixed task undo.** A `task_id` that mixes DDL and DML verifies and applies `N → 1`. PostgreSQL injects FORCE RLS GUCs without `SET LOCAL ROLE`. `allow_partial` refuses to undo an earlier schema step when a later gap is on the same object.
 - **Runtime vs admin keys.** `CLAIX_API_KEY` is always runtime. `CLAIX_ADMIN_API_KEY` authors routes and guards, manages approvals, and may also operate runtime. `claix mcp` starts as runtime; `claix mcp --admin` lists authoring tools. A runtime key cannot self-approve or rewrite a guard after a `deny`.
 
-## 0.4.2
 
-0.4.2 is the release that binds each agent call to a human principal, reuses existing PostgreSQL / Supabase RLS, and can export traces without adding OpenTelemetry packages.
-
-- **Identity and RLS bridge.** A request may carry `principal_id`, `agent_id` and `claims`, optionally signed (`x-claix-identity-token`). On PostgreSQL, `claix/rls_bridge.yaml` sets transaction-local GUCs (`preset: supabase` for `auth.uid()`, or `set_local` such as `app.user_id: principal_id`). A call without `principal_id` is `missing_principal_id` before the database opens. Rollback artifacts store that identity; another principal cannot apply them. Details: [docs/configuration.md](docs/configuration.md#identity-claixidentityyaml).
-- **Zero-config Supabase audit.** `claix doctor --audit --dsn "$DATABASE_URL" --out-sql ./claix_agent.sql --out-config ./claix` detects `auth.uid()` / `authenticated` and `current_setting('app.*')` policies, writes `rls_bridge.yaml`, and grants `authenticated` to `claix_agent`. SQL Server `--emit-sql` grants column `SELECT` only. Details: [docs/cli.md](docs/cli.md#claix-doctor---audit).
-- **Optional OTLP traces.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` or `claix/telemetry.yaml`. Inbound W3C `traceparent` becomes the parent of `claix.retrieve`, `claix.guard.check`, `claix.guard.execute`, `claix.rollback.apply` and `claix.rollback.task_apply`. SQL text, parameters, DSNs and row payloads stay out by default. Details: [docs/configuration.md](docs/configuration.md#opentelemetry-otlphttp-json).
-- **Local SQLite and traces.** Core stores approvals and the rollback index in SQLite, and writes verdict metadata to the local file `traces.jsonl`. See [Local SQLite and traces](#local-sqlite-and-traces).
-
-0.4.1 remains the release that pins managed writes to the rows Guard checked (`execute_on_allow`, `state_witness`) and that can undo every executed write of one agent task. Details: [docs/guards.md](docs/guards.md#write-modes-and-anti-toctou) and [docs/rollbacks.md](docs/rollbacks.md#task-undo).
 
 Product pages: [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [Home / Retrieve](https://www.claix.dev/)
 
