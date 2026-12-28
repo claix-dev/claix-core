@@ -2,7 +2,7 @@ import type { AuditFinding, AuditReport, AuditSeverity } from "./audit-types.ts"
 
 const ORDER: AuditSeverity[] = ["critical", "high", "medium", "info"];
 
-export function formatAuditReport(report: AuditReport): string {
+export function formatAuditReport(report: AuditReport, nextDsn = "$CLAIX_AUDIT_DSN"): string {
   const lines = [
     `claix doctor --audit  ${report.connection.dialect}  ${report.connection.database}  role=${report.connection.current_user}`,
     `tables=${report.summary.tables}  critical=${report.summary.critical}  high=${report.summary.high}  medium=${report.summary.medium}  info=${report.summary.info}`,
@@ -15,7 +15,7 @@ export function formatAuditReport(report: AuditReport): string {
     for (const finding of group) lines.push(`  ${finding.code}  ${finding.message}`);
     lines.push("");
   }
-  lines.push("Next: claix doctor --audit --dsn <url> --emit-sql --emit-config ./claix");
+  lines.push(`Next: claix doctor --audit --dsn ${nextDsn} --out-sql ./claix_agent.sql --out-config ./claix`);
   lines.push("Then: claix validate && claix test --red-team");
   return `${lines.join("\n")}\n`;
 }

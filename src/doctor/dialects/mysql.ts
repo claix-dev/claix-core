@@ -223,15 +223,19 @@ async function privileges(query: DoctorQuery, facts: TableFacts, input: DoctorIn
   const table = {} as Record<Privilege, boolean>;
   const columns = { SELECT: new Set<string>(), INSERT: new Set<string>(), UPDATE: new Set<string>() };
   for (const priv of PRIVILEGES) {
-    table[priv] = hasTablePrivilege(st.grants, facts.schema, facts.table, priv, st.fold) || fallback.tableWide.has(priv);
+    const grantedWide = hasTablePrivilege(st.grants, facts.schema, facts.table, priv, st.fold);
+    const listed = fallback.columns.get(priv);
+    const infoWide = fallback.tableWide.has(priv) && !(listed && listed.size > 0 && listed.size < facts.columns.length);
+    table[priv] = grantedWide || infoWide;
     if (priv === "DELETE") continue;
+    const columnPriv = priv;
     for (const column of facts.columns) {
       const lower = column.name.toLowerCase();
-      if (table[priv] || hasColumnPrivilege(st.grants, facts.schema, facts.table, column.name, priv, st.fold) ||
-        fallback.columns.get(priv)?.has(lower)) {
-        columns[priv].add(lower);
+      if (grantedWide || hasColumnPrivilege(st.grants, facts.schema, facts.table, column.name, columnPriv, st.fold) || listed?.has(lower) || (infoWide && !listed?.size)) {
+        columns[columnPriv].add(lower);
       }
     }
+    table[priv] = facts.columns.length > 0 && facts.columns.every((column) => columns[columnPriv].has(column.name.toLowerCase()));
   }
   return { table, columns, schemaUsage: true, alter: hasTablePrivilege(st.grants, facts.schema, facts.table, "ALTER", st.fold) };
 }

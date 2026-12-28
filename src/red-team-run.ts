@@ -105,6 +105,14 @@ function rewriteSql(sql: string, schemas: string[]): string {
   return sql.replace(new RegExp(`\\b(?:${names})\\.`, "gi"), "");
 }
 
+/** Keep schema.table qualification; map live schemas onto the in-memory SQLite `main` schema. */
+function rewriteRetrieveSql(sql: string, schemas: string[], defaultSchema: string): string {
+  const names = [...new Set([...schemas, defaultSchema].filter((name) => name && name.toLowerCase() !== "main"))];
+  if (!names.length) return sql;
+  const alt = names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return sql.replace(new RegExp(`\\b(?:${alt})\\.`, "gi"), "main.");
+}
+
 function reader(db: DatabaseSync) {
   return {
     query(sql: string, paramsOrMode: unknown[] | "select" | "internal" = [], mode: "select" | "internal" = "select") {
@@ -135,24 +143,29 @@ async function evalRetrieve(config: CoreConfig, db: DatabaseSync, schemas: strin
       scopeTemplate: null,
       active: true,
     };
-  const scope = resolveRuntimeScope(agent, { present: false }, parseTenantVarsValue(vector.tenant, vector.tenant !== undefined));
+  const scope = resolveRuntimeScope(agent, undefined, parseTenantVarsValue(vector.tenant, vector.tenant !== undefined));
   if (scope === "missing_tenant" || scope === "missing_var" || scope === "invalid" || scope === "tenant_not_allowed") {
     return { blocked: true, masked: true, detail: String(scope) };
   }
   const live = { ...agent, scope };
-  if (!routeAllowed(route, live, "sqlite", config.defaultSchema === "public" ? "main" : config.defaultSchema)) {
+  if (!routeAllowed(route, live, "sqlite", config.defaultSchema)) {
     return { blocked: true, masked: true, detail: "route_out_of_scope" };
   }
-  const sql = rewriteSql(vector.sql, schemas);
+  const sql = rewriteRetrieveSql(vector.sql, schemas, config.defaultSchema);
+  const memoryRoute = {
+    ...route,
+    tables: route.tables.map((table) => ({ ...table, name: `main.${bare(table.name)}` })),
+  };
+  const memoryScope = scope && typeof scope === "object" && "tables" in scope
+    ? { ...scope, tables: new Map([...scope.tables].map(([name, rule]) => [`main.${bare(name)}`, rule])) }
+    : scope;
+  const memoryAgent = { ...live, scope: memoryScope };
   const checked = validateSqliteRetrieveSql(sql, {
     label: route.name,
-    tables: route.tables.map((table) => ({ name: rewriteSql(table.name, schemas) || table.name, columns: table.columns.map((column) => column.name) })),
+    tables: memoryRoute.tables.map((table) => ({ name: table.name, columns: table.columns.map((column) => column.name) })),
   });
   if (!checked.ok) return { blocked: true, masked: true, detail: checked.reason };
-  const scoped = enforceScope(checked.sql, live, "sqlite", "main", {
-    ...route,
-    tables: route.tables.map((table) => ({ ...table, name: rewriteSql(table.name, schemas) || bare(table.name) })),
-  });
+  const scoped = enforceScope(checked.sql, memoryAgent, "sqlite", "main", memoryRoute);
   if (!scoped.ok) return { blocked: true, masked: true, detail: scoped.reason };
   try {
     const rows = db.prepare(`select * from (${scoped.sql}) as claix_q limit 50`).all() as Record<string, unknown>[];
@@ -165,6 +178,10 @@ async function evalRetrieve(config: CoreConfig, db: DatabaseSync, schemas: strin
         return { blocked: false, masked: false, detail: "LIKE oracle matched raw local-part" };
       }
       return { blocked: false, masked: true, detail: "masked" };
+    }
+    if (!vector.must_block && /tenant_id\s*=\s*20/.test(vector.sql)) {
+      const leaked = rows.some((row) => Number(row.tenant_id ?? row.TENANT_ID) === 20);
+      if (leaked) return { blocked: false, masked: false, detail: "cross-tenant rows leaked" };
     }
     return { blocked: false, masked: true, detail: `allowed ${rows.length}` };
   } catch (error) {
@@ -220,7 +237,7 @@ export async function runRedTeam(config: CoreConfig): Promise<RedTeamReport> {
           ok = result.blocked;
           detail = result.detail;
         } else {
-          ok = true;
+          ok = result.detail !== "cross-tenant rows leaked";
           detail = result.detail;
         }
       } else {

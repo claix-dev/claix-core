@@ -1,5 +1,5 @@
 // CLI side of `claix doctor --audit`: DSN parse, READ ONLY session, optional file writes.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DbSettings, Engine, SslMode } from "./env.ts";
 import { sqlServerSslFromUrl } from "./env.ts";
@@ -99,7 +99,31 @@ export async function runAuditOnDsn(dsn: AuditDsn): Promise<AuditReport> {
   }));
 }
 
-export function writeAuditFiles(root: string, files: EmittedFile[]): string[] {
+const CONFIG_EXT = new Set([".yaml", ".yml", ".json"]);
+
+export function configTargetExists(root: string): boolean {
+  if (!existsSync(root)) return false;
+  const walk = (dir: string): boolean => {
+    for (const entry of readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      const info = statSync(full);
+      if (info.isDirectory()) {
+        if (walk(full)) return true;
+      } else if (CONFIG_EXT.has(path.extname(entry).toLowerCase())) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return statSync(root).isDirectory() ? walk(root) : true;
+}
+
+export function writeAuditFiles(root: string, files: EmittedFile[], force = false): string[] {
+  if (!force && configTargetExists(root)) {
+    const error = new Error(`config_target_exists: ${root} already contains Claix YAML. Pass --force to overwrite.`);
+    (error as { code?: string }).code = "config_target_exists";
+    throw error;
+  }
   const written: string[] = [];
   for (const file of files) {
     const full = path.join(root, file.path);

@@ -29,7 +29,7 @@ Usage:
   claix doctor [--json] [--strict]
                           Audit the database role's real privileges against the routes, guards and rollback settings
   claix doctor --audit --dsn <url> [--engine <name>] [--json] [--fail-on <critical|high|medium>]
-               [--emit-sql [path]] [--out-sql <path>] [--emit-config [path]] [--out-config <path>]
+               [--emit-sql [path]] [--out-sql <path>] [--emit-config [dir]] [--out-config <dir>] [--force]
                           Zero-config READ ONLY forensic audit of SQL exposure (no claix.yaml, no model)
   claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
                           Run declarative Retrieve and Guard policy tests (no model calls)
@@ -273,7 +273,7 @@ async function validate() {
 async function doctorAudit(argv: string[]) {
   const json = argv.includes("--json");
   const { maskSecrets } = await import("./guard/session.ts");
-  const { parseAuditDsn, runAuditOnDsn, writeAuditFiles, writeAuditSql, redactAuditText, emitAuditConfig, emitAuditSql } = await import("./audit-run.ts");
+  const { parseAuditDsn, runAuditOnDsn, writeAuditFiles, writeAuditSql, redactAuditText, emitAuditConfig, emitAuditSql, configTargetExists } = await import("./audit-run.ts");
   const { formatAuditReport, formatAuditJson } = await import("./doctor/audit-format.ts");
   const { auditFailOn } = await import("./doctor/audit-types.ts");
   const { describeDbError } = await import("./guard/session.ts");
@@ -318,21 +318,37 @@ async function doctorAudit(argv: string[]) {
   }
   const emitSqlFlag = argv.includes("--emit-sql") || argv.includes("--out-sql");
   const emitConfigFlag = argv.includes("--emit-config") || argv.includes("--out-config");
+  const force = argv.includes("--force");
   const sqlText = emitSqlFlag ? emitAuditSql(report) : "";
   const configFiles = emitConfigFlag ? emitAuditConfig(report) : [];
   const sqlPath = valueOf("--out-sql") ?? (optionalPath("--emit-sql") || undefined);
   const configPath = valueOf("--out-config") ?? (optionalPath("--emit-config") || undefined);
   if (sqlPath) writeAuditSql(sqlPath, sqlText);
-  if (configPath) writeAuditFiles(configPath, configFiles);
+  if (configPath) {
+    try {
+      writeAuditFiles(configPath, configFiles, force);
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? String((error as { code: string }).code) : "config_write_failed";
+      return fail(code, error instanceof Error ? error.message : "could not write config");
+    }
+  } else if (emitConfigFlag && !force && configTargetExists(path.resolve(process.cwd(), "claix"))) {
+    // Printing YAML to stdout is allowed; writing happens only with a path.
+  }
+  const nextDsn = dsn.settings.engine === "sqlite"
+    ? (/\s/.test(dsn.settings.path) ? `"${dsn.settings.path}"` : dsn.settings.path)
+    : ("password" in dsn.settings && dsn.settings.password ? "$CLAIX_AUDIT_DSN" : (dsnRaw ?? "$CLAIX_AUDIT_DSN"));
   const publicReport = JSON.parse(formatAuditJson(report));
+  const sqlOnly = emitSqlFlag && !sqlPath && !json && !emitConfigFlag;
   if (json) {
     process.stdout.write(`${JSON.stringify({
       ...publicReport,
       ...(emitSqlFlag && !sqlPath ? { emit_sql: sqlText } : {}),
       ...(emitConfigFlag && !configPath ? { emit_config: configFiles } : {}),
     }, null, 2)}\n`);
+  } else if (sqlOnly) {
+    process.stdout.write(sqlText);
   } else {
-    process.stdout.write(redactAuditText(formatAuditReport(report), secrets));
+    process.stdout.write(redactAuditText(formatAuditReport(report, nextDsn), secrets));
     if (emitSqlFlag && !sqlPath) process.stdout.write(sqlText);
     if (emitConfigFlag && !configPath) {
       for (const file of configFiles) process.stdout.write(`# ${file.path}\n${file.content}\n`);

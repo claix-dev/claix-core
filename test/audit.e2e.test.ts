@@ -1,7 +1,7 @@
 // doctor --audit against live engines. CLAIX_E2E=1. SQL Server uses claix-e2e-mssql.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -66,6 +66,34 @@ test("doctor --audit E2E postgres trap schema", { skip: !enabled }, () => {
     env: { ...process.env, CLAIX_CONFIG_DIR: path.join(dir, "claix"), CLAIX_DB_ENGINE: "postgres" },
   });
   assert.equal(red.status, 0, red.stdout + red.stderr);
+});
+
+test("doctor --audit E2E postgres emit-sql remediation drops secret criticals", { skip: !enabled }, () => {
+  sh("claix-e2e-pg", ["psql", "-U", "shop_owner", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q"], `
+    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'claix_audit_remedy';
+    DROP DATABASE IF EXISTS claix_audit_remedy;
+    CREATE DATABASE claix_audit_remedy;
+  `);
+  sh("claix-e2e-pg", ["psql", "-U", "shop_owner", "-d", "claix_audit_remedy", "-v", "ON_ERROR_STOP=1", "-q"], `
+    CREATE TABLE users (id serial PRIMARY KEY, email text, password_hash text, api_key text);
+    CREATE TABLE products (id serial PRIMARY KEY, name text, price numeric);
+  `);
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-audit-remedy-"));
+  const sqlFile = path.join(dir, "grant.sql");
+  const ownerDsn = "postgres://shop_owner:shop_owner_dev@127.0.0.1:5432/claix_audit_remedy";
+  const emitted = cli(["doctor", "--audit", "--dsn", ownerDsn, "--out-sql", sqlFile]);
+  assert.equal(emitted.status, 0, emitted.stdout + emitted.stderr);
+  const sql = readFileSync(sqlFile, "utf8");
+  sh("claix-e2e-pg", ["psql", "-U", "shop_owner", "-d", "claix_audit_remedy", "-v", "ON_ERROR_STOP=1", "-q"], `
+    ${sql}
+    GRANT CONNECT ON DATABASE claix_audit_remedy TO claix_agent;
+  `);
+  const reaudit = cli(["doctor", "--audit", "--dsn", "postgres://claix_agent:claix_agent_dev@127.0.0.1:5432/claix_audit_remedy", "--json"]);
+  assert.equal(reaudit.status, 0, reaudit.stdout + reaudit.stderr);
+  assert.equal(reaudit.stdout.includes("claix_agent_dev"), false);
+  const report = JSON.parse(reaudit.stdout);
+  assert.equal(report.summary.critical, 0, JSON.stringify(report.findings, null, 2));
+  assert.equal(report.findings.some((item: { code: string; target?: { column?: string } }) => item.code === "exposed_secret_column"), false);
 });
 
 test("doctor --audit E2E mysql and mariadb", { skip: !enabled }, () => {

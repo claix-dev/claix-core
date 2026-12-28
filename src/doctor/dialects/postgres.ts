@@ -1,8 +1,7 @@
 // PostgreSQL. Every privilege check takes a resolved OID: has_table_privilege() on a
 // missing name raises, and inside the READ ONLY transaction that aborts everything after it.
-import type { DoctorDialectDriver, DoctorFinding, DoctorInput, DoctorQuery, Privilege, TableFacts, TablePrivileges } from "../types.ts";
+import type { DoctorDialectDriver, DoctorFinding, DoctorInput, DoctorQuery, TableFacts, TablePrivileges } from "../types.ts";
 
-const PRIVILEGES: Privilege[] = ["SELECT", "INSERT", "UPDATE", "DELETE"];
 const CLOUD_ADMIN_ROLES = ["rds_superuser", "cloudsqlsuperuser", "azure_pg_admin", "supabase_admin"];
 
 const text = (value: unknown) => (value === null || value === undefined ? "" : String(value));
@@ -160,21 +159,17 @@ async function privileges(query: DoctorQuery, facts: TableFacts): Promise<TableP
   const columns = { SELECT: new Set<string>(), INSERT: new Set<string>(), UPDATE: new Set<string>() };
   if (!hit) return { table, columns, schemaUsage: false, alter: false };
   const usage = (await rows(query, "select has_schema_privilege(current_user, $1::oid, 'USAGE') as ok", [hit.nspOid]))[0]?.ok;
-  for (const priv of PRIVILEGES) {
-    const ok = (await rows(query, "select has_table_privilege(current_user, $1::oid, $2) as ok", [hit.oid, priv]))[0]?.ok;
-    table[priv] = truthy(ok);
-  }
   const attnums = await rows(query, "select attname, attnum::int as n from pg_attribute where attrelid = $1 and attnum > 0 and not attisdropped", [hit.oid]);
   for (const priv of ["SELECT", "INSERT", "UPDATE"] as const) {
     for (const column of attnums) {
-      if (table[priv]) {
-        columns[priv].add(text(column.attname).toLowerCase());
-        continue;
-      }
       const ok = (await rows(query, "select has_column_privilege(current_user, $1::oid, $2::smallint, $3::text) as ok", [hit.oid, Number(column.n), priv]))[0]?.ok;
       if (truthy(ok)) columns[priv].add(text(column.attname).toLowerCase());
     }
   }
+  table.SELECT = attnums.length > 0 && attnums.every((column) => columns.SELECT.has(text(column.attname).toLowerCase()));
+  table.INSERT = attnums.length > 0 && attnums.every((column) => columns.INSERT.has(text(column.attname).toLowerCase()));
+  table.UPDATE = attnums.length > 0 && attnums.every((column) => columns.UPDATE.has(text(column.attname).toLowerCase()));
+  table.DELETE = truthy((await rows(query, "select has_table_privilege(current_user, $1::oid, 'DELETE') as ok", [hit.oid]))[0]?.ok);
   return { table, columns, schemaUsage: truthy(usage), alter: false };
 }
 

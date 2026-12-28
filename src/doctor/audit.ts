@@ -181,31 +181,60 @@ async function probePostgresRls(query: DoctorQuery, tables: IntrospectedTable[],
   }
 }
 
-function probeColumns(tables: IntrospectedTable[], findings: AuditFinding[]) {
+function canSelectColumn(privs: { table: { SELECT: boolean }; columns: { SELECT: Set<string> } }, column: string): boolean {
+  return privs.columns.SELECT.has(column.toLowerCase());
+}
+
+async function probeColumns(
+  input: AuditInput,
+  driver: DoctorDialectDriver,
+  tables: IntrospectedTable[],
+  findings: AuditFinding[],
+) {
+  const doctorInput = dummyInput(input);
   for (const table of tables) {
-    const schema = table.schema;
-    if (table.skip_reason === "sensitive_credential_table") {
+    const schema = table.schema ?? input.defaultSchema;
+    let selectable = new Set(table.columns.map((column) => column.name.toLowerCase()));
+    try {
+      const facts = await driver.table(input.query, schema, table.name, doctorInput);
+      if (facts.exists) {
+        const privs = await driver.privileges(input.query, facts, doctorInput);
+        selectable = new Set(
+          table.columns.filter((column) => canSelectColumn(privs, column.name)).map((column) => column.name.toLowerCase()),
+        );
+      }
+    } catch {
+      add(findings, {
+        code: "introspection_limited",
+        severity: "high",
+        target: { schema, table: table.name },
+        message: `SELECT privilege on ${schema}.${table.name} columns could not be verified.`,
+      });
+      continue;
+    }
+    if (table.skip_reason === "sensitive_credential_table" && selectable.size > 0) {
       add(findings, {
         code: "exposed_secret_column",
         severity: "critical",
         target: { schema, table: table.name },
-        message: `${table.name} looks like a credential or session store and is visible to this role.`,
+        message: `${table.name} looks like a credential or session store and is readable by this role.`,
       });
     }
     for (const column of table.columns) {
+      if (!selectable.has(column.name.toLowerCase())) continue;
       if (column.sensitivity === "secret") {
         add(findings, {
           code: "exposed_secret_column",
           severity: /password|secret|private_key|api_?key/i.test(column.name) ? "critical" : "high",
           target: { schema, table: table.name, column: column.name },
-          message: `${table.name}.${column.name} looks like a secret and is readable in the catalog of this role.`,
+          message: `${table.name}.${column.name} looks like a secret and this role holds SELECT on that column.`,
         });
       } else if (column.sensitivity === "pii") {
         add(findings, {
           code: "unmasked_pii_column",
           severity: /ssn|tax_id|nif|iban|card/i.test(column.name) ? "high" : "medium",
           target: { schema, table: table.name, column: column.name },
-          message: `${table.name}.${column.name} looks like personal data and would be readable in the clear without a mask.`,
+          message: `${table.name}.${column.name} looks like personal data and this role holds SELECT on that column.`,
         });
       }
     }
@@ -238,13 +267,12 @@ async function probeTableOps(
         message: `${schema}.${table.name} has no PRIMARY KEY, so Guard cannot bind execute_on_allow or row rollback.`,
       });
     }
-    const cascade = (table.foreign_keys ?? []).filter((fk) => /cascade|set null|set default/i.test(fk.on_delete ?? ""));
-    if (cascade.length || facts.cascadingRefs.length) {
+    if (facts.cascadingRefs.length) {
       add(findings, {
         code: "cascade_or_trigger_side_effect",
         severity: "medium",
         target: { schema, table: table.name },
-        message: `${schema}.${table.name} has ON DELETE CASCADE/SET NULL/SET DEFAULT or inbound cascading references.`,
+        message: `${schema}.${table.name} has inbound foreign keys with ON DELETE/UPDATE CASCADE, SET NULL or SET DEFAULT: ${facts.cascadingRefs.join(", ")}.`,
       });
     }
     if (facts.triggers.length) {
@@ -311,7 +339,7 @@ export async function runAudit(input: AuditInput): Promise<AuditReport> {
   const tenant = recommendedTenantColumn(classified);
   for (const table of classified) applyRecommendedTenant(table, tenant);
 
-  probeColumns(classified, findings);
+  await probeColumns(input, driver, classified, findings);
   if (input.dialect === "postgres") await probePostgresRls(input.query, classified, findings);
   await probeTableOps(input, driver, classified, findings);
 

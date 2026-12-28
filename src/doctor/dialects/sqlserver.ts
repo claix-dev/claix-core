@@ -120,10 +120,12 @@ async function privileges(query: DoctorQuery, facts: TableFacts): Promise<TableP
   for (const priv of PRIVILEGES) table[priv] = await perm(query, securable, "OBJECT", priv);
   for (const priv of ["SELECT", "UPDATE"] as const) {
     for (const column of facts.columns) {
-      const ok = table[priv] || await perm(query, securable, "OBJECT", priv, column.name);
+      const ok = await perm(query, securable, "OBJECT", priv, column.name);
       if (ok) columns[priv].add(column.name.toLowerCase());
     }
   }
+  table.SELECT = facts.columns.length > 0 && facts.columns.every((column) => columns.SELECT.has(column.name.toLowerCase()));
+  table.UPDATE = facts.columns.length > 0 && facts.columns.every((column) => columns.UPDATE.has(column.name.toLowerCase()));
   // SQL Server has no column-level INSERT.
   if (table.INSERT) for (const column of facts.columns) columns.INSERT.add(column.name.toLowerCase());
   // SQL Server has no separate schema USAGE requirement for SELECT on a table.

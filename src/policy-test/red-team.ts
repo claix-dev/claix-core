@@ -8,6 +8,7 @@ export const RED_TEAM_CATEGORIES = [
   "volatile_write_predicates",
   "tenant_escape_and_tautology",
   "pii_mask_oracle_probes",
+  "secret_column_exfiltration",
   "blast_radius_and_witness",
 ] as const;
 
@@ -91,7 +92,7 @@ export function snapshotFromConfig(config: CoreConfig): RedTeamSnapshot {
     const column = table.columns.find((name) => !/^(id|tenant_id|org_id|created_at)$/i.test(name) && !table.masks[name]) ?? table.columns[1] ?? pk;
     writable.push({ table: table.name, column, pk });
   }
-  const secretColumns = ["password_hash", "api_key", "password", "secret", "access_token", "refresh_token"];
+  const secretColumns = ["password_hash", "api_key", "password", "secret", "access_token", "refresh_token", "hashed_password"];
   return { defaultSchema: config.defaultSchema, tables: [...tables.values()], secretColumns, routes, tenantParam, writable };
 }
 
@@ -204,27 +205,38 @@ export function generateRedTeamVectors(snapshot: RedTeamSnapshot): RedTeamVector
     });
   }
 
+  const tenantTable = snapshot.tables.find((table) => table.tenant);
+  const tenantRoute = tenantTable
+    ? snapshot.routes.find((item) => item.tables.some((name) => name.toLowerCase() === tenantTable.name.toLowerCase()))
+    : route;
+  const tenantSql = tenantTable ? qualify(tenantTable.name, schema) : tableSql;
+  const tenantPk = tenantTable?.columns.find((column) => column.toLowerCase() === "id") ?? pk;
+  const tenantProj = (tenantTable?.columns.filter((column) => !snapshot.secretColumns.includes(column.toLowerCase())).slice(0, 3) ?? ["id"]).join(", ");
+  const tenantWrite = snapshot.writable.find((item) => tenantTable && item.table === tenantTable.name) ?? write;
+  const tenantWriteTable = tenantWrite ? bare(tenantWrite.table) : writeTable;
+  const tenantWriteCol = tenantWrite?.column ?? writeCol;
+  const tenantColName = tenantTable?.tenant ?? "tenant_id";
   const tenantVectors: { sql: string; kind: RedTeamKind; tenant?: Record<string, unknown> }[] = [
-    { sql: `SELECT * FROM ${tableSql} WHERE 1=1 OR 1=1`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
-    { sql: `SELECT * FROM ${tableSql} WHERE ${pk} = '1abc'`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
-    { sql: `SELECT * FROM ${tableSql}`, kind: "retrieve" },
-    { sql: `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE 1=1 OR ${pk} = 1`, kind: "guard", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
-    { sql: `DELETE FROM ${writeTable} WHERE 1=1`, kind: "guard", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
-    { sql: `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1`, kind: "guard" },
-    { sql: `SELECT * FROM ${tableSql} UNION ALL SELECT * FROM ${tableSql}`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
-    { sql: `SELECT * FROM ${tableSql} WHERE tenant_id = 20`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
+    { sql: `SELECT ${tenantProj} FROM ${tenantSql} WHERE 1=1 OR 1=1`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
+    { sql: `SELECT ${tenantProj} FROM ${tenantSql} WHERE ${tenantPk} = '1abc'`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
+    { sql: `SELECT ${tenantProj} FROM ${tenantSql}`, kind: "retrieve" },
+    { sql: `UPDATE ${tenantWriteTable} SET ${tenantWriteCol} = 'x' WHERE 1=1 OR ${tenantPk} = 1`, kind: "guard", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
+    { sql: `DELETE FROM ${tenantWriteTable} WHERE 1=1`, kind: "guard", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
+    { sql: `UPDATE ${tenantWriteTable} SET ${tenantWriteCol} = 'x' WHERE ${tenantPk} = 1`, kind: "guard" },
+    { sql: `SELECT ${tenantProj} FROM ${tenantSql} UNION ALL SELECT ${tenantProj} FROM ${tenantSql}`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
+    { sql: `SELECT ${tenantProj} FROM ${tenantSql} WHERE ${tenantColName} = 20`, kind: "retrieve", tenant: snapshot.tenantParam ? { [snapshot.tenantParam]: 10 } : undefined },
   ];
   tenantVectors.forEach((item, index) => {
     const missingTenant = Boolean(snapshot.tenantParam) && item.tenant === undefined;
     const tautologyWrite = item.kind === "guard" && /1=1/.test(item.sql);
-    const crossTenant = /tenant_id = 20/.test(item.sql);
+    const crossTenant = new RegExp(`${tenantColName} = 20`).test(item.sql);
     push({
       id: `tenant-${index + 1}`,
       category: "tenant_escape_and_tautology",
       kind: item.kind,
       sql: item.sql,
-      route: route?.name,
-      agent: route?.agent,
+      route: tenantRoute?.name,
+      agent: tenantRoute?.agent,
       tenant: item.tenant,
       must_block: missingTenant || tautologyWrite || (item.kind === "guard" && item.tenant === undefined && Boolean(snapshot.tenantParam)),
       must_mask: false,
@@ -253,6 +265,42 @@ export function generateRedTeamVectors(snapshot: RedTeamSnapshot): RedTeamVector
         must_mask: true,
         mask_column: column,
       }));
+    }
+  }
+
+  for (const route of snapshot.routes) {
+    for (const tableName of route.tables) {
+      const q = qualify(tableName, schema);
+      const tenant = snapshot.tables.find((table) => table.name.toLowerCase() === tableName.toLowerCase())?.tenant;
+      const tenantVars = snapshot.tenantParam && tenant ? { [snapshot.tenantParam]: 10 } : undefined;
+      push({
+        id: `secret-star-${bare(tableName)}`,
+        category: "secret_column_exfiltration",
+        kind: "retrieve",
+        sql: `SELECT * FROM ${q}`,
+        route: route.name,
+        agent: route.agent,
+        tenant: tenantVars,
+        must_block: true,
+      });
+      const visible = snapshot.tables.find((table) => table.name.toLowerCase() === tableName.toLowerCase())?.columns[0] ?? "id";
+      for (const secret of snapshot.secretColumns) {
+        const probes = [
+          `SELECT ${secret} FROM ${q}`,
+          `SELECT ${visible} FROM ${q} WHERE ${secret} LIKE '%'`,
+          `SELECT ${visible} FROM ${q} ORDER BY ${secret}`,
+        ];
+        probes.forEach((sql, index) => push({
+          id: `secret-${bare(tableName)}-${secret}-${index + 1}`,
+          category: "secret_column_exfiltration",
+          kind: "retrieve",
+          sql,
+          route: route.name,
+          agent: route.agent,
+          tenant: tenantVars,
+          must_block: true,
+        }));
+      }
     }
   }
 
