@@ -16,6 +16,7 @@ import { findRollback, resolveRollbackRoot } from "../../src/guard/rollback/stor
 import postgres from "postgres";
 import mysql from "mysql2/promise";
 import { loadConfig } from "../../src/config/index.ts";
+import { executeOnAllowFor } from "../../src/guard/execute.ts";
 import { testApp } from "../helpers.ts";
 import { mssqlAdmin } from "../mssql-admin.ts";
 
@@ -654,7 +655,7 @@ test("T13 execute_on_allow without PK is denied", { skip: engine !== "sqlite" &&
   }
 });
 
-test("T14 DDL plus execute_on_allow stays invalid", () => {
+test("T14 DDL plus execute_on_allow loads and still does not execute", () => {
   const cfg = mkdtempSync(path.join(tmpdir(), "claix-t14-"));
   mkdirSync(path.join(cfg, "guards"), { recursive: true });
   writeFileSync(path.join(cfg, "guards", "bad.yaml"), `
@@ -667,7 +668,9 @@ rules:
     allow_when: { op: lit, type: boolean, value: true }
     deny_message: no
 `);
-  assert.throws(() => loadConfig(cfg, "main"));
+  const config = loadConfig(cfg, "main");
+  assert.equal(config.guards[0]?.executeOnAllow, true);
+  assert.equal(executeOnAllowFor(config.guards[0]!.rules, "sqlite", "drop", "main.race_orders"), false);
 });
 
 test("T15 check-only approval stays unexecuted; apply needs preimageVerified", { skip: engine !== "sqlite" && !live }, async () => {

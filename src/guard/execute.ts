@@ -110,6 +110,7 @@ export function executeOnAllowFor(
   operation: string,
   table: string | null,
 ): boolean {
+  // Schema guards may set execute_on_allow. This writer still runs DML only.
   if (!isDml(operation) || !table) return false;
   const norm = (value: string) => (dialect === "postgres" ? value : value.toLowerCase());
   return rules.some((rule) => {

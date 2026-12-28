@@ -35,6 +35,15 @@ function fail(code: string): never {
 
 export type Target = { settings: DbSettings; policy: SsrfPolicy };
 
+/**
+ * DDL target: CLAIX_DDL_DSN when set, otherwise the primary database.
+ * Returns settings only. It does not open a pool or a socket.
+ */
+export function resolveDdlTarget(env: { db: DbSettings | null; ddlDb: DbSettings | null; ssrf: SsrfPolicy }): Target | null {
+  const settings = env.ddlDb ?? env.db;
+  return settings ? { settings, policy: env.ssrf } : null;
+}
+
 /** Resolves the host and checks every record against the policy, so a rebinding answer cannot slip in. */
 export async function resolveAddress(target: Target): Promise<string> {
   if (target.settings.engine === "sqlite") fail("host_not_allowed");

@@ -1,7 +1,8 @@
 // POST /check-sql: is this proposed statement (a write, DDL, grant or routine) allowed by the configured guards?
 // Deterministic. No model is called, even when USER_LLM_KEY is set. Preflight is
 // always READ ONLY. When a covering guard sets execute_on_allow, an allow verdict
-// then runs the approved DML in a separate write transaction.
+// then runs the approved DML in a separate write transaction. Schema DDL with
+// execute_on_allow is fenced during the check and is not executed.
 import { randomUUID } from "node:crypto";
 import { activeRules } from "../config/guards.ts";
 import type { CoreContext } from "../context.ts";
@@ -23,7 +24,9 @@ import { stampArtifact } from "./rollback/meta.ts";
 import { describeDbError, dialectOf, withGuardSession } from "./session.ts";
 import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
 import { markRollbackExecution, recordTaskWrite } from "./rollback/store.ts";
-import { parseTaskId, resolveGuardTenant, type GuardTenantInput } from "./tenant.ts";
+import { parseTaskId, resolveGuardTenant, tenantColumns, type GuardTenantInput } from "./tenant.ts";
+import { collectPolicyUses, type PolicyUse } from "./ddl-policy.ts";
+import type { CompiledScope } from "../retrieve/scope-rewrite.ts";
 import { previewTraceMeta, retrieveMasksFor } from "./preview.ts";
 import { lookupPreview, rememberPreview } from "./preview-bind.ts";
 import { diffWitness, formatWitnessDrift } from "./witness.ts";
@@ -36,6 +39,39 @@ import { emitOtlpSpan } from "../telemetry/otlp.ts";
 const MAX_SQL_CHARS = 200_000;
 const MAX_PARAMS = 5_000;
 export const CHECK_MAX_BODY_BYTES = 1_048_576;
+
+function managedPolicyUses(ctx: CoreContext, scope: CompiledScope | null, schema: string): PolicyUse[] {
+  const tenantCols: { routeId: string; schema: string; table: string; column: string }[] = [];
+  if (scope) {
+    for (const route of ctx.config.routes) {
+      for (const table of route.tables) {
+        const qualified = table.name.includes(".") ? table.name : `${schema}.${table.name}`;
+        const dot = qualified.indexOf(".");
+        const tableSchema = qualified.slice(0, dot);
+        const tableName = qualified.slice(dot + 1);
+        for (const column of tenantColumns(scope, tableSchema, tableName)) {
+          tenantCols.push({ routeId: route.name, schema: tableSchema, table: tableName, column });
+        }
+      }
+    }
+  }
+  return collectPolicyUses({
+    defaultSchema: schema,
+    routes: ctx.config.routes.map((route) => ({
+      name: route.name,
+      tables: route.tables.map((table) => ({ name: table.name, columns: table.columns.map((column) => column.name) })),
+    })),
+    guards: ctx.config.guards.filter((guard) => guard.enabled).map((guard) => ({
+      name: guard.name,
+      rules: guard.rules.map((stored) => ({
+        applies_to: stored.rule.applies_to,
+        deny_when: stored.rule.deny_when,
+        needs_approval_when: stored.rule.needs_approval_when,
+      })),
+    })),
+    tenantColumns: tenantCols,
+  });
+}
 
 export type CheckRequest = {
   sql: string;
@@ -294,6 +330,12 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
       targetKey: target ? targetKeyOf(target.settings) : undefined,
       retrieveMasks: retrieveMaskMap(ctx),
       skipRollbackCapture: !dryRun && !!target && rules.some((rule) => rule.executeOnAllow === true),
+      policyUses: managedPolicyUses(
+        ctx,
+        tenant.scope,
+        target?.settings.schema
+          ?? (dialect === "sqlserver" ? "dbo" : dialect === "sqlite" ? "main" : dialect === "mysql" ? "" : "public"),
+      ),
     });
   } catch (error) {
     // Raw database text can carry data from any table the statement reads
@@ -644,6 +686,7 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
           recent: async (windowSeconds, sameTable, operation, table) => ctx.tracer.recentAllowed(windowSeconds, sameTable, operation, table),
           rollback: { decisionId, defaults: rollbackCfg },
           tenant: tenant.scope,
+          policyUses: managedPolicyUses(ctx, tenant.scope, writeTarget.settings.schema),
           actions: ctx.tracer.actions,
           decisionId,
           actorId: call.actorId ?? null,

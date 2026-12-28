@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { StoredRule } from "../guard/check.ts";
 import { GUARD_OPERATIONS, rollbackSideEffectIssue, type GuardOperation, type PolicyRule, type RollbackScopeMode } from "../guard/policy.ts";
 import { resolveRuleConditionFields, TRUE_LIT } from "../guard/rule-fields.ts";
-import { ACTIONS, isDml, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
+import { ACTIONS, DEFAULT_DDL_LOCK_TIMEOUT_MS, isDml, isManagedDdl, isStructural, knownAction, type StructuralOperation } from "../guard/statements.ts";
 import { type ConfigDocument, type ConfigIssue, isRecord } from "./files.ts";
 import { DEFAULT_FULL_SCAN_MIN_ROWS, type PlanGuardConfig } from "../guard/plan/types.ts";
 import { parseMaxAgeMs } from "../guard/rollback/age.ts";
@@ -24,8 +24,12 @@ export type GuardConfig = {
   /** Optional per-guard row cap; defaults come from rollback.yaml / built-in defaults. */
   rollbackMaxRows: number | null;
   rollbackScope: RollbackScopeMode;
-  /** When true, an allow verdict runs the approved DML in a write transaction. */
+  /** When true, an allow verdict may run the approved statement. DML executes now; schema DDL is fenced and not executed yet. */
   executeOnAllow: boolean;
+  /** Schema guards: accept a rollback that cannot restore rows. Default false. */
+  allowLossyRollback: boolean;
+  /** Schema guards: lock wait in milliseconds. Stored now; the engine applies it later. */
+  lockTimeoutMs: number;
   planGuard?: PlanGuardConfig;
   rollbackMaxAgeMs: number | null;
   rollbackInvariants: RollbackInvariant[];
@@ -98,7 +102,11 @@ const guardSchema = z.object({
   rollback_scope: z.enum(["strict", "rows_only"]).optional(),
   /** Accept a structural rollback that cannot restore data (TRUNCATE, DROP TABLE). Default false. */
   allow_lossy: z.boolean().optional(),
-  /** Run the approved DML after allow. Default false. DML only. */
+  /** Managed schema rollback may keep only the schema. Default false. Schema guards only. */
+  allow_lossy_rollback: z.boolean().optional(),
+  /** Lock wait for a managed schema change, in milliseconds. Default 3000. Range 100–60000. */
+  lock_timeout_ms: z.number().int().min(100).max(60_000).optional(),
+  /** Run the approved statement after allow. Default false. DML and schema DDL. */
   execute_on_allow: z.boolean().optional(),
   state_witness: z.enum(["scoped", "full_row"]).optional(),
   plan_guard: planGuardSchema.optional(),
@@ -281,13 +289,32 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       continue;
     }
     const preview = previewParsed.value;
-    if (executeOnAllow && !isDml(parsed.data.operation)) {
+    if (executeOnAllow && !isDml(parsed.data.operation) && !isManagedDdl(parsed.data.operation)) {
       issues.push({
         file: doc.file,
-        message: "execute_on_allow: true is only valid on insert, update, or delete guards (execute_on_allow_unsupported_operation).",
+        message: "execute_on_allow: true is only valid on insert, update, delete, create, alter, drop, or truncate guards (execute_on_allow_unsupported_operation).",
       });
       continue;
     }
+    const schemaGuard = isManagedDdl(parsed.data.operation);
+    if (!schemaGuard && parsed.data.allow_lossy_rollback !== undefined) {
+      issues.push({ file: doc.file, message: "allow_lossy_rollback is only valid on create, alter, drop, or truncate guards." });
+      continue;
+    }
+    if (!schemaGuard && parsed.data.lock_timeout_ms !== undefined) {
+      issues.push({ file: doc.file, message: "lock_timeout_ms is only valid on create, alter, drop, or truncate guards." });
+      continue;
+    }
+    if (
+      parsed.data.allow_lossy !== undefined
+      && parsed.data.allow_lossy_rollback !== undefined
+      && parsed.data.allow_lossy !== parsed.data.allow_lossy_rollback
+    ) {
+      issues.push({ file: doc.file, message: "allow_lossy and allow_lossy_rollback must match." });
+      continue;
+    }
+    const allowLossyRollback = schemaGuard && (parsed.data.allow_lossy_rollback ?? parsed.data.allow_lossy) === true;
+    const lockTimeoutMs = parsed.data.lock_timeout_ms ?? DEFAULT_DDL_LOCK_TIMEOUT_MS;
     const rules: StoredRule[] = [];
     const ids = new Set<string>();
     let broken = false;
@@ -351,7 +378,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         // Placeholder 25_000 is the schema max; prepareRollback mins this with rollback.yaml max_rows.
         rollbackMaxRows: rollbackEnabled ? (rollbackMaxRows ?? 25_000) : undefined,
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
-        allowLossy: rollbackEnabled && parsed.data.allow_lossy === true ? true : undefined,
+        allowLossy: rollbackEnabled && (parsed.data.allow_lossy === true || allowLossyRollback) ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
         stateWitness: parsed.data.state_witness ?? "scoped",
         planGuard,
@@ -378,6 +405,8 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       rollbackMaxRows,
       rollbackScope,
       executeOnAllow,
+      allowLossyRollback,
+      lockTimeoutMs,
       planGuard,
       rollbackMaxAgeMs,
       rollbackInvariants,

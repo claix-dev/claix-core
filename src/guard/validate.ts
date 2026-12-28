@@ -4,6 +4,7 @@ import type { GuardConfig } from "../config/guards.ts";
 import type { Target } from "../db/target.ts";
 import { describeTables } from "../retrieve/run.ts";
 import { checkPolicyRule, rollbackSideEffectIssue, type PolicySchema, referencedTables, type SchemaColumn } from "./policy.ts";
+import { isDml, isManagedDdl } from "./statements.ts";
 import { invariantPlaceholderIssue, invariantTables } from "./rollback/invariants.ts";
 import { withGuardSession } from "./session.ts";
 import type { TableName } from "./types.ts";
@@ -52,7 +53,7 @@ export async function validateGuards(target: Target, guards: GuardConfig[]): Pro
       const issues = guard.operation === "create" ? all.filter((issue) => !issue.code.startsWith("unknown_table:")) : all;
       const sideEffects = rollbackSideEffectIssue(guard.rollbackEnabled, guard.rollbackScope, stored.rule);
       if (sideEffects) issues.push({ path: "rollback_scope", code: sideEffects });
-      if (guard.executeOnAllow && guard.operation !== "insert" && guard.operation !== "update" && guard.operation !== "delete") {
+      if (guard.executeOnAllow && !isDml(guard.operation) && !isManagedDdl(guard.operation)) {
         issues.push({ path: "execute_on_allow", code: "execute_on_allow_unsupported_operation" });
       }
       for (const tableName of stored.rule.applies_to) {

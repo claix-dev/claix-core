@@ -59,6 +59,8 @@ export type CoreEnv = {
   db: DbSettings | null;
   /** Why db is null: missing or invalid CLAIX_DB_* variables. Empty when db is set. */
   dbIssues: string[];
+  /** Optional DDL connection from CLAIX_DDL_DSN. Null when unset. Same dialect as db. */
+  ddlDb: DbSettings | null;
   ssrf: SsrfPolicy;
   llm: LlmSettings;
   /** Catalog metadata cache TTL. 0 disables the cache. Default 15000. */
@@ -253,6 +255,129 @@ function looksWeak(key: string): boolean {
   return KNOWN_WEAK_KEYS.has(lower) || /change-?me/.test(lower) || /^(.)\1+$/.test(key);
 }
 
+/** Passwords long enough to redact from errors, logs and doctor output. */
+export function configuredSecrets(env: { db: DbSettings | null; ddlDb: DbSettings | null }): string[] {
+  const secrets: string[] = [];
+  for (const db of [env.db, env.ddlDb]) {
+    if (db && db.engine !== "sqlite" && db.password.length >= 4) secrets.push(db.password);
+  }
+  return secrets;
+}
+
+function hideSecrets(text: string, secrets: string[]): string {
+  return secrets.reduce((acc, secret) => (secret.length >= 4 ? acc.split(secret).join("***") : acc), text);
+}
+
+function expandEnvRefs(raw: string, source: Source, issues: string[]): string | null {
+  let unset: string | null = null;
+  const expanded = raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name: string) => {
+    const value = source[name];
+    if (value === undefined || value.trim() === "") {
+      unset = name;
+      return "";
+    }
+    return value;
+  });
+  if (unset) {
+    issues.push(`CLAIX_DDL_DSN references ${unset}, which is not set.`);
+    return null;
+  }
+  return expanded;
+}
+
+function engineFromProtocol(protocol: string): Engine | null {
+  const name = protocol.replace(/:$/, "").toLowerCase();
+  if (name === "postgres" || name === "postgresql") return "postgres";
+  if (name === "mysql") return "mysql";
+  if (name === "mariadb") return "mariadb";
+  if (name === "sqlserver" || name === "mssql") return "sqlserver";
+  if (name === "sqlite" || name === "file") return "sqlite";
+  return null;
+}
+
+function sqlitePathFromUrl(url: URL, cwd: string): string {
+  let file = decodeURIComponent(url.pathname);
+  if (url.host && url.host !== "localhost") file = `//${url.host}${file}`;
+  if (/^\/[A-Za-z]:[\\/]/.test(file)) file = file.slice(1);
+  if (!path.isAbsolute(file)) file = path.resolve(cwd, file.replace(/^\/+/, ""));
+  return file;
+}
+
+/**
+ * CLAIX_DDL_DSN uses the same URL shape as a database DSN and expands ${NAME}.
+ * The raw URL is never copied into an issue.
+ */
+function readDdlDsn(source: Source, cwd: string, primary: DbSettings | null, issues: string[], secrets: string[]): DbSettings | null {
+  const raw = value(source, "CLAIX_DDL_DSN");
+  if (raw === null) return null;
+  if (!primary) {
+    issues.push("CLAIX_DDL_DSN is set but no primary database is configured.");
+    return null;
+  }
+  const expanded = expandEnvRefs(raw, source, issues);
+  if (!expanded) return null;
+  if (primary.engine === "sqlite" && !/^[a-z][a-z0-9+.-]*:/i.test(expanded)) {
+    return { engine: "sqlite", path: path.resolve(cwd, expanded), database: primary.database, schema: primary.schema };
+  }
+  let url: URL;
+  try {
+    url = new URL(expanded);
+  } catch {
+    issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+    return null;
+  }
+  const engine = engineFromProtocol(url.protocol);
+  if (!engine) {
+    issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+    return null;
+  }
+  if (engine !== primary.engine) {
+    issues.push(`CLAIX_DDL_DSN uses ${engine} and the primary database is ${primary.engine}.`);
+    return null;
+  }
+  if (engine === "sqlite") {
+    const file = sqlitePathFromUrl(url, cwd);
+    if (!file) {
+      issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+      return null;
+    }
+    return { engine: "sqlite", path: file, database: primary.database, schema: primary.schema };
+  }
+  if (primary.engine === "sqlite") {
+    issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+    return null;
+  }
+  const user = decodeURIComponent(url.username);
+  const password = decodeURIComponent(url.password);
+  if (password) secrets.push(password);
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  const host = url.hostname.toLowerCase();
+  if (!host || !database || !user || !password) {
+    issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+    return null;
+  }
+  const port = url.port ? Number(url.port) : engine === "postgres" ? 5432 : engine === "sqlserver" ? 1433 : 3306;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+    return null;
+  }
+  let ssl: SslMode = primary.ssl;
+  if (engine === "sqlserver") {
+    const fromUrl = sqlServerSslFromUrl(url);
+    if (fromUrl) ssl = fromUrl;
+  } else {
+    const sslmode = urlFlag(url, "sslmode");
+    if (sslmode === "disable") ssl = "disable";
+    else if (sslmode === "require" || sslmode === "no-verify") ssl = "require";
+    else if (sslmode === "verify-full" || sslmode === "verify-ca") ssl = "verify-full";
+  }
+  if (ssl === "disable" && !isLocalHost(host)) {
+    issues.push("CLAIX_DDL_DSN sslmode=disable is only allowed for localhost and single-label hosts.");
+    return null;
+  }
+  return { engine, host, port, database, user, password, ssl, ca: primary.ca, schema: primary.schema };
+}
+
 /** Reads the public environment. Throws EnvError only for what makes serving impossible. */
 export function readEnv(source: Source = process.env, cwd = process.cwd()): CoreEnv {
   const issues: string[] = [];
@@ -298,6 +423,9 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
     allowMetadata: flag(source, "CLAIX_ALLOW_DB_METADATA_IP", false, issues),
   };
   const { db, dbIssues } = readDb(source, issues, cwd);
+  const hidden: string[] = [];
+  if (db && db.engine !== "sqlite") hidden.push(db.password);
+  const ddlDb = readDdlDsn(source, cwd, db, issues, hidden);
 
   const llm: LlmSettings = {
     key: secret(source, "USER_LLM_KEY", issues),
@@ -307,7 +435,7 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   };
   if (llm.baseUrl && !/^https?:\/\//i.test(llm.baseUrl)) issues.push("USER_LLM_BASE_URL must start with http:// or https://.");
 
-  if (issues.length > 0) throw new EnvError(issues);
+  if (issues.length > 0) throw new EnvError(issues.map((issue) => hideSecrets(issue, hidden)));
   return {
     apiKey: apiKey!,
     adminKey,
@@ -321,6 +449,7 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
     guardUnmatched,
     db,
     dbIssues,
+    ddlDb,
     ssrf,
     llm,
     catalogCacheTtlMs: Number.isInteger(catalogCacheTtlMs) && catalogCacheTtlMs >= 0 ? catalogCacheTtlMs : 15_000,

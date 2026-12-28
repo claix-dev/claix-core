@@ -369,8 +369,10 @@ async function doctor(argv: string[]) {
   // Failures before a report exists still print a JSON document with --json, so CI can
   // always parse stdout. Messages are masked: no password, no DSN, no raw driver text.
   const { maskSecrets } = await import("./guard/session.ts");
+  let env: import("./env.ts").CoreEnv | undefined;
+  let config;
   const fail = (code: string, message: string, details: string[] = []): never => {
-    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY, env?.db && env.db.engine !== "sqlite" ? env.db.password : undefined, env?.ddlDb && env.ddlDb.engine !== "sqlite" ? env.ddlDb.password : undefined].filter((value): value is string => Boolean(value && value.length >= 4));
     const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
       .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
       .slice(0, 500);
@@ -388,7 +390,6 @@ async function doctor(argv: string[]) {
     fatal(message, details);
   };
   if (unknown.length) return fail("unknown_option", "unknown option", [`claix doctor takes --json and --strict, not ${unknown.join(" ")}.`]);
-  let env, config;
   try {
     env = readEnv();
     config = loadConfig(env.configDir, defaultSchemaFor(env.db));
@@ -405,7 +406,11 @@ async function doctor(argv: string[]) {
   const { describeDbError } = await import("./guard/session.ts");
   let report;
   try {
-    report = await runDoctorOnTarget({ settings: env.db, policy: env.ssrf }, doctorPolicies(config), { strict, rlsBridge: config.rlsBridge ? { localRole: config.rlsBridge.localRole } : null });
+    report = await runDoctorOnTarget({ settings: env.db, policy: env.ssrf }, doctorPolicies(config), {
+      strict,
+      rlsBridge: config.rlsBridge ? { localRole: config.rlsBridge.localRole } : null,
+      ddlTarget: env.ddlDb ? { settings: env.ddlDb, policy: env.ssrf } : null,
+    });
   } catch (error) {
     const info = describeDbError(error);
     return fail("connection_failed", `doctor could not inspect the database (${info.code}): ${info.message}`);

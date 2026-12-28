@@ -20,6 +20,7 @@ import type {
   DoctorFinding,
   DoctorGuardPolicy,
   DoctorInput,
+  DoctorQuery,
   DoctorReport,
   Privilege,
   ServerFacts,
@@ -31,6 +32,16 @@ export const MAX_SCANNED_TABLES = 500;
 
 const SENSITIVE_NAME = /(password|passwd|secret|token|credential|api_?key|session|oauth|private_key)/i;
 const DML = new Set(["insert", "update", "delete"]);
+/** Duplicated from guard statements so this module stays inside src/doctor. */
+const MANAGED_DDL = new Set(["create", "alter", "drop", "truncate"]);
+
+/** Server facts for one READ ONLY session. Used for the optional DDL connection. */
+export async function readServerFacts(input: { dialect: DoctorInput["dialect"]; query: DoctorQuery; defaultSchema: string }): Promise<ServerFacts> {
+  return driverFor(input.dialect).server(input.query, {
+    ...input,
+    policies: { retrieveRoutes: [], guards: [], rollback: { allowApply: false } },
+  });
+}
 
 function driverFor(dialect: DoctorInput["dialect"]): DoctorDialectDriver {
   if (dialect === "postgres") return postgresDriver;
@@ -233,8 +244,41 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
   if (server.bypassRls) {
     add({ code: "role_bypasses_rls", severity: "warn", category: "hygiene", message: "The connected role bypasses row-level security (BYPASSRLS, superuser or database CONTROL)." });
   }
-  if (server.ddl) {
-    add({ code: "role_can_ddl", severity: "warn", category: "hygiene", message: `The connected role can change schemas or tables: ${server.ddl}. Guard never needs DDL.` });
+  const managedDdl = guards.some((guard) => guard.executeOnAllow && MANAGED_DDL.has(guard.operation));
+  const split = input.ddlRole;
+  if (!managedDdl) {
+    if (server.ddl) {
+      add({ code: "role_can_ddl", severity: "warn", category: "hygiene", message: `The connected role can change schemas or tables: ${server.ddl}. Guard never needs DDL.` });
+    }
+  } else if (!split) {
+    if (server.ddl) {
+      add({
+        code: "role_can_ddl",
+        severity: "info",
+        category: "hygiene",
+        message: `The connected role can change schemas or tables: ${server.ddl}. That matches the managed DDL guards (execute_on_allow). For production, set CLAIX_DDL_DSN so the agent role stays without DDL.`,
+      });
+    } else if (input.dialect !== "sqlite") {
+      add({ code: "ddl_role_missing_privileges", severity: "warn", category: "hygiene", message: "A guard runs schema changes with execute_on_allow, but this role has no DDL privilege." });
+    } else {
+      add({ code: "role_can_ddl", severity: "info", category: "hygiene", message: "Managed DDL guards use execute_on_allow on this SQLite file. For production, set CLAIX_DDL_DSN so the agent role stays without DDL." });
+    }
+  } else {
+    if (server.ddl) {
+      add({ code: "role_can_ddl", severity: "warn", category: "hygiene", message: `The agent DSN can change schemas or tables: ${server.ddl}. With CLAIX_DDL_DSN set, the agent role must not have DDL.` });
+    }
+    if (split.database && server.connection.database && split.database !== server.connection.database) {
+      add({ code: "ddl_dsn_database_mismatch", severity: "error", category: "connection", message: `CLAIX_DDL_DSN connects to ${split.database} and the primary DSN connects to ${server.connection.database}. They must be the same database.` });
+    }
+    if (!split.ddl && input.dialect !== "sqlite") {
+      add({ code: "ddl_role_missing_privileges", severity: "warn", category: "hygiene", message: "CLAIX_DDL_DSN is set, but that role has no DDL privilege." });
+    }
+    if (split.superuser) {
+      add({ code: "role_is_superuser", severity: "warn", category: "hygiene", message: `The CLAIX_DDL_DSN role is privileged: ${split.superuser}. Use a dedicated least-privilege role.` });
+    }
+    if (split.bypassRls) {
+      add({ code: "role_bypasses_rls", severity: "warn", category: "hygiene", message: "The CLAIX_DDL_DSN role bypasses row-level security (BYPASSRLS, superuser or database CONTROL)." });
+    }
   }
   if (server.routineAdmin) {
     add({ code: "role_can_manage_routines", severity: "warn", category: "hygiene", message: "The account holds CREATE ROUTINE or ALTER ROUTINE globally. Claix rollback apply does not need them." });

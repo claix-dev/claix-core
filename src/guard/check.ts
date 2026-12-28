@@ -24,6 +24,7 @@ import { inspectPlanGuard } from "./plan/inspect.ts";
 import { mergePlanGuards, planGuardActive } from "./plan/types.ts";
 import { buildChangesPreview, mergePreview } from "./preview.ts";
 import { readProjectedRows, scopedWitnessColumns, whereColumnsOf, witnessFromRows, witnessModeOf } from "./witness.ts";
+import { evaluateManagedDdl, managedDdlNeedsRlsCatalog, rlsPoliciesFromRows, type PolicyUse, type RlsPolicyRef } from "./ddl-policy.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -128,6 +129,14 @@ export type CheckInput = {
   retrieveMasks?: Record<string, Record<string, import("../retrieve/mask.ts").MaskPreset>>;
   /** execute_on_allow captures rollback inside the write transaction, not on the outer preflight. */
   skipRollbackCapture?: boolean;
+  /** Retrieve routes, tenant columns and other Guard predicates a managed schema change must not break. */
+  policyUses?: PolicyUse[];
+  /**
+   * PostgreSQL pg_policies already read for this check.
+   * Undefined means the fence reads them when a managed schema change needs the catalog.
+   * An array, including empty, skips that read.
+   */
+  rlsPolicies?: RlsPolicyRef[];
 };
 
 const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
@@ -725,6 +734,53 @@ function decideStructural(
   return decision(true, "allowed", "This statement matches an active permission.", { operation, table, rulesChecked: rules.filter((rule) => rule.operation === operation).length });
 }
 
+const PG_POLICIES_SQL = "select schemaname, tablename, policyname, qual, with_check from pg_catalog.pg_policies where schemaname = $1 and tablename = $2";
+
+/**
+ * Managed schema changes are fenced here and still not executed.
+ * Check-only structural allows (no execute_on_allow) keep the previous verdict.
+ */
+async function fenceManagedDdl(
+  input: CheckInput,
+  analysis: Structural,
+  regular: Decision,
+  matching: StoredRule[],
+): Promise<Decision | null> {
+  if (!matching.some((rule) => rule.executeOnAllow)) return null;
+  if (!regular.allowed && !regular.needsApproval) return null;
+  const deny = (code: string, reason: string): Decision => decision(false, code, reason, {
+    operation: analysis.operation,
+    table: regular.table,
+    violations: [statementViolation(code, reason)],
+  });
+  let rls = input.rlsPolicies;
+  if (rls === undefined && input.dialect === "postgres" && managedDdlNeedsRlsCatalog(input.sql, analysis)) {
+    try {
+      rls = await input.open(async (session) => {
+        if (!session.planRead) throw new Error("pg_policies");
+        if (analysis.targets.length === 0) throw new Error("pg_policies");
+        const rows: Record<string, unknown>[] = [];
+        for (const target of analysis.targets) {
+          const schema = target.schema ?? input.sessionSchema;
+          rows.push(...await session.planRead(PG_POLICIES_SQL, [schema, target.name]));
+        }
+        return rlsPoliciesFromRows(rows);
+      });
+    } catch {
+      return deny("ddl_policy_unverified", "Guard could not read pg_policies, so this schema change is denied.");
+    }
+  }
+  const hit = evaluateManagedDdl({
+    sql: input.sql,
+    analysis,
+    defaultSchema: input.sessionSchema,
+    uses: input.policyUses ?? [],
+    rls: rls ?? [],
+    selfGuardIds: matching.filter((rule) => rule.executeOnAllow).map((rule) => rule.guardId),
+  });
+  return hit ? deny(hit.code, hit.reason) : null;
+}
+
 export async function check(input: CheckInput): Promise<Decision> {
   const shared = input.decisionId ?? input.rollback?.decisionId ?? null;
   const key = shared ?? `check:${randomUUID()}`;
@@ -789,6 +845,8 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       (rule.rule.applies_to.includes("*") || (analysis.scope === "table" && analysis.targets.some((target) =>
         watches(rule, analysis.operation, { ...target, schema: target.schema ?? input.sessionSchema }))))
     );
+    const fenced = await fenceManagedDdl(input, analysis, regular, matching);
+    if (fenced) return fenced;
     return await attachRollback(input, regular, matching, analysis);
   }
 

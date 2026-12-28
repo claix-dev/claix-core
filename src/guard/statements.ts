@@ -32,6 +32,19 @@ export function isStructural(operation: string): operation is StructuralOperatio
   return (STRUCTURAL_OPERATIONS as readonly string[]).includes(operation);
 }
 
+/** Schema changes a managed guard may name. `rename` is an `alter` action, not its own operation. */
+export const MANAGED_DDL_OPERATIONS = ["create", "alter", "drop", "truncate"] as const;
+export type ManagedDdlOperation = (typeof MANAGED_DDL_OPERATIONS)[number];
+
+export function isManagedDdl(operation: string): operation is ManagedDdlOperation {
+  return (MANAGED_DDL_OPERATIONS as readonly string[]).includes(operation);
+}
+
+/** Stored when a schema guard omits `lock_timeout_ms`. Applied to the engine in a later step. */
+export const DEFAULT_DDL_LOCK_TIMEOUT_MS = 3000;
+export const MIN_DDL_LOCK_TIMEOUT_MS = 100;
+export const MAX_DDL_LOCK_TIMEOUT_MS = 60_000;
+
 export const ACTIONS: Record<StructuralOperation, { standard: readonly string[]; explicit: readonly string[] }> = {
   truncate: { standard: ["truncate"], explicit: ["cascade"] },
   alter: {

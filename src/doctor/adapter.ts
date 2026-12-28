@@ -4,7 +4,7 @@ import { accessSync, constants } from "node:fs";
 import path from "node:path";
 import type { Target } from "../db/target.ts";
 import { withMysql, withPostgres, withSqliteReader, withSqlServer } from "../db/target.ts";
-import { runDoctor } from "./engine.ts";
+import { readServerFacts, runDoctor } from "./engine.ts";
 import type { DoctorInput, DoctorPolicies, DoctorQuery, DoctorReport, SqliteFileCheck } from "./types.ts";
 
 const STATEMENT_TIMEOUT_MS = 5_000;
@@ -59,15 +59,31 @@ export function sqliteFileCheckFor(rawPath: string): SqliteFileCheck {
 export async function runDoctorOnTarget(
   target: Target,
   policies: DoctorPolicies,
-  options: { strict?: boolean; rlsBridge?: { localRole: string | null } | null } = {},
+  options: { strict?: boolean; rlsBridge?: { localRole: string | null } | null; ddlTarget?: Target | null } = {},
 ): Promise<DoctorReport> {
   const settings = target.settings;
+  let ddlRole: DoctorInput["ddlRole"];
+  if (options.ddlTarget) {
+    const ddl = options.ddlTarget;
+    const facts = await withDoctorQuery(ddl, (query) => readServerFacts({
+      dialect: ddl.settings.engine,
+      query,
+      defaultSchema: ddl.settings.schema,
+    }));
+    ddlRole = {
+      ddl: facts.ddl,
+      database: facts.connection.database,
+      superuser: facts.superuser,
+      bypassRls: facts.bypassRls,
+    };
+  }
   const input: Omit<DoctorInput, "query"> = {
     dialect: settings.engine,
     policies,
     defaultSchema: settings.schema,
     strict: options.strict,
     rlsBridge: options.rlsBridge ?? null,
+    ddlRole,
     ...(settings.engine === "sqlite" ? { sqliteFileCheck: sqliteFileCheckFor(settings.path) } : {}),
   };
   return withDoctorQuery(target, (query) => runDoctor({ ...input, query }));

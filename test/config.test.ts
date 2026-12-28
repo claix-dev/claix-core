@@ -77,16 +77,15 @@ test("disabled guards may be empty, disabled rules are skipped", () => {
   assert.deepEqual(config.guards.find((guard) => guard.name === "partial")?.rules.map((rule) => rule.id), ["partial#1"]);
 });
 
-test("execute_on_allow is rejected on structural guards", () => {
+test("execute_on_allow is rejected on privilege guards", () => {
   const denied = configWith({
-    "guards/orders-drop.yaml": `
-operation: drop
+    "guards/orders-grant.yaml": `
+operation: grant_revoke
 execute_on_allow: true
 rules:
-  - title: Drop orders
+  - title: Grant orders
     applies_to: orders
-    allow_when: { op: lit, type: boolean, value: true }
-    deny_message: no
+    actions: [grant]
 `,
   });
   assert.match(issuesOf(denied).join("\n"), /execute_on_allow_unsupported_operation/);

@@ -746,6 +746,11 @@ export function maskSecrets(text: string): string {
     .replace(/(password|pwd|passwd)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s;,]+)/gi, "$1=***");
 }
 
+/** Same URL and password masking as maskSecrets, plus the configured database passwords. */
+export function redactConfiguredSecrets(text: string, secrets: readonly string[]): string {
+  return secrets.reduce((acc, secret) => (secret.length >= 4 ? acc.split(secret).join("***") : acc), maskSecrets(text));
+}
+
 /**
  * Database error split in two: `code` + `message` are safe for API callers;
  * `detail` (the raw, secret-masked driver text) is for server logs only. Raw

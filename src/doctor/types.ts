@@ -61,6 +61,16 @@ export type DoctorInput = {
   strict?: boolean;
   /** When set, doctor checks the connection role cannot bypass RLS. */
   rlsBridge?: { localRole: string | null } | null;
+  /**
+   * Second connection, present only when CLAIX_DDL_DSN is set.
+   * Undefined means one DSN: the primary connection is the DDL principal.
+   */
+  ddlRole?: {
+    ddl: string | null;
+    database: string;
+    superuser: string | null;
+    bypassRls: boolean;
+  } | null;
 };
 
 export type DoctorSeverity = "error" | "warn" | "info";
