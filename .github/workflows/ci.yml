@@ -143,10 +143,10 @@ jobs:
           mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"claix_retrieve_ask","arguments":{"agent":"shop","route":"order-status","variables":{"order_id":3}}}}' | tee /dev/stderr | grep -q 'Initech Labs'
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | docker compose exec -T claix node /app/dist/cli.js mcp | grep -q '"claix_retrieve_ask"'
           ADMIN=quickstart-admin-key-change-me
-          # H1: the agent key cannot author guards, approve or apply; the operator key can reach them.
+          # Runtime key cannot author or approve. Admin key can author and may also call runtime routes.
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/guards/author -H "x-api-key: $KEY" -H 'content-type: application/json' -d '{"operation":"insert","prompt":"orders up to 10"}')" = 403
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/guards/author -H "x-api-key: $ADMIN" -H 'content-type: application/json' -d '{"operation":"insert","prompt":"orders up to 10"}')" = 400
-          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/check-sql -H "x-api-key: $ADMIN" -H 'content-type: application/json' -d '{"sql":"select 1"}')" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8787/check-sql -H "x-api-key: $ADMIN" -H 'content-type: application/json' -d '{"sql":"select 1"}')" = 200
           # C1: needs_approval waits for a person. The agent cannot approve or redeem it by itself.
           SQL="update orders set status = 'cancelled' where id = 2"
           ID=$(check "$SQL" | sed -E 's/.*"decision_id":"([^"]+)".*/\1/')
