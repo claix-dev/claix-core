@@ -4,12 +4,15 @@ import type { Analysis, Dialect, LiveTable } from "../types.ts";
 import { Denied } from "../types.ts";
 import { capturePg } from "./capture.ts";
 import { captureStructuralRollback } from "./ddl.ts";
+import { synthesizeDdlInverse } from "../ddl/inverse.ts";
+import type { CatalogEngine } from "../ddl/catalog-witness.ts";
+import type { CatalogQuery } from "../ddl/catalog-read.ts";
 import { emitRollbackSql, ident } from "./emit-sql.ts";
 import { captureMysql, emitMysqlRollbackSql } from "./mysql.ts";
 import { captureSqlite, emitSqliteRollbackSql } from "./sqlite.ts";
 import { prepareSqlServerRollback } from "./sqlserver.ts";
 import { expiresAtFrom } from "./age.ts";
-import { failRollback, type RollbackArtifact, type RollbackPreparation } from "./types.ts";
+import { captureByteLimit, failRollback, type RollbackArtifact, type RollbackPreparation } from "./types.ts";
 import { probesFromMysql, probesFromPg, probesFromSqlite } from "./probes.ts";
 import { analyzePg } from "../pg.ts";
 import { readSideEffects, riskyFkAction, triggerEventsOf } from "../side-effects.ts";
@@ -37,6 +40,13 @@ export type PrepareRollbackInput = {
   casColumns?: string[];
   ignoreColumns?: string[];
   maxCaptureBytes?: number;
+  /** Managed DDL: catalog session on resolveDdlTarget(), without RLS role switching. */
+  catalog?: {
+    engine: CatalogEngine;
+    principalId: string | null;
+    defaultSchema: string;
+    open: <T>(work: (query: CatalogQuery) => Promise<T>) => Promise<T>;
+  };
 };
 
 function rollbackDenied(error: unknown): never {
@@ -59,13 +69,40 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
     let artifact: RollbackArtifact;
     if (input.analysis.kind === "structural") {
       const structural: Structural = input.analysis;
-      if (input.dialect !== "postgres" || input.params.length !== 0) {
+      if (input.catalog) {
+        if (input.params.length !== 0) {
+          failRollback("rollback_unsupported_ddl", "A managed DDL inverse requires a parameter-free statement.");
+        }
+        artifact = await input.catalog.open(async (query) => {
+          const inverse = await synthesizeDdlInverse({
+            engine: input.catalog!.engine,
+            query,
+            sql: input.sql,
+            analysis: structural,
+            defaultSchema: input.catalog!.defaultSchema,
+            principalId: input.catalog!.principalId,
+            maxCaptureBytes: captureByteLimit(input.maxCaptureBytes),
+            allowLossy: input.allowLossy === true,
+          });
+          return {
+            sql: inverse.sql,
+            scope: "schema" as const,
+            rowCount: inverse.rowCount,
+            rollbackFidelity: inverse.rollbackFidelity,
+            preCatalogWitness: inverse.preCatalogWitness,
+            postCatalogWitness: null,
+            nonTransactionalDdl: inverse.nonTransactionalDdl,
+            catalogProbes: inverse.catalogProbes,
+            affectedObjects: inverse.affectedObjects,
+            relaxedNotNullForLossyRestore: inverse.relaxedNotNullForLossyRestore,
+          };
+        });
+      } else if (input.dialect !== "postgres" || input.params.length !== 0) {
         failRollback(
           "rollback_unsupported_ddl",
           "A safe structural inverse is only available for parameter-free PostgreSQL statements.",
         );
-      }
-      artifact = await input.open(async (opened) => {
+      } else artifact = await input.open(async (opened) => {
         const inverse = await captureStructuralRollback(opened, structural, input.sql, context);
         const target = structural.targets[0];
         if (structural.operation !== "truncate" || structural.targets.length !== 1 || !target?.schema) {

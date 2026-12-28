@@ -33,6 +33,14 @@ export type RollbackShowOk = {
   applied_at: string | null;
   sql_available: boolean;
   sql: string | null;
+  scope: string;
+  rollback_fidelity: "full" | "schema_only" | null;
+  pre_catalog_witness: string | null;
+  post_catalog_witness: string | null;
+  non_transactional_ddl: boolean;
+  catalog_probes: unknown;
+  affected_objects: unknown;
+  relaxed_not_null_for_lossy_restore: boolean;
 };
 
 export type RollbackVerifyOk = {
@@ -55,6 +63,15 @@ export type RollbackInspectFail = {
   code: string;
   message: string;
 };
+
+function parseJson(raw: string | null): unknown {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
 
 export function rollbackPublicStatus(record: RollbackRecord): RollbackPublicStatus {
   if (record.appliedAt) return "applied";
@@ -123,6 +140,14 @@ export async function showRollback(ctx: CoreContext, rawId: string): Promise<Rol
     applied_at: record.appliedAt,
     sql_available: sql !== null,
     sql,
+    scope: record.scope,
+    rollback_fidelity: record.rollbackFidelity,
+    pre_catalog_witness: record.preCatalogWitness,
+    post_catalog_witness: record.postCatalogWitness,
+    non_transactional_ddl: record.nonTransactionalDdl,
+    catalog_probes: parseJson(record.catalogProbesJson),
+    affected_objects: parseJson(record.affectedObjectsJson),
+    relaxed_not_null_for_lossy_restore: record.relaxedNotNullForLossyRestore,
   };
 }
 

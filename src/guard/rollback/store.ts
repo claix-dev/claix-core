@@ -87,6 +87,13 @@ export type RollbackRecord = {
   taskId: string | null;
   taskSeq: number | null;
   targetKey: string | null;
+  rollbackFidelity: "full" | "schema_only" | null;
+  preCatalogWitness: string | null;
+  postCatalogWitness: string | null;
+  nonTransactionalDdl: boolean;
+  catalogProbesJson: string | null;
+  affectedObjectsJson: string | null;
+  relaxedNotNullForLossyRestore: boolean;
   /** True only after Core executed the write itself and re-verified the pre-image under lock. */
   preimageVerified: boolean;
   /** "missing" for rows written before the index carried a MAC. */
@@ -144,7 +151,14 @@ create table if not exists rollbacks (
   tenant_id text,
   task_id text,
   task_seq integer,
-  target_key text
+  target_key text,
+  rollback_fidelity text,
+  pre_catalog_witness text,
+  post_catalog_witness text,
+  non_transactional_ddl text,
+  catalog_probes_json text,
+  affected_objects_json text,
+  relaxed_not_null text
 );
 create index if not exists rollbacks_created_at on rollbacks (created_at);
 create index if not exists rollbacks_table on rollbacks (table_name);
@@ -269,11 +283,12 @@ const MAC_FIELDS = [
 const MAC_FIELDS_V2 = [...MAC_FIELDS, "invariants_json", "tenant_id"] as const;
 const MAC_FIELDS_V3 = [...MAC_FIELDS_V2, "task_id", "task_seq", "target_key"] as const;
 const MAC_FIELDS_V4 = [...MAC_FIELDS_V3, "principal_id", "agent_id", "claims_json"] as const;
+const MAC_FIELDS_V5 = [...MAC_FIELDS_V4, "rollback_fidelity", "pre_catalog_witness", "post_catalog_witness", "non_transactional_ddl", "catalog_probes_json", "affected_objects_json", "relaxed_not_null"] as const;
 
-function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 | 3 | 4 = 1): string {
-  const names = version === 4 ? MAC_FIELDS_V4 : version === 3 ? MAC_FIELDS_V3 : version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
+function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 | 3 | 4 | 5 = 1): string {
+  const names = version === 5 ? MAC_FIELDS_V5 : version === 4 ? MAC_FIELDS_V4 : version === 3 ? MAC_FIELDS_V3 : version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
   const fields = names.map((name) => raw[name] == null ? null : String(raw[name]));
-  const label = version === 4 ? "claix-rollback-v4" : version === 3 ? "claix-rollback-v3" : version === 2 ? "claix-rollback-v2" : "claix-rollback-v1";
+  const label = version === 5 ? "claix-rollback-v5" : version === 4 ? "claix-rollback-v4" : version === 3 ? "claix-rollback-v3" : version === 2 ? "claix-rollback-v2" : "claix-rollback-v1";
   return createHmac("sha256", key).update(JSON.stringify([label, ...fields])).digest("hex");
 }
 
@@ -294,7 +309,7 @@ function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
 function ensureApplyColumns(db: DatabaseSync) {
   const names = new Set(tableColumns(db).map((column) => column.name));
   if (names.size === 0) return;
-  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key", "principal_id", "agent_id", "claims_json"]) {
+  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key", "principal_id", "agent_id", "claims_json", "rollback_fidelity", "pre_catalog_witness", "post_catalog_witness", "non_transactional_ddl", "catalog_probes_json", "affected_objects_json", "relaxed_not_null"]) {
     if (!names.has(name)) db.exec(`alter table rollbacks add column ${name} text`);
   }
   if (!names.has("task_seq")) db.exec("alter table rollbacks add column task_seq integer");
@@ -533,10 +548,15 @@ function parseInvariants(raw: unknown): import("./invariants.ts").RollbackInvari
 function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
   const decisionId = String(raw.decision_id);
   const mac = typeof raw.mac === "string" ? raw.mac : null;
-  const macRawRow = { ...raw, claims_json: raw.claims_json == null || raw.claims_json === "" ? "{}" : raw.claims_json };
+  const macRawRow = {
+    ...raw,
+    claims_json: raw.claims_json == null || raw.claims_json === "" ? "{}" : raw.claims_json,
+    non_transactional_ddl: raw.non_transactional_ddl == null || raw.non_transactional_ddl === "" ? "0" : raw.non_transactional_ddl,
+    relaxed_not_null: raw.relaxed_not_null == null || raw.relaxed_not_null === "" ? "0" : raw.relaxed_not_null,
+  };
   const integrity = mac === null
     ? "missing"
-    : sameHex(mac, macOf(key, macRawRow, 4)) || sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
+    : sameHex(mac, macOf(key, macRawRow, 5)) || sameHex(mac, macOf(key, macRawRow, 4)) || sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
       ? "ok"
       : "invalid";
   const verified = typeof raw.preimage_verified === "string" &&
@@ -570,6 +590,13 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
     taskId: raw.task_id == null ? null : String(raw.task_id),
     taskSeq: raw.task_seq == null ? null : Number(raw.task_seq),
     targetKey: raw.target_key == null ? null : String(raw.target_key),
+    rollbackFidelity: raw.rollback_fidelity === "schema_only" || raw.rollback_fidelity === "full" ? raw.rollback_fidelity : null,
+    preCatalogWitness: raw.pre_catalog_witness == null ? null : String(raw.pre_catalog_witness),
+    postCatalogWitness: raw.post_catalog_witness == null ? null : String(raw.post_catalog_witness),
+    nonTransactionalDdl: raw.non_transactional_ddl === "1" || raw.non_transactional_ddl === "true",
+    catalogProbesJson: raw.catalog_probes_json == null ? null : String(raw.catalog_probes_json),
+    affectedObjectsJson: raw.affected_objects_json == null ? null : String(raw.affected_objects_json),
+    relaxedNotNullForLossyRestore: raw.relaxed_not_null === "1" || raw.relaxed_not_null === "true",
     preimageVerified: verified,
     integrity,
   };
@@ -656,6 +683,13 @@ export async function saveRollback(input: {
     taskId: null,
     taskSeq: null,
     targetKey: null,
+    rollbackFidelity: input.artifact.rollbackFidelity ?? null,
+    preCatalogWitness: input.artifact.preCatalogWitness ?? null,
+    postCatalogWitness: input.artifact.postCatalogWitness ?? null,
+    nonTransactionalDdl: input.artifact.nonTransactionalDdl === true,
+    catalogProbesJson: input.artifact.catalogProbes ? JSON.stringify(input.artifact.catalogProbes) : null,
+    affectedObjectsJson: input.artifact.affectedObjects ? JSON.stringify(input.artifact.affectedObjects) : null,
+    relaxedNotNullForLossyRestore: input.artifact.relaxedNotNullForLossyRestore === true,
     preimageVerified: false,
     integrity: "ok",
   };
@@ -688,7 +722,14 @@ export async function saveRollback(input: {
     principal_id: record.principal,
     agent_id: record.agent,
     claims_json: JSON.stringify(record.claims ?? {}),
-  }, 4);
+    rollback_fidelity: record.rollbackFidelity,
+    pre_catalog_witness: record.preCatalogWitness,
+    post_catalog_witness: record.postCatalogWitness,
+    non_transactional_ddl: record.nonTransactionalDdl ? "1" : "0",
+    catalog_probes_json: record.catalogProbesJson,
+    affected_objects_json: record.affectedObjectsJson,
+    relaxed_not_null: record.relaxedNotNullForLossyRestore ? "1" : "0",
+  }, 5);
 
   try {
     const db = openIndex(root);
@@ -753,7 +794,8 @@ export async function saveRollback(input: {
       record.taskSeq,
       record.targetKey,
     );
-    db.prepare("update rollbacks set principal_id = ?, agent_id = ?, claims_json = ? where decision_id = ?").run(record.principal, record.agent, JSON.stringify(record.claims ?? {}), record.decisionId);
+    db.prepare("update rollbacks set principal_id = ?, agent_id = ?, claims_json = ?, rollback_fidelity = ?, pre_catalog_witness = ?, post_catalog_witness = ?, non_transactional_ddl = ?, catalog_probes_json = ?, affected_objects_json = ?, relaxed_not_null = ? where decision_id = ?")
+      .run(record.principal, record.agent, JSON.stringify(record.claims ?? {}), record.rollbackFidelity, record.preCatalogWitness, record.postCatalogWitness, record.nonTransactionalDdl ? "1" : "0", record.catalogProbesJson, record.affectedObjectsJson, record.relaxedNotNullForLossyRestore ? "1" : "0", record.decisionId);
   } catch (error) {
     try {
       unlinkSync(absolute);
@@ -863,7 +905,22 @@ export function markRollbackApplied(root: string, decisionId: string, appliedAt:
  * after it locked the rows and re-verified the pre-image. It is what makes a
  * rollback applicable automatically.
  */
-export function markRollbackExecution(root: string, decisionId: string, status: "executed" | "not_applied") {
+export function sealCatalogWitness(root: string, decisionId: string, postCatalogWitness: string) {
+  if (!existsSync(path.join(root, "index.sqlite"))) return;
+  const key = indexKey(root);
+  const db = openIndex(root);
+  const raw = db.prepare("select * from rollbacks where decision_id = ?").get(decisionId) as Record<string, unknown> | undefined;
+  if (!raw) return;
+  const record = rowOf(raw, key);
+  if (record.integrity !== "ok") return;
+  record.postCatalogWitness = postCatalogWitness;
+  const probesJson = record.probes ? JSON.stringify(record.probes) : (raw.probes_json == null ? null : String(raw.probes_json));
+  const invariantsJson = record.invariants ? JSON.stringify(record.invariants) : (raw.invariants_json == null ? null : String(raw.invariants_json));
+  db.prepare("update rollbacks set post_catalog_witness = ?, mac = ? where decision_id = ?")
+    .run(postCatalogWitness, macOf(key, macRaw(record, probesJson, invariantsJson), 5), decisionId);
+}
+
+export function markRollbackExecution(root: string, decisionId: string, status: "executed" | "not_applied" | "pending") {
   if (!existsSync(path.join(root, "index.sqlite"))) return;
   const key = indexKey(root);
   const db = openIndex(root);
@@ -1022,6 +1079,13 @@ function macRaw(record: RollbackRecord, probesJson: string | null, invariantsJso
     principal_id: record.principal,
     agent_id: record.agent,
     claims_json: JSON.stringify(record.claims ?? {}),
+    rollback_fidelity: record.rollbackFidelity,
+    pre_catalog_witness: record.preCatalogWitness,
+    post_catalog_witness: record.postCatalogWitness,
+    non_transactional_ddl: record.nonTransactionalDdl ? "1" : "0",
+    catalog_probes_json: record.catalogProbesJson,
+    affected_objects_json: record.affectedObjectsJson,
+    relaxed_not_null: record.relaxedNotNullForLossyRestore ? "1" : "0",
   };
 }
 
@@ -1127,7 +1191,7 @@ export function recordTaskWrite(root: string, input: {
         const probesJson = record.probes ? JSON.stringify(record.probes) : (raw.probes_json == null ? null : String(raw.probes_json));
         const invariantsJson = record.invariants ? JSON.stringify(record.invariants) : (raw.invariants_json == null ? null : String(raw.invariants_json));
         db.prepare("update rollbacks set task_id = ?, task_seq = ?, target_key = ?, mac = ? where decision_id = ?")
-          .run(input.taskId, taskSeq, input.targetKey, macOf(key, macRaw(record, probesJson, invariantsJson), 4), input.decisionId);
+          .run(input.taskId, taskSeq, input.targetKey, macOf(key, macRaw(record, probesJson, invariantsJson), 5), input.decisionId);
       }
     }
     db.exec("commit");

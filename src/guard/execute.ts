@@ -1,7 +1,7 @@
 // Optional write after an allow verdict. Preflight stays READ ONLY; this module
 // opens a dedicated write transaction, re-runs the Guard decision inside it (rows
 // locked), and only then runs the exact approved SQL.
-import { isDml } from "./statements.ts";
+import { isDml, isManagedDdl } from "./statements.ts";
 import { captureRollbackIfNeeded, check, type CheckInput, type Decision, type StoredRule } from "./check.ts";
 import { analyzeMysql, countPlaceholders } from "./mysql.ts";
 import { analyzePg } from "./pg.ts";
@@ -110,7 +110,15 @@ export function executeOnAllowFor(
   operation: string,
   table: string | null,
 ): boolean {
-  // Schema guards may set execute_on_allow. This writer still runs DML only.
+  if (isManagedDdl(operation)) {
+    const norm = (value: string) => (dialect === "postgres" ? value : value.toLowerCase());
+    return rules.some((rule) => {
+      if (!rule.executeOnAllow || rule.operation !== operation) return false;
+      if (rule.rule.applies_to.includes("*")) return true;
+      if (!table) return false;
+      return rule.rule.applies_to.some((name) => norm(name) === norm(table) || norm(name.split(".").pop() ?? name) === norm(table.split(".").pop() ?? table));
+    });
+  }
   if (!isDml(operation) || !table) return false;
   const norm = (value: string) => (dialect === "postgres" ? value : value.toLowerCase());
   return rules.some((rule) => {

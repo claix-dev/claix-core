@@ -390,6 +390,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
         allowLossy: rollbackEnabled && (parsed.data.allow_lossy === true || allowLossyRollback) ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
+        lockTimeoutMs: schemaGuard ? lockTimeoutMs : undefined,
         allowSecurityPolicyMutation: allowSecurityPolicyMutation || undefined,
         stateWitness: parsed.data.state_witness ?? "scoped",
         planGuard,

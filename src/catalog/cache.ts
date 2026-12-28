@@ -105,6 +105,14 @@ export function invalidateCatalogTable(identity: string, dialect: string, schema
   entries.delete(tableKey(identity, dialect, schema, table));
 }
 
+/** Drop every cached table for one target identity after a managed DDL commit. */
+export function invalidateCatalogTarget(target: Target) {
+  const identity = catalogIdentity(target);
+  for (const key of [...entries.keys()]) {
+    if (key.startsWith(`${identity}\0`)) entries.delete(key);
+  }
+}
+
 export function isStaleCatalogError(error: unknown): boolean {
   const code = typeof error === "object" && error && "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
   const message = error instanceof Error ? error.message : String(error ?? "");

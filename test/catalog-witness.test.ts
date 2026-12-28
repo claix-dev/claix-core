@@ -319,6 +319,48 @@ test("live catalog identity mismatch is ddl_target_mismatch when host or port di
   assert.equal(decision.code, "ddl_target_mismatch");
 });
 
+test("shared catalog identity is cached per Context pair after the first live check", async () => {
+  const identity = [{ db: "app", db_oid: "42", schemas: "public,pg_catalog" }];
+  const cache = new Map<string, string>();
+  let primaryReads = 0;
+  const catalog = {
+    engine: "postgres" as const,
+    principalId: "user-a",
+    primaryDatabase: "app",
+    database: "app",
+    requireSharedCatalog: true,
+    identityCache: cache,
+    identityCacheKey: "pair",
+    openPrimary: async <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => {
+      primaryReads += 1;
+      return work(async () => identity);
+    },
+    open: async <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => work(async (query) => {
+      if (/pg_database/i.test(query)) return identity;
+      if (/current_database/i.test(query)) return [{ name: "app" }];
+      return [];
+    }),
+  };
+  const input = {
+    dialect: "postgres" as const,
+    sql: "CREATE TABLE notes (id int)",
+    params: [] as unknown[],
+    rules: [permit("create", ["table"], ["*"])],
+    unmatched: "deny" as const,
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open: async () => {
+      throw new Error("primary DML session stays closed");
+    },
+    catalog,
+  };
+  await check(input);
+  await check(input);
+  assert.equal(primaryReads, 1);
+  assert.equal(cache.get("pair")?.startsWith("app|42|"), true);
+});
+
 test("shared catalog identity allows pooler and direct endpoints of the same database", async () => {
   const identity = [{ db: "app", db_oid: "42", schemas: "public,pg_catalog" }];
   const decision = await check({

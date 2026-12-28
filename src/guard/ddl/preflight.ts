@@ -25,6 +25,8 @@ export type CatalogSession = {
   /** Active MySQL/MariaDB database when session schema is empty. */
   database?: string;
   requireSharedCatalog?: boolean;
+  identityCache?: Map<string, string>;
+  identityCacheKey?: string;
   openPrimary?: <T>(work: (query: CatalogQuery) => Promise<T>) => Promise<T>;
   open: <T>(work: (query: CatalogQuery) => Promise<T>) => Promise<T>;
 };
@@ -263,10 +265,15 @@ export async function attachCatalogWitness<T extends DecisionLike>(
       }
       if (catalog.requireSharedCatalog) {
         if (!catalog.openPrimary) return deny(regular, DDL_TARGET_MISMATCH, "ddl_dsn and the primary DSN point at different databases.");
-        const ddlIdentity = await readCatalogIdentity(catalog.engine, query);
-        const primaryIdentity = await catalog.openPrimary((primaryQuery) => readCatalogIdentity(catalog.engine, primaryQuery));
-        if (!ddlIdentity || !primaryIdentity || ddlIdentity !== primaryIdentity) {
-          return deny(regular, DDL_TARGET_MISMATCH, "ddl_dsn and the primary DSN point at different databases.");
+        const cacheKey = catalog.identityCacheKey ?? "";
+        const cached = cacheKey ? catalog.identityCache?.get(cacheKey) : undefined;
+        if (!cached) {
+          const ddlIdentity = await readCatalogIdentity(catalog.engine, query);
+          const primaryIdentity = await catalog.openPrimary((primaryQuery) => readCatalogIdentity(catalog.engine, primaryQuery));
+          if (!ddlIdentity || !primaryIdentity || ddlIdentity !== primaryIdentity) {
+            return deny(regular, DDL_TARGET_MISMATCH, "ddl_dsn and the primary DSN point at different databases.");
+          }
+          if (cacheKey) catalog.identityCache?.set(cacheKey, ddlIdentity);
         }
       }
       const refs = implicatedObjects(input.sql, analysis, defaultSchema);

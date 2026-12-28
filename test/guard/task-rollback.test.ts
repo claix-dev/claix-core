@@ -304,6 +304,14 @@ rules:
     await app.close();
     await closeAllTargets();
     disablePersistentPools();
+    const cleanup = (await import("postgres")).default("postgres://shop_owner:shop_owner_dev@127.0.0.1:5432/shop", { max: 1, prepare: false, onnotice: () => {} });
+    try {
+      await cleanup`drop table if exists task_cold`;
+    } catch {
+      // The live shop database is optional for this suite.
+    } finally {
+      await cleanup.end({ timeout: 1 }).catch(() => {});
+    }
   }
 });
 

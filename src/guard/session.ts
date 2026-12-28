@@ -691,7 +691,7 @@ export function sqliteSession(db: SqliteReader, schema: string): Session {
 }
 
 /** Opens a read-only session on the configured database, runs the work inside it and always closes it. */
-export async function withGuardSession<T>(target: Target, work: (session: Session) => Promise<T>): Promise<T> {
+export async function withGuardSession<T>(target: Target, work: (session: Session) => Promise<T>, options: { skipRls?: boolean } = {}): Promise<T> {
   if (target.settings.engine === "sqlserver") {
     return await withSqlServer(target, SESSION_BUDGET_MS, async (conn) => {
       await conn.query(sessionSettingsFor("sqlserver").join("; "));
@@ -715,6 +715,7 @@ export async function withGuardSession<T>(target: Target, work: (session: Sessio
         "set local idle_in_transaction_session_timeout = 20000",
         ...sessionSettingsFor("postgres", { schema: target.settings.schema }),
       ],
+      skipRls: options.skipRls === true,
     }, (query) => work(wrapCatalogSession(pgSession(query), target)));
   }
   return await withMysql(target, {

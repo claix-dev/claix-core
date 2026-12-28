@@ -356,7 +356,8 @@ test("managed schema checks fence DDL and still do not execute it", async () => 
     [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: "status" }],
   );
   assert.equal(referenced.code, "ddl_breaks_active_security_policy");
-  assert.equal(executeOnAllowFor([permit("drop", ["table"], ["public.scratch_tmp"])], "postgres", "drop", "public.scratch_tmp"), false);
+  assert.equal(executeOnAllowFor([permit("drop", ["table"], ["public.scratch_tmp"])], "postgres", "drop", "public.scratch_tmp"), true);
+  assert.equal(executeOnAllowFor([{ ...permit("drop", ["table"], ["public.scratch_tmp"]), executeOnAllow: undefined }], "postgres", "drop", "public.scratch_tmp"), false);
   const checkOnly = await check({
     dialect: "postgres",
     sql: "ALTER TABLE orders DISABLE ROW LEVEL SECURITY",

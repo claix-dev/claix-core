@@ -42,8 +42,10 @@ export type StoredRule = {
   rollbackScope?: "strict" | "rows_only";
   /** Guard allow_lossy: accept a schema_lossy structural inverse. */
   allowLossy?: boolean;
-  /** When true, an allow verdict may execute the approved DML. */
+  /** When true, an allow verdict may execute the approved DML or managed DDL. */
   executeOnAllow?: boolean;
+  /** Metadata lock wait for managed DDL. Default 3000 ms. */
+  lockTimeoutMs?: number;
   /** Guard opted in to a schema change that weakens an active security policy. */
   allowSecurityPolicyMutation?: boolean;
   planGuard?: import("./plan/types.ts").PlanGuardConfig;
@@ -154,6 +156,8 @@ export type CheckInput = {
     database?: string;
     /** When host or port differ, compare a live catalog identity from the primary DSN too. */
     requireSharedCatalog?: boolean;
+    identityCache?: Map<string, string>;
+    identityCacheKey?: string;
     openPrimary?: <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => Promise<T>;
     open: <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => Promise<T>;
   };
@@ -202,7 +206,7 @@ async function attachRollback(
 ): Promise<Decision> {
   const limits = matching.flatMap((rule) => rule.rollbackMaxRows === undefined ? [] : [rule.rollbackMaxRows]);
   if (!result.allowed || !input.rollback || limits.length === 0) return result;
-  if (input.skipRollbackCapture) return result;
+  if (input.skipRollbackCapture && analysis.kind === "dml") return result;
   if (!input.rollback.defaults.enabled) return { ...result, rollback: { status: "plan_disabled" } };
   const maxRows = Math.min(input.rollback.defaults.maxRows, ...limits);
   const rollbackRules = matching.filter((rule) => rule.rollbackMaxRows !== undefined);
@@ -231,6 +235,14 @@ async function attachRollback(
       casColumns: table && analysis.kind === "dml" ? scopedWitnessColumns(matching, table, analysis, input.dialect, input.tenant ? tenantColumns(input.tenant, table.schema, table.name) : [], witnessModeOf(matching)) : undefined,
       ignoreColumns: input.rollback?.defaults.ignoreColumns,
       maxCaptureBytes: input.rollback.defaults.maxCaptureBytes,
+      catalog: analysis.kind === "structural" && input.catalog
+        ? {
+          engine: input.catalog.engine,
+          principalId: input.catalog.principalId,
+          defaultSchema: input.sessionSchema,
+          open: input.catalog.open,
+        }
+        : undefined,
     });
     return { ...result, rollback };
   } catch (error) {

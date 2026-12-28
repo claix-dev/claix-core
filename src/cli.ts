@@ -485,6 +485,9 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     const captured = !record.appliedAt && record.executionStatus !== "not_applied";
     const expired = captured && !!record.expiresAt && Date.now() > Date.parse(record.expiresAt);
     process.stdout.write(`expires_at: ${record.expiresAt ?? "null"}\nexpired: ${expired}\n`);
+    process.stdout.write(`scope: ${record.scope}\nrollback_fidelity: ${record.rollbackFidelity ?? "null"}\n`);
+    if (record.preCatalogWitness) process.stdout.write(`pre_catalog_witness: ${record.preCatalogWitness}\n`);
+    if (record.postCatalogWitness) process.stdout.write(`post_catalog_witness: ${record.postCatalogWitness}\n`);
     process.stdout.write(sql.endsWith("\n") ? sql : `${sql}\n`);
     return;
   }

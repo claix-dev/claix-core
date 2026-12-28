@@ -1,8 +1,8 @@
 // POST /check-sql: is this proposed statement (a write, DDL, grant or routine) allowed by the configured guards?
 // Deterministic. No model is called, even when USER_LLM_KEY is set. Preflight is
 // always READ ONLY. When a covering guard sets execute_on_allow, an allow verdict
-// then runs the approved DML in a separate write transaction. Schema DDL with
-// execute_on_allow is fenced during the check and is not executed.
+// then runs the approved DML in a separate write transaction. Managed DDL with
+// execute_on_allow runs on resolveDdlTarget() after the READ ONLY preflight.
 import { randomUUID } from "node:crypto";
 import { activeRules } from "../config/guards.ts";
 import type { CoreContext } from "../context.ts";
@@ -23,6 +23,11 @@ import { guardRevision, hashStatement, type ApprovalRecord } from "./approval.ts
 import { stampArtifact } from "./rollback/meta.ts";
 import { describeDbError, dialectOf, withGuardSession } from "./session.ts";
 import { executeApprovedWrite, executeOnAllowFor } from "./execute.ts";
+import { executeApprovedDdl } from "./execute-ddl.ts";
+import { isManagedDdl } from "./statements.ts";
+import { invalidateCatalogTarget } from "../catalog/cache.ts";
+import { sealCatalogWitness } from "./rollback/store.ts";
+import { captureByteLimit } from "./rollback/types.ts";
 import { markRollbackExecution, recordTaskWrite } from "./rollback/store.ts";
 import { parseTaskId, resolveGuardTenant, tenantColumns, type GuardTenantInput } from "./tenant.ts";
 import { collectPolicyUses, type PolicyUse } from "./ddl-policy.ts";
@@ -157,6 +162,10 @@ export type CheckResponse = {
   dry_run?: boolean;
   changes_preview?: import("./preview.ts").ChangesPreview;
   state_witness?: string | null;
+  post_state_witness?: string | null;
+  rollback_fidelity?: "full" | "schema_only";
+  rollback_id?: string;
+  task_id?: string | null;
   non_transactional_ddl?: boolean;
   warnings?: string[];
   preview_id?: string | null;
@@ -350,6 +359,10 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
           && ctx.ddlTarget.settings.engine !== "sqlite"
           && (target.settings.host !== ctx.ddlTarget.settings.host || target.settings.port !== ctx.ddlTarget.settings.port),
         ),
+        identityCache: ctx.ddlIdentityCache,
+        identityCacheKey: target && target.settings.engine !== "sqlite" && ctx.ddlTarget.settings.engine !== "sqlite"
+          ? `${target.settings.host}:${target.settings.port}/${target.settings.database}|${ctx.ddlTarget.settings.host}:${ctx.ddlTarget.settings.port}/${ctx.ddlTarget.settings.database}`
+          : "",
         openPrimary: target ? (work) => withGuardSession(target, async (session) => {
           if (!session.catalogRead) throw new Error("catalog");
           return work((sql, params = []) => session.catalogRead!(sql, params));
@@ -357,7 +370,7 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
         open: (work) => withGuardSession(ctx.ddlTarget!, async (session) => {
           if (!session.catalogRead) throw new Error("catalog");
           return work((sql, params = []) => session.catalogRead!(sql, params));
-        }),
+        }, { skipRls: true }),
       } : undefined,
     });
   } catch (error) {
@@ -444,7 +457,8 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
     }
   }
 
-  const executeAfterCheck = !dryRun && result.allowed && !!target && executeOnAllowFor(rules, dialect, result.operation, result.table);
+  const executeTarget = isManagedDdl(result.operation) ? (ctx.ddlTarget ?? target) : target;
+  const executeAfterCheck = !dryRun && result.allowed && !!executeTarget && executeOnAllowFor(rules, dialect, result.operation, result.table);
   if (result.allowed && !result.rollback && !dryRun && !executeAfterCheck) {
     try {
       result = await captureRollbackIfNeeded({
@@ -501,7 +515,7 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
       result = denyRollback(result, "preview_state_drift", `The previewed rows changed before this call (${detail}).`);
     }
   }
-  const willExecute = !dryRun && result.allowed && !!target && executeOnAllowFor(rules, dialect, result.operation, result.table);
+  const willExecute = !dryRun && result.allowed && !!executeTarget && executeOnAllowFor(rules, dialect, result.operation, result.table);
   let rollbackMeta: CheckResponse["rollback"];
   if (dryRun) {
     rollbackMeta = undefined;
@@ -607,7 +621,83 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
   let executed = false;
   let affectedRowCount: number | undefined;
   let actualRowCount: number | undefined;
-  if (willExecute && target) {
+  let postStateWitness: string | null = null;
+  let rollbackFidelity: "full" | "schema_only" | undefined;
+  if (willExecute && executeTarget && result && isManagedDdl(result.operation)) {
+    const decided = result;
+    const lockTimeoutMs = Math.min(...rules.filter((rule) => rule.operation === decided.operation && rule.lockTimeoutMs).map((rule) => rule.lockTimeoutMs as number), 3000);
+    const allowLossy = rules.filter((rule) => rule.operation === decided.operation).every((rule) => rule.allowLossy === true)
+      && rules.some((rule) => rule.operation === decided.operation && rule.allowLossy === true);
+    const rollbackOn = Boolean(decided.rollback?.status === "ready" || rules.some((rule) => rule.operation === decided.operation && rule.rollbackMaxRows !== undefined));
+    const outcome = await executeApprovedDdl(executeTarget, {
+      sql: request.sql,
+      dialect,
+      engine: executeTarget.settings.engine,
+      defaultSchema: executeTarget.settings.schema
+        ?? (dialect === "sqlserver" ? "dbo" : dialect === "sqlite" ? "main" : dialect === "mysql" ? "" : "public"),
+      principalId: identity.principalId,
+      expectedWitness: expectedWitness ?? result.stateWitness ?? null,
+      lockTimeoutMs: Number.isFinite(lockTimeoutMs) ? lockTimeoutMs : 3000,
+      rollback: rollbackOn && rollbackCfg.enabled,
+      allowLossy,
+      maxCaptureBytes: captureByteLimit(rollbackCfg.maxCaptureBytes),
+      persist: async (artifact, capturedAt) => {
+        const stamped = stampArtifact(artifact, {
+          statementHash,
+          expectedRowCount: artifact.rowCount,
+          pksHash: null,
+          tenant: tenant.tenantKey,
+          actor: call.actorId ?? null,
+          scope: artifact.scope,
+        });
+        const record = await saveRollback({
+          root: rollbackRoot,
+          decisionId,
+          capturedAt,
+          operation: decided.operation,
+          table: decided.table,
+          dialect,
+          artifact: stamped,
+          statementHash,
+          expectedRowCount: stamped.rowCount,
+          tenant: tenant.tenantKey,
+          tenantId: stamped.tenantId ?? null,
+          actor: call.actorId ?? null,
+          principal: identity.principalId,
+          agent: identity.agentId,
+          claims: identity.claims,
+        });
+        rollbackMeta = {
+          status: "ready",
+          id: record.id,
+          path: record.relativePath,
+          scope: record.scope,
+          rows: record.rowCount,
+          bytes: record.bytes,
+          stored: true,
+          pushed: false,
+        };
+        if (executeTarget.settings.engine === "mysql" || executeTarget.settings.engine === "mariadb") {
+          markRollbackExecution(rollbackRoot, decisionId, "pending");
+        }
+      },
+    });
+    if (outcome.ok) {
+      executed = true;
+      postStateWitness = outcome.postCatalogWitness;
+      rollbackFidelity = outcome.rollbackFidelity;
+      if (rollbackMeta?.stored) {
+        if (outcome.postCatalogWitness) sealCatalogWitness(rollbackRoot, decisionId, outcome.postCatalogWitness);
+        markRollbackExecution(rollbackRoot, decisionId, "executed");
+      }
+      invalidateCatalogTarget(executeTarget);
+      if (target && target !== executeTarget) invalidateCatalogTarget(target);
+    } else {
+      ctx.log.warn("guard.execute_failed", { decision_id: decisionId, code: outcome.code, detail: outcome.detail?.slice(0, 300) });
+      result = denyRollback(result, outcome.code, outcome.reason);
+      if (rollbackMeta?.stored && outcome.applied === false) markRollbackExecution(rollbackRoot, decisionId, "not_applied");
+    }
+  } else if (willExecute && target) {
     const writeTarget = target;
     const outcome = await executeApprovedWrite(writeTarget, {
       sql: request.sql,
@@ -837,6 +927,10 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
     ...(dryRun ? { dry_run: true } : {}),
     ...(result.changesPreview ? { changes_preview: result.changesPreview } : {}),
     ...(result.stateWitness ? { state_witness: result.stateWitness } : {}),
+    ...(postStateWitness ? { post_state_witness: postStateWitness } : {}),
+    ...(rollbackFidelity ? { rollback_fidelity: rollbackFidelity } : {}),
+    ...(rollbackMeta?.id ? { rollback_id: rollbackMeta.id } : {}),
+    ...(taskId ? { task_id: taskId } : {}),
     ...(result.nonTransactionalDdl ? { non_transactional_ddl: true } : {}),
     ...(result.warnings?.length ? { warnings: result.warnings } : {}),
     ...(dryRun && result.witness && result.stateWitness ? { preview_id: rememberPreview(statementHash, result.witness) } : {}),

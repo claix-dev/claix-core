@@ -942,13 +942,19 @@ export async function readCatalogIdentity(engine: CatalogEngine, query: CatalogQ
               (select oid::text from pg_catalog.pg_database where datname = current_database()) as db_oid,
               (select string_agg(nspname, ',' order by nspname) from pg_catalog.pg_namespace) as schemas`,
     ))[0] ?? {};
-    return `${text(row, "db")}|${text(row, "db_oid")}|${text(row, "schemas")}`;
+    let system = "";
+    try {
+      system = text((await query("select system_identifier::text as system_identifier from pg_catalog.pg_control_system()"))[0] ?? {}, "system_identifier");
+    } catch {
+      // Restricted roles may not execute pg_control_system(); oid + schemas still bind the pair.
+    }
+    return `${text(row, "db")}|${text(row, "db_oid")}|${system}|${text(row, "schemas")}`;
   }
   if (engine === "sqlite") return "main";
   if (engine === "sqlserver") {
     const row = (await query(
-      `select db_name() as db, convert(varchar(36), database_guid) as guid
-       from sys.database_recovery_status where database_id = db_id()`,
+      `select db_name() as db, convert(varchar(36), service_broker_guid) as guid
+       from sys.databases where database_id = db_id()`,
     ))[0] ?? {};
     return `${text(row, "db")}|${text(row, "guid")}`;
   }

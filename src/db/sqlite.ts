@@ -137,7 +137,7 @@ export function openSqliteWriteFile(filePath: string): SqliteWriteConnection {
       const useMode = paramsOrMode === "select" || paramsOrMode === "internal" ? paramsOrMode : mode;
       const text = sql.trim().replace(/;+\s*$/u, "");
       assertReadable(text, useMode);
-      if (useMode === "internal" && /^pragma\b/i.test(text) && !/^pragma\s+(table_info|foreign_key_list|index_list|index_info|table_xinfo)\s*\(/i.test(text)) {
+      if (useMode === "internal" && /^pragma\b/i.test(text) && !/^pragma\s+(table_info|foreign_key_list|index_list|index_info|index_xinfo|table_xinfo|busy_timeout|foreign_key_check)\b/i.test(text)) {
         throw withCode(new Error("write"), "SQLITE_WRITE");
       }
       try {

@@ -89,6 +89,8 @@ export type PgSessionOptions = {
   budgetMs: number;
   /** Statements run right after `set transaction read only`. */
   setup: string[];
+  /** DDL catalog and execute sessions skip the application RLS role. */
+  skipRls?: boolean;
 };
 
 const APP_NAME = /^[a-z0-9-]{1,63}$/;
@@ -119,7 +121,7 @@ async function pgReadWork<T>(
       `set local statement_timeout = ${Math.trunc(options.statementTimeoutMs)}`,
       `set local application_name = '${pgAppName(options.application)}'`,
       ...options.setup,
-      ...currentRlsSetupSql(),
+      ...(options.skipRls ? [] : currentRlsSetupSql()),
     ].join("; "));
     return await work((sql, params = []) => tx.unsafe(sql, params as never[]) as unknown as Promise<Record<string, unknown>[]>);
   }) as Promise<T>, options.budgetMs);
@@ -630,6 +632,16 @@ export function pgWriteSetup(target: Target, statementMs: number): string[] {
   ];
 }
 
+/** Transaction-scoped settings of a dedicated PostgreSQL DDL connection. No RLS role switch. */
+export function pgDdlWriteSetup(target: Target, statementMs: number, lockMs: number): string[] {
+  return [
+    `set local statement_timeout = ${statementMs}`,
+    `set local lock_timeout = ${Math.max(1, Math.trunc(lockMs))}`,
+    `set local idle_in_transaction_session_timeout = ${WRITE_IDLE_IN_TX_MS}`,
+    ...sessionSettingsFor("postgres", { schema: target.settings.schema, scope: "local" }),
+  ];
+}
+
 
 /**
  * One dedicated PostgreSQL connection, pinned with reserve() so every statement of
@@ -641,6 +653,7 @@ async function withPostgresDedicated<T>(
   application: string,
   statementMs: number,
   work: (run: (sql: string, params?: unknown[], simple?: boolean) => Promise<unknown>, gate: CommitGate) => Promise<T>,
+  setup?: string[],
 ): Promise<T> {
   if (target.settings.engine !== "postgres") fail("host_not_allowed");
   const address = await resolveAddress(target);
@@ -668,7 +681,7 @@ async function withPostgresDedicated<T>(
     })(), CONNECT_TIMEOUT_S * 1000 + 1_000);
     // SET LOCAL after BEGIN, in the same simple-protocol round trip. Session-level SET
     // before BEGIN is unsafe on PgBouncer / Supavisor transaction mode (port 6543).
-    const setupSql = pgWriteSetup(target, statementMs).join("; ");
+    const setupSql = (setup ?? pgWriteSetup(target, statementMs)).join("; ");
     let localReady = false;
     const run = async (sql: string, params: unknown[] = [], simple = false) => {
       noteCommit(gate, sql);
@@ -723,6 +736,21 @@ async function withPostgresDedicated<T>(
 export async function withPostgresWrite<T>(target: Target, work: (run: PgWrite) => Promise<T>): Promise<T> {
   return await withPostgresDedicated(target, "claix-guard-write", WRITE_STATEMENT_TIMEOUT_MS, (run) =>
     work(async (sql, params = []) => pgResult(await run(sql, params))));
+}
+
+/** Dedicated PostgreSQL DDL connection. Never applies SET LOCAL ROLE of rls_bridge. */
+export async function withPostgresDdlWrite<T>(
+  target: Target,
+  lockTimeoutMs: number,
+  work: (run: PgWrite) => Promise<T>,
+): Promise<T> {
+  return await withPostgresDedicated(
+    target,
+    "claix-guard-ddl",
+    WRITE_STATEMENT_TIMEOUT_MS,
+    (run) => work(async (sql, params = []) => pgResult(await run(sql, params))),
+    pgDdlWriteSetup(target, WRITE_STATEMENT_TIMEOUT_MS, lockTimeoutMs),
+  );
 }
 
 /** Dedicated simple-protocol connection for a stored multi-statement rollback script. */

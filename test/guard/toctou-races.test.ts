@@ -252,7 +252,20 @@ async function withHarness(work: (h: Harness) => Promise<void>) {
     await work(h);
   } finally {
     await h.close();
+    if (h.engine !== "sqlite") await dropLiveRaceTables(h.engine);
   }
+}
+
+async function dropLiveRaceTables(engineName: string) {
+  if (engineName === "postgres") {
+    await liveAdmin("drop table if exists race_refunds; drop table if exists race_orders;");
+    return;
+  }
+  if (engineName === "sqlserver") {
+    await liveAdmin("if object_id('dbo.race_refunds','U') is not null drop table dbo.race_refunds; if object_id('dbo.race_orders','U') is not null drop table dbo.race_orders;");
+    return;
+  }
+  await liveAdmin("drop table if exists race_refunds; drop table if exists race_orders;");
 }
 
 function amountOf(h: Harness, id: number): string {
@@ -655,7 +668,7 @@ test("T13 execute_on_allow without PK is denied", { skip: engine !== "sqlite" &&
   }
 });
 
-test("T14 DDL plus execute_on_allow loads and still does not execute", () => {
+test("T14 DDL plus execute_on_allow loads and can execute when the covering rule opts in", () => {
   const cfg = mkdtempSync(path.join(tmpdir(), "claix-t14-"));
   mkdirSync(path.join(cfg, "guards"), { recursive: true });
   writeFileSync(path.join(cfg, "guards", "bad.yaml"), `
@@ -670,7 +683,7 @@ rules:
 `);
   const config = loadConfig(cfg, "main");
   assert.equal(config.guards[0]?.executeOnAllow, true);
-  assert.equal(executeOnAllowFor(config.guards[0]!.rules, "sqlite", "drop", "main.race_orders"), false);
+  assert.equal(executeOnAllowFor(config.guards[0]!.rules, "sqlite", "drop", "main.race_orders"), true);
 });
 
 test("T15 check-only approval stays unexecuted; apply needs preimageVerified", { skip: engine !== "sqlite" && !live }, async () => {

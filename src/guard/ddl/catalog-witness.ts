@@ -187,9 +187,11 @@ export function implicatedObjects(
   };
 
   for (const target of analysis.targets) {
+    const triggerAction = analysis.actions.some((action) => action.includes("trigger"));
+    const procedureAction = analysis.actions.some((action) => action.includes("procedure"));
     const kind = analysis.operation === "routine"
-      ? (analysis.actions.includes("trigger") ? "trigger" : analysis.actions.includes("procedure") ? "procedure" : "function")
-      : analysis.operation === "rls_policy" ? "policy"
+      ? (triggerAction ? "table" : procedureAction ? "procedure" : analysis.targets.length ? "function" : "table")
+      : analysis.operation === "rls_policy" ? "table"
         : analysis.actions.includes("view") ? "view"
           : analysis.actions.includes("index") ? "index"
             : "table";

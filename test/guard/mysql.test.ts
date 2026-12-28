@@ -75,6 +75,7 @@ const accepted: [string, string][] = [
   ["ALTER TABLE orders ADD COLUMN note text", "structural:alter:add_column"],
   ["ALTER TABLE orders DROP COLUMN note", "structural:alter:drop_column"],
   ["ALTER TABLE orders MODIFY COLUMN amount INT", "structural:alter:alter_column_type"],
+  ["RENAME TABLE orders TO archived_orders", "structural:alter:rename"],
   ["GRANT ALL ON orders TO app", "structural:grant_revoke:grant+grant_all"],
   ["GRANT ALL ON shop.* TO 'x'@'%'", "denied:unsupported_sql"],
   ["CREATE USER boss", "structural:grant_revoke:create_user"],

@@ -15,12 +15,13 @@ Ambiguous SQL AST constructs, unsupported clauses, unresolved catalog metadata, 
 
 `Retrieve`, Guard preflight, `rollback verify`, `claix doctor`, `claix init --introspect`, and `claix test` (including `--database-url`) must execute inside `READ ONLY` sessions with short statement/lock timeouts (`<= 5s`) and clean connection release in `finally`.
 
-## Opt-in DML write boundary (`execute_on_allow`)
+## Opt-in write boundary (`execute_on_allow`)
 
 - Check-only (`executed: false`) remains the default.
-- Write execution applies strictly to single-statement DML (`INSERT`, `UPDATE`, `DELETE`). Reject DDL execution.
-- When `rollback: true`, capture and persist the rollback artifact *before* opening the write transaction.
-- Inside the write transaction, enforce `affected_row_count === expected_row_count` before `COMMIT`. Trigger immediate `ROLLBACK` on any mismatch or error, and mark any pre-captured rollback artifact as `not_applied`.
+- DML execution applies strictly to single-statement `INSERT`, `UPDATE`, `DELETE`.
+- Managed DDL execution (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `rls_policy`, `routine`, `grant_revoke`) runs only on `resolveDdlTarget()`, never under the application `rls_bridge` role, and only after a READ ONLY catalog preflight.
+- When `rollback: true`, capture and persist the rollback artifact *before* COMMIT of a transactional write. MySQL/MariaDB DDL uses a write-ahead pending artifact because those engines implicit-commit DDL.
+- Inside a DML write transaction, enforce `affected_row_count === expected_row_count` before `COMMIT`. Trigger immediate `ROLLBACK` on any mismatch or error, and mark any pre-captured rollback artifact as `not_applied`.
 
 ## Compare-and-swap (CAS) rollback integrity
 

@@ -24,6 +24,8 @@ export type CoreContext = {
   /** DDL connection: CLAIX_DDL_DSN when set, otherwise the primary target. Not opened at startup. */
   ddlTarget: Target | null;
   approvals: ApprovalStore;
+  /** Verified logical identity for a (dsn, ddl_dsn) pair. Avoids two extra catalog reads per DDL preflight. */
+  ddlIdentityCache: Map<string, string>;
   /** Closes the primary pool and the lazy DDL pool if either was opened. */
   close: () => Promise<void>;
 };
@@ -51,6 +53,7 @@ export function createContext(env: CoreEnv, config: CoreConfig, tracer: Tracer, 
     target: env.db ? { settings: env.db, policy: env.ssrf } : null,
     ddlTarget: resolveDdlTarget(env),
     approvals,
+    ddlIdentityCache: new Map(),
     close: () => closeAllTargets(),
   };
 }

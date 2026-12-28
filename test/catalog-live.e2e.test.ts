@@ -110,6 +110,29 @@ test("live sqlserver catalog defaults and inbound foreign keys", { skip: !enable
     const identity = await readCatalogIdentity("sqlserver", query);
     assert.match(identity, /^shop\|/i);
   });
+  const agent = {
+    settings: {
+      engine: "sqlserver" as const,
+      host: "127.0.0.1",
+      port: 1433,
+      database: "shop",
+      user: "claix_agent",
+      password: "claix_agent_dev",
+      ssl: "require" as const,
+      ca: null,
+      schema: "dbo",
+    },
+    policy,
+  };
+  await withSqlServer(agent, 15_000, async (conn) => {
+    const query = async (text: string, params: unknown[] = []) => {
+      const [rows] = await conn.query(sqlServerBound(text, params, "qmark"));
+      return rows as Record<string, unknown>[];
+    };
+    const identity = await readCatalogIdentity("sqlserver", query);
+    assert.match(identity, /^shop\|/i);
+    assert.equal(identity.split("|")[1]?.length > 0, true);
+  });
   mssqlAdmin(`
     IF OBJECT_ID(N'dbo.catalog_lines', N'U') IS NOT NULL DROP TABLE dbo.catalog_lines;
     IF OBJECT_ID(N'dbo.catalog_orders', N'U') IS NOT NULL DROP TABLE dbo.catalog_orders;

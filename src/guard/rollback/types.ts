@@ -5,6 +5,7 @@ export type RollbackCode =
   | "rollback_row_limit"
   | "rollback_ambiguous_dml"
   | "rollback_unsupported_ddl"
+  | "rollback_lossy_not_allowed"
   | "rollback_capture_failed"
   | "rollback_payload_too_large";
 
@@ -81,6 +82,13 @@ export type RollbackArtifact = {
   expiresAt?: string;
   invariants?: import("./invariants.ts").RollbackInvariant[];
   tenantId?: string | null;
+  rollbackFidelity?: "full" | "schema_only";
+  preCatalogWitness?: string | null;
+  postCatalogWitness?: string | null;
+  nonTransactionalDdl?: boolean;
+  catalogProbes?: import("../ddl/inverse.ts").CatalogProbe[];
+  affectedObjects?: { schema: string; name: string; kind: string }[];
+  relaxedNotNullForLossyRestore?: boolean;
 };
 
 /** A safety check refused the automatic apply. The message is safe to return to API callers. */

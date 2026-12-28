@@ -967,6 +967,10 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   if (["USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "SHOW", "DESCRIBE", "DESC"].includes(first)) return { kind: "session" };
   if (first === "LOCK") return lockOf("lock_table");
   if (first === "LOAD") return lockOf("load_data");
+  if (first === "RENAME" && wordAt(toks, 1) === "TABLE") {
+    const read = readQual(toks, 2);
+    return struct("alter", ["rename"], read ? [read.table] : [], "table");
+  }
   if (first === "TRUNCATE") {
     let i = wordAt(toks, 1) === "TABLE" ? 2 : 1;
     const targets: TableName[] = [];
@@ -992,6 +996,14 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
     if (wordAt(toks, 1) === "AS") return lockOf("execute_as");
     const name = wordAt(toks, 1);
     if (!name || name === "SP_EXECUTESQL" || name.startsWith("XP_")) return { kind: "other", statement: "EXEC" };
+    if (name === "SP_RENAME") {
+      const raw = toks[2]?.t === "str" ? toks[2].v.replace(/^N/i, "") : "";
+      const parts = raw.split(".").filter(Boolean);
+      const table = parts.length >= 3
+        ? { schema: parts[0] ?? null, name: parts[1] ?? "" }
+        : { schema: parts.length === 2 ? parts[0] ?? null : null, name: parts.at(-1) ?? "" };
+      return struct("alter", ["rename"], table.name ? [table] : [], "table");
+    }
     return struct("routine", ["call"], [], "global");
   }
   if (first === "GRANT" || first === "REVOKE") {
