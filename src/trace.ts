@@ -4,6 +4,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "
 import { appendFile } from "node:fs/promises";
 import path from "node:path";
 import { MemoryActionWindowStore, type ActionWindowStore } from "./guard/action-window.ts";
+import { apiKeyTraceFields } from "./auth/scope.ts";
+import type { ApiKeyRole } from "./auth/keys.ts";
 
 export type TraceEvent =
   | {
@@ -50,7 +52,10 @@ export type TraceEvent =
     latency_ms: number;
   }
   | { kind: "guard.author"; guard: string | null; operation: string; status: string; rules: number; latency_ms: number }
-  | { kind: "data-map"; tables: number; status: string; latency_ms: number };
+  | { kind: "data-map"; tables: number; status: string; latency_ms: number }
+  | { kind: "config.author"; action: string; target: string; name: string; api_key_role?: ApiKeyRole; api_key_id?: string }
+  | { kind: "auth.denied"; code: string; path: string; api_key_role?: ApiKeyRole; api_key_id?: string }
+  | { kind: "approval.decide"; action: "approve" | "reject"; decision_id: string; api_key_role?: ApiKeyRole; api_key_id?: string };
 
 type Stamped = TraceEvent & { id: string; at: string };
 
@@ -149,7 +154,7 @@ export class Tracer {
   }
 
   write(event: TraceEvent, id = crypto.randomUUID()): string {
-    const stamped: Stamped = { id, at: new Date().toISOString(), ...event };
+    const stamped: Stamped = { id, at: new Date().toISOString(), ...apiKeyTraceFields(), ...event };
     // A check that reserved its recent_actions slot under this decision id is
     // already counted: keep it when allowed, drop it otherwise, and do not count twice.
     const reserved = event.kind === "guard.check" && this.actions.settle?.(id, event.allowed === true && event.dry_run !== true) === true;

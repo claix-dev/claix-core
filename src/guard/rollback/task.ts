@@ -25,6 +25,8 @@ import {
   schemaEngineOf,
   schemaLockError,
   schemaLockTimeoutMs,
+  sqliteFinishSchemaApply,
+  sqlitePrepareSchemaApply,
 } from "./schema.ts";
 import { dialectOf, mysqlSession, pgSession, sqliteSession, sqlServerSession, withGuardSession, type Session } from "../session.ts";
 import { isDbPermissionError, DB_PERMISSION_DENIED } from "../execute.ts";
@@ -152,6 +154,53 @@ function decodedPk(plan: RollbackVerifyPlan, row: RollbackProbeRow): unknown {
     if (Number.isSafeInteger(n)) return n;
   }
   return text;
+}
+
+function objectKey(schema: string | null | undefined, table: string | null | undefined): string {
+  return `${(schema ?? "").toLowerCase()}\0${(table ?? "").toLowerCase()}`;
+}
+
+function schemaTouches(record: RollbackRecord): Set<string> {
+  const keys = new Set<string>();
+  if (record.tableName) keys.add(objectKey(null, record.tableName.split(".").at(-1)));
+  for (const object of parseSchemaJson<{ schema: string; name: string }[]>(record.affectedObjectsJson, [])) {
+    keys.add(objectKey(object.schema, object.name));
+    keys.add(objectKey(null, object.name));
+  }
+  return keys;
+}
+
+function gapTouches(write: TaskWriteRecord): Set<string> {
+  const keys = new Set<string>();
+  if (write.tableName) {
+    keys.add(objectKey(null, write.tableName.split(".").at(-1)));
+    keys.add(objectKey(write.tableName.includes(".") ? write.tableName.split(".")[0] : null, write.tableName.split(".").at(-1)));
+  }
+  return keys;
+}
+
+function partialDdlDependsOnGap(
+  writes: TaskWriteRecord[],
+  pending: RollbackRecord[],
+  allowPartial: boolean,
+): { ok: true } | { ok: false; status: number; code: string; message: string; failed_step: StepFail } {
+  if (!allowPartial) return { ok: true };
+  const gaps = writes.filter((write) => write.kind === "gap");
+  if (!gaps.length) return { ok: true };
+  for (const step of pending) {
+    if (!isSchemaRollback(step)) continue;
+    const touched = schemaTouches(step);
+    const later = gaps.find((gap) => (gap.taskSeq ?? 0) > (step.taskSeq ?? 0) && [...gapTouches(gap)].some((key) => touched.has(key)));
+    if (!later) continue;
+    return {
+      ok: false,
+      status: 409,
+      code: "task_rollback_partial_blocked",
+      message: `Step ${step.taskSeq} would undo schema on ${step.tableName} while later write ${later.taskSeq} on the same object has no applicable rollback artifact.`,
+      failed_step: stepOf(step, "task_rollback_partial_blocked"),
+    };
+  }
+  return { ok: true };
 }
 
 function coverageGap(writes: TaskWriteRecord[], allowPartial: boolean): { ok: true } | { ok: false; status: number; code: string; message: string; failed_step: StepFail } {
@@ -414,7 +463,7 @@ export async function showTaskRollback(ctx: CoreContext, taskId: string, options
   const complete = !loaded.writes.some((write) => write.kind === "gap");
   const status = steps.length && steps.every((step) => step.appliedAt) ? "applied" : "executed";
   let sql: string | null = null;
-  if (options.sql) sql = await combinedTaskSql(loaded.root, pending);
+  if (options.sql) sql = await combinedTaskSql(loaded.root, pending, executionModel(ctx, pending));
   return {
     ok: true as const,
     task_id: taskId,
@@ -509,9 +558,20 @@ function stripTxnMarkers(sql: string): string {
     .replace(/^\s*SET LOCAL\b.*$/gim, "");
 }
 
-async function combinedTaskSql(root: string, steps: RollbackRecord[]): Promise<string> {
+async function combinedTaskSql(
+  root: string,
+  steps: RollbackRecord[],
+  model: "atomic_transaction" | "compensating_saga",
+): Promise<string> {
   if (!steps.length) return "";
   const dialect = steps[0].dialect;
+  const headers: string[] = [];
+  if (model === "compensating_saga") headers.push("-- execution_model: compensating_saga");
+  for (const step of steps) {
+    if (step.rollbackFidelity === "schema_only") {
+      headers.push(`-- task_seq ${step.taskSeq} rollback_fidelity: schema_only`);
+    }
+  }
   const bodies: string[] = [];
   for (const step of steps) {
     if (isSchemaRollback(step)) {
@@ -541,10 +601,12 @@ async function combinedTaskSql(root: string, steps: RollbackRecord[]): Promise<s
     const parts = splitApplyScript(dialect as "postgres" | "mysql" | "sqlite" | "sqlserver", sql);
     bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${stripTxnMarkers(parts.body).trim()}`);
   }
-  if (dialect === "postgres") return `BEGIN;\n${bodies.join("\n")}\nCOMMIT;\n`;
-  if (dialect === "sqlite") return `BEGIN IMMEDIATE;\n${bodies.join("\n")}\nCOMMIT;\n`;
-  if (dialect === "sqlserver") return `SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n${bodies.join("\n")}\nCOMMIT TRANSACTION;\n`;
-  return `START TRANSACTION;\n${bodies.join("\n")}\nCOMMIT;\n`;
+  const prefix = headers.length ? `${headers.join("\n")}\n` : "";
+  if (model === "compensating_saga") return `${prefix}${bodies.join("\n")}\n`;
+  if (dialect === "postgres") return `${prefix}BEGIN;\n${bodies.join("\n")}\nCOMMIT;\n`;
+  if (dialect === "sqlite") return `${prefix}BEGIN IMMEDIATE;\n${bodies.join("\n")}\nCOMMIT;\n`;
+  if (dialect === "sqlserver") return `${prefix}SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n${bodies.join("\n")}\nCOMMIT TRANSACTION;\n`;
+  return `${prefix}START TRANSACTION;\n${bodies.join("\n")}\nCOMMIT;\n`;
 }
 
 export async function verifyTaskRollback(ctx: CoreContext, taskId: string, options: TaskRollbackOptions = {}) {
@@ -559,6 +621,8 @@ async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options
   if (loaded.executed.length && pending.length === 0) {
     return { ok: false as const, status: 409, code: "task_rollback_already_applied", message: "Every step of this task was already applied." };
   }
+  const blocked = partialDdlDependsOnGap(loaded.writes, pending, options.allowPartial === true);
+  if (!blocked.ok) return blocked;
   for (const record of pending) {
     if (isExpired(record.expiresAt)) {
       return { ok: false as const, status: 409, code: "task_rollback_expired", message: `Step ${record.taskSeq} is past its retention period.`, failed_step: stepOf(record, "task_rollback_expired") };
@@ -574,7 +638,12 @@ async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options
   try {
     const mixed = hasSchemaSteps(pending);
     const target = mixed ? schemaDdlTarget(ctx) : ctx.target;
-    const folded = await withGuardSession(target, (session) => mixed ? foldMixedVerify(ctx, session, pending, options) : foldVerify(session, pending), { skipRls: mixed });
+    const folded = await withGuardSession(target, async (session) => {
+      if (mixed) {
+        for (const sql of rlsGucsWithoutRole()) await session.run(sql, []);
+      }
+      return mixed ? foldMixedVerify(ctx, session, pending, options) : foldVerify(session, pending);
+    }, { skipRls: mixed });
     if (!folded.ok) {
       return { ok: false as const, status: 409, code: folded.code === "intra_task_state_drift" ? "rollback_drifted" : folded.code, message: folded.message, failed_step: folded.failed_step };
     }
@@ -642,6 +711,7 @@ async function applyTaskRollbackBound(ctx: CoreContext, taskId: string, options:
       task_id: taskId,
       status: "applied" as const,
       steps: pending.length,
+      execution_model: executionModel(ctx, pending),
       ...(options.allowPartial && skipped.length ? { partial: true, skipped_steps: skipped } : {}),
     };
   } catch (error) {
@@ -911,6 +981,7 @@ async function runMixedAtomic(ctx: CoreContext, root: string, steps: RollbackRec
       let current = steps[0];
       try {
         await run(`set local lock_timeout = '${timeout}ms'`);
+        for (const sql of rlsGucsWithoutRole()) await run(sql);
         for (const step of steps) {
           current = step;
           await applyMixedStep(ctx, root, step, query, async (sql) => { await run(sql); }, options, true);
@@ -948,6 +1019,7 @@ async function runMixedAtomic(ctx: CoreContext, root: string, steps: RollbackRec
         return (await conn.query(bound.sql, bound.params, mode))[0];
       };
       conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+      sqlitePrepareSchemaApply(conn);
       conn.exec("BEGIN IMMEDIATE");
       let current = steps[0];
       try {
@@ -961,6 +1033,8 @@ async function runMixedAtomic(ctx: CoreContext, root: string, steps: RollbackRec
       } catch (error) {
         try { conn.exec("ROLLBACK"); } catch { /* already closed */ }
         throw error instanceof TaskStepError ? error : wrapStep([current], error);
+      } finally {
+        sqliteFinishSchemaApply(conn);
       }
     });
   }

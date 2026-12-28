@@ -18,6 +18,11 @@ function sqliteQuery(db: DatabaseSync) {
   return async (sql: string, params: unknown[] = []) => db.prepare(sql).all(...params as never[]) as Record<string, unknown>[];
 }
 
+function assertExplicitInserts(sql: string) {
+  assert.match(sql, /INSERT INTO\s+\S+\s+\(/i);
+  assert.doesNotMatch(sql, /INSERT INTO\s+(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)?)\s+VALUES/i);
+}
+
 async function inverse(db: DatabaseSync, sql: string, opts: { maxCaptureBytes?: number; allowLossy?: boolean } = {}) {
   const analysis = analyzeSqlite(sql, []);
   assert.equal(analysis.kind, "structural");
@@ -45,7 +50,40 @@ test("sqlite DROP TABLE within the capture budget restores schema and rows", asy
   assert.equal(result.scope, "schema");
   assert.match(result.sql, /CREATE TABLE items/i);
   assert.match(result.sql, /INSERT INTO/i);
+  assertExplicitInserts(result.sql);
   assert.equal(result.rowCount, 2);
+  db.close();
+});
+
+test("sqlite DROP COLUMN rebuild keeps child rows, secondary indexes and explicit INSERT columns", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    pragma foreign_keys = on;
+    create table parent (id integer primary key, name text not null, note text);
+    create index idx_parent_name on parent (name);
+    create table child (id integer primary key, parent_id integer not null references parent(id) on delete cascade);
+    insert into parent values (1, 'a', 'kept');
+    insert into child values (1, 1);
+  `);
+  const result = await inverse(db, "ALTER TABLE parent DROP COLUMN note");
+  assert.equal(result.rollbackFidelity, "full");
+  assert.match(result.sql, /CREATE TABLE parent__claix_rb/i);
+  assert.match(result.sql, /INSERT INTO "parent__claix_rb" \("id", "name", "note"\)/i);
+  assert.match(result.sql, /DROP TABLE parent/i);
+  assert.match(result.sql, /RENAME TO parent/i);
+  assert.match(result.sql, /idx_parent_name/i);
+  assertExplicitInserts(result.sql);
+  db.exec("alter table parent drop column note");
+  db.exec("pragma foreign_keys = off");
+  for (const statement of result.statements) db.exec(statement);
+  const broken = db.prepare("pragma foreign_key_check").all();
+  assert.equal(broken.length, 0);
+  const child = db.prepare("select count(*) as n from child").get() as { n: number };
+  assert.equal(child.n, 1);
+  const index = db.prepare("select name from sqlite_master where type = 'index' and name = 'idx_parent_name'").get() as { name: string } | undefined;
+  assert.equal(index?.name, "idx_parent_name");
+  const row = db.prepare("select note from parent where id = 1").get() as { note: string };
+  assert.equal(row.note, "kept");
   db.close();
 });
 
@@ -201,6 +239,7 @@ test("postgres DROP TABLE within the capture budget restores schema, identity ro
   assert.equal(result.rollbackFidelity, "full");
   assert.match(result.sql, /CREATE TABLE/i);
   assert.match(result.sql, /OVERRIDING SYSTEM VALUE/i);
+  assertExplicitInserts(result.sql);
   assert.match(result.sql, /setval/i);
   assert.equal(result.rowCount, 2);
   await db.close();

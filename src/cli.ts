@@ -24,7 +24,9 @@ Usage:
   claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--principal-id <id>] [--agent-id <id>] [--json]
                           Run Guard on one statement (READ ONLY unless execute_on_allow)
   claix serve             Start the HTTP server
-  claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
+  claix mcp [--admin]     Serve the MCP tools over stdin/stdout (runtime by default; --admin for authoring)
+  claix keygen --role runtime|admin
+                          Print a new API key (claix_rt_… or claix_adm_…)
   claix validate          Check config files, then every route and guard rule against the live database
   claix doctor [--json] [--strict]
                           Audit the database role's real privileges against the routes, guards and rollback settings
@@ -99,8 +101,8 @@ function boot() {
 const ENV_TEMPLATE = (key: string, adminKey: string) => `# Claix Core. Every variable is documented in README.md.
 # The agent key: check-sql, retrieve and mcp. Give this one to your agent.
 CLAIX_API_KEY=${key}
-# The operator key: approvals, rollback apply, guard authoring and the data map. Never give it to an agent.
-CLAIX_ADMIN_KEY=${adminKey}
+# The admin key: authoring, approvals and config audit. Never give it to an agent.
+CLAIX_ADMIN_API_KEY=${adminKey}
 CLAIX_BIND=127.0.0.1
 CLAIX_PORT=8787
 
@@ -162,7 +164,7 @@ async function introspectInit(cwd: string, argv: string[]) {
   const force = argv.includes("--force");
   const { maskSecrets } = await import("./guard/session.ts");
   const fail = (code: string, message: string, details: string[] = []): never => {
-    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
     const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
       .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
       .slice(0, 500);
@@ -217,7 +219,7 @@ function init(cwd: string, argv: string[] = []) {
     process.stdout.write(".env already exists, leaving it untouched.\n");
   } else {
     const key = `claix_${randomBytes(32).toString("base64url")}`;
-    const adminKey = `claix_admin_${randomBytes(32).toString("base64url")}`;
+    const adminKey = `claix_adm_${randomBytes(32).toString("base64url")}`;
     writeFileSync(envFile, ENV_TEMPLATE(key, adminKey), { mode: 0o600 });
     created.push(".env");
   }
@@ -362,6 +364,15 @@ async function doctorAudit(argv: string[]) {
 }
 
 async function doctor(argv: string[]) {
+  if (argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
+    process.stdout.write(`claix doctor [--json] [--strict]
+  Audit the database role's real privileges against the routes, guards and rollback settings.
+claix doctor --audit --dsn <url> [--engine <name>] [--json] [--fail-on <critical|high|medium>]
+             [--emit-sql [path]] [--out-sql <path>] [--emit-config [dir]] [--out-config <dir>] [--force]
+  Zero-config READ ONLY forensic audit of SQL exposure (no claix.yaml, no model).
+`);
+    return;
+  }
   if (argv.includes("--audit")) return doctorAudit(argv);
   const json = argv.includes("--json");
   const strict = argv.includes("--strict");
@@ -372,7 +383,7 @@ async function doctor(argv: string[]) {
   let env: import("./env.ts").CoreEnv | undefined;
   let config;
   const fail = (code: string, message: string, details: string[] = []): never => {
-    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY, env?.db && env.db.engine !== "sqlite" ? env.db.password : undefined, env?.ddlDb && env.ddlDb.engine !== "sqlite" ? env.ddlDb.password : undefined].filter((value): value is string => Boolean(value && value.length >= 4));
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_API_KEY, process.env.CLAIX_ADMIN_KEY, env?.db && env.db.engine !== "sqlite" ? env.db.password : undefined, env?.ddlDb && env.ddlDb.engine !== "sqlite" ? env.ddlDb.password : undefined].filter((value): value is string => Boolean(value && value.length >= 4));
     const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
       .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
       .slice(0, 500);
@@ -416,14 +427,30 @@ async function doctor(argv: string[]) {
     return fail("connection_failed", `doctor could not inspect the database (${info.code}): ${info.message}`);
   }
   const { redactOtlpHeaders } = await import("./telemetry/otlp.ts");
+  const { apiKeysEqual, runtimeAdminCollision } = await import("./auth/keys.ts");
   const telemetry = config.telemetry.endpoint
     ? { otlp_endpoint: config.telemetry.endpoint, headers: redactOtlpHeaders(config.telemetry.headers), include_sql: config.telemetry.includeSql }
     : null;
+  const runtimeSecret = process.env.CLAIX_API_KEY?.trim() ?? "";
+  const adminSecret = (process.env.CLAIX_ADMIN_API_KEY ?? process.env.CLAIX_ADMIN_KEY)?.trim() ?? "";
+  if ((runtimeSecret && adminSecret && apiKeysEqual(runtimeSecret, adminSecret)) || runtimeAdminCollision(env.apiKeys)) {
+    report.findings.push({
+      code: "api_key_role_collision",
+      severity: "warn",
+      category: "hygiene",
+      message: "A runtime API key and an admin API key have the same value. The shared secret stays runtime; admin routes stay disabled until the keys differ.",
+    });
+    report.summary.warnings += 1;
+    if (strict) report.ok = false;
+  }
   if (json) {
     process.stdout.write(`${JSON.stringify({ ...report, telemetry }, null, 2)}\n`);
   } else {
     process.stdout.write(formatDoctorReport(report));
     if (telemetry) process.stdout.write(`telemetry otlp ${telemetry.otlp_endpoint} headers=${JSON.stringify(telemetry.headers)}\n`);
+    if (report.findings.some((item) => item.code === "api_key_role_collision")) {
+      process.stdout.write("warn  api_key_role_collision: runtime and admin API keys must differ.\n");
+    }
   }
   process.exitCode = doctorExitCode(report, strict);
 }
@@ -568,9 +595,9 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       await tracer.close();
       if (!result.ok) {
         if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
-        fatal(result.code, [result.message]);
+        fatal(result.code, [result.message, ...("failed_step" in result && result.failed_step ? [JSON.stringify(result.failed_step)] : [])]);
       }
-      process.stdout.write(args.values.json ? JSON.stringify(result) + "\n" : `applied task ${taskId} (${result.steps} step(s))\n`);
+      process.stdout.write(args.values.json ? JSON.stringify(result) + "\n" : `applied task ${taskId} (${result.steps} step(s), ${result.execution_model})\n`);
       return;
     }
     const shown = await task.showTaskRollback(ctx, taskId, { sql: args.values.sql === true });
@@ -589,8 +616,8 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       process.stdout.write(JSON.stringify({ ...shown, verify: verified }) + "\n");
       return;
     }
-    process.stdout.write(`task ${taskId} status=${shown.status} coverage=${shown.complete_coverage} steps=${shown.steps.length}\n`);
-    process.stdout.write(verified.ok ? "ready_to_revert\n" : `${verified.code}: ${verified.message}\n`);
+    process.stdout.write(`task ${taskId} status=${shown.status} coverage=${shown.complete_coverage} steps=${shown.steps.length} execution_model=${shown.execution_model}\n`);
+    process.stdout.write(verified.ok ? "ready_to_revert\n" : `${verified.code}: ${verified.message}${"failed_step" in verified && verified.failed_step ? ` ${JSON.stringify(verified.failed_step)}` : ""}\n`);
     return;
   }
   if (action === "apply") {
@@ -798,7 +825,7 @@ async function approvalsCommand(argv: string[]) {
 
 Runs on this machine against CLAIX_DATA_DIR (the same store the server uses), so it
 needs no key. Over HTTP the same actions are POST /approvals/:id/approve and /reject
-with CLAIX_ADMIN_KEY.
+with CLAIX_ADMIN_API_KEY.
 `);
     return;
   }
@@ -844,14 +871,30 @@ with CLAIX_ADMIN_KEY.
 
 /** stdio MCP: the client owns the process, so there is no HTTP key to check and stdout is the protocol.
  * A cold start (no database, no YAML) still answers initialize and tools/list. */
-async function startMcp() {
+function keygen(argv: string[]) {
+  const roleFlag = argv.indexOf("--role");
+  const role = roleFlag >= 0 ? argv[roleFlag + 1] : "";
+  if (role !== "runtime" && role !== "admin") {
+    fatal("claix keygen needs --role runtime|admin", ["example: claix keygen --role runtime"]);
+  }
+  const prefix = role === "admin" ? "claix_adm_" : "claix_rt_";
+  process.stdout.write(`${prefix}${randomBytes(32).toString("base64url")}\n`);
+}
+
+async function startMcp(argv: string[] = []) {
   maybeVersionCheck("mcp");
+  const admin = argv.includes("--admin");
   if (!process.env.CLAIX_API_KEY || process.env.CLAIX_API_KEY.trim().length < 16) {
     process.env.CLAIX_API_KEY = `stdio-${randomBytes(16).toString("hex")}`;
   }
-  // stdio has no HTTP surface, so an admin key would have nothing to protect.
-  delete process.env.CLAIX_ADMIN_KEY;
-  delete process.env.CLAIX_ADMIN_KEY_FILE;
+  if (!admin) {
+    // Default stdio is runtime: hide admin secrets from this process so a local
+    // agent cannot pick them up from the environment.
+    delete process.env.CLAIX_ADMIN_KEY;
+    delete process.env.CLAIX_ADMIN_KEY_FILE;
+    delete process.env.CLAIX_ADMIN_API_KEY;
+    delete process.env.CLAIX_ADMIN_API_KEY_FILE;
+  }
   let booted: ReturnType<typeof boot>;
   try {
     booted = boot();
@@ -871,8 +914,12 @@ async function startMcp() {
   const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
   const store = await rollbackStore();
   store.maybeAutoPrune(store.resolveRollbackRoot(env.dataDir, config.rollback.dir), config.rollback);
+  if (admin && !env.apiKeys.some((item) => item.role === "admin")) {
+    process.stderr.write("claix: mcp --admin needs CLAIX_ADMIN_API_KEY (or CLAIX_ADMIN_KEY) with a distinct admin secret.\n");
+    process.exit(1);
+  }
   const { serveMcpStdio } = await import("./mcp.ts");
-  serveMcpStdio(createContext(env, config, tracer, log));
+  serveMcpStdio(createContext(env, config, tracer, log), admin ? "admin" : "runtime");
 }
 
 function applyPolicyTestDatabaseUrl(raw: string) {
@@ -892,7 +939,7 @@ async function policyTest(cwd: string, argv: string[]) {
     const json = argv.includes("--json");
     const { maskSecrets } = await import("./guard/session.ts");
     const fail = (code: string, message: string, details: string[] = []): never => {
-      const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+      const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
       const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text)).slice(0, 500);
       if (json) process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message: clean(message), details: details.map(clean) } }, null, 2)}\n`);
       else fatal(clean(message), details.map(clean));
@@ -920,7 +967,7 @@ async function policyTest(cwd: string, argv: string[]) {
   const { emptyPolicyTestReport, formatPolicyTestJson, formatPolicyTestReport } = await import("./policy-test/format.ts");
   const { policyTestExitCode, runPolicyTests } = await import("./policy-test/engine.ts");
   const fail = (code: string, message: string, details: string[] = []): never => {
-    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+    const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
     const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text))
       .replace(/([?&](?:password|pwd|passwd|pass|sslpassword|secret|token)=)[^&\s]*/gi, "$1***")
       .slice(0, 500);
@@ -1044,8 +1091,9 @@ async function main(argv: string[]) {
   if (command === "serve") return start();
   if (command === "mcp") {
     if (argv[1] === "help" || argv[1] === "--help" || argv[1] === "-h") return void process.stdout.write(HELP + "\n");
-    return startMcp();
+    return startMcp(argv.slice(1));
   }
+  if (command === "keygen") return keygen(argv.slice(1));
   if (command === "check") return await checkCommand(argv.slice(1));
   if (command === "validate") return await validate();
   if (command === "doctor") return await doctor(argv.slice(1));

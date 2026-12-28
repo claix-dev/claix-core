@@ -52,8 +52,15 @@ function textLike(col: LiveColumn): boolean {
   return /(char|text|uuid|clob|enum|json|xml)/.test(type);
 }
 
-function sqlServerExact(ident: string, param: string): string {
-  return `CONVERT(varchar(max), CONVERT(varbinary(max), ${ident}), 2) = CONVERT(varchar(max), CONVERT(varbinary(max), ${param}), 2)`;
+const SQLSERVER_CAST = /^(?:bit|int|bigint|decimal\(38,10\)|datetime2|nvarchar\(max\))$/;
+
+function sqlServerExact(ident: string, param: string, cast: string | null): string {
+  // Driver values for decimal/datetime arrive as text. CAST both sides to the
+  // live column type before the binary compare so a captured "890.50" still
+  // matches decimal(12,2) 890.50, while a drifted cell still fails closed.
+  const typedIdent = cast && SQLSERVER_CAST.test(cast) ? `CAST(${ident} AS ${cast})` : ident;
+  const typedParam = cast && SQLSERVER_CAST.test(cast) ? `CAST(${param} AS ${cast})` : param;
+  return `CONVERT(varchar(max), CONVERT(varbinary(max), ${typedIdent}), 2) = CONVERT(varchar(max), CONVERT(varbinary(max), ${typedParam}), 2)`;
 }
 
 function needsExactPk(dialect: Dialect, col: LiveColumn): boolean {
@@ -86,12 +93,12 @@ function compareSql(dialect: Dialect, col: LiveColumn, alias: string, param: str
     const type = `${col.cast ?? ""} ${col.type ?? ""}`.toLowerCase();
     const exact = /(char|text|xml|float|real|decimal|numeric|money|datetime|bytes|json|binary|image)/.test(type) || col.type === "string" || col.type === "numeric" || col.type === "json" || col.type === "timestamp";
     if (col.isPrimaryKey) {
-      if (needsExactPk(dialect, col) && exactParam) return `${ident} = ${param} AND ${sqlServerExact(ident, exactParam)}`;
+      if (needsExactPk(dialect, col) && exactParam) return `${ident} = ${param} AND ${sqlServerExact(ident, exactParam, col.cast)}`;
       return `${ident} = ${param}`;
     }
     // CI collations, trailing-space padding, float and decimal scale must not
     // make CAS match a drifted cell. Integer/bit keep typed equality.
-    if (exact) return sqlServerExact(ident, param);
+    if (exact) return sqlServerExact(ident, param, col.cast);
     return `${ident} = ${param}`;
   }
   return `(${ident} IS ${param})`;

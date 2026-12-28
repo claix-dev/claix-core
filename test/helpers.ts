@@ -27,7 +27,7 @@ export function testApp(vars: Record<string, string | undefined> = {}, configDir
     await ctx.tracer.flush();
     return { status: res.status, body: await res.json() as Record<string, any> };
   };
-  /** Same as `call`, with the operator key: approvals, rollback apply, guard authoring, data map. */
+  /** Same as `call`, with the admin key: approvals, guard authoring, data map. */
   const callAdmin = (method: string, route: string, body?: unknown, extra: Record<string, string> = {}) => call(method, route, body, ADMIN_KEY, extra);
   /** The operator approves a pending decision over HTTP. */
   const approve = async (decisionId: string) => {

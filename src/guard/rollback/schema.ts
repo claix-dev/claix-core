@@ -400,6 +400,7 @@ export async function applySchemaStatements(
     const previous = Number((await conn.query("PRAGMA busy_timeout", [], "internal"))[0][0]?.timeout ?? 2000);
     try {
       conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+      sqlitePrepareSchemaApply(conn);
       conn.exec("BEGIN IMMEDIATE");
       await recheck(query);
       await runSchemaStatements(engine, statements, async (sql) => { conn.exec(sql); }, false);
@@ -411,6 +412,7 @@ export async function applySchemaStatements(
       try { conn.exec("ROLLBACK"); } catch { /* already closed */ }
       throw error;
     } finally {
+      sqliteFinishSchemaApply(conn);
       try { conn.exec(`PRAGMA busy_timeout = ${Number.isFinite(previous) ? previous : 2000}`); } catch { /* closing */ }
     }
   });
@@ -508,6 +510,17 @@ export async function applySchemaRollback(
     if (isDbPermissionError(error)) return { ok: false, status: 403, code: "db_permission_denied", message: DB_PERMISSION_DENIED };
     return { ok: false, status: 500, code: "rollback_apply_failed", message: "Core could not apply the schema rollback." };
   }
+}
+
+export function sqlitePrepareSchemaApply(conn: { exec(sql: string): void }): void {
+  // SQLite ignores PRAGMA foreign_keys inside a transaction. Enable checks, then
+  // disable them so a table rebuild DROP/RENAME cannot fire ON DELETE CASCADE.
+  conn.exec("PRAGMA foreign_keys = ON");
+  conn.exec("PRAGMA foreign_keys = OFF");
+}
+
+export function sqliteFinishSchemaApply(conn: { exec(sql: string): void }): void {
+  try { conn.exec("PRAGMA foreign_keys = ON"); } catch { /* closing */ }
 }
 
 export function schemaLockTimeoutMs(ctx: CoreContext): number {

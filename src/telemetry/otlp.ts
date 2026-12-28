@@ -1,6 +1,7 @@
 // Optional OTLP/HTTP JSON exporter. Fire-and-forget, bounded queue, never on the SQL hot path.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
+import { apiKeyTraceFields } from "../auth/scope.ts";
 
 export type OtlpConfig = {
   endpoint: string | null;
@@ -83,7 +84,12 @@ export function emitOtlpSpan(span: OtlpSpan): void {
   if (!config.endpoint) return;
   try {
     const parent = parentStore.getStore();
-    const attributes = Object.entries(span.attributes)
+    const auth = apiKeyTraceFields();
+    const attributes = Object.entries({
+      ...(auth.api_key_id ? { "claix.api_key_id": auth.api_key_id } : {}),
+      ...(auth.api_key_role ? { "claix.api_key_role": auth.api_key_role } : {}),
+      ...span.attributes,
+    })
       .filter(([, value]) => value !== undefined && value !== null && value !== "")
       .filter(([key]) => config.includeSql || (key !== "db.statement" && key !== "db.query.text"))
       .map(([key, value]) => attr(key, value as string | number | boolean));

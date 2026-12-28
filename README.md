@@ -1,6 +1,6 @@
 # Claix Core
 
-> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow. 0.4.2 adds human-to-agent identity, PostgreSQL / Supabase RLS, zero-config audit, and optional OTLP traces.
+> Self-hosted SQL firewall for AI agents. **Retrieve** scoped reads, **Guard** every write, **Rollback** the writes you allow. 0.4.3 adds one-click schema rollback, mixed DDL+DML task undo, and runtime vs admin API keys.
 
 ```sh
 npx @claix-dev/core demo
@@ -17,6 +17,14 @@ The agent talks to Claix. Claix talks to your database.
 3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. Managed DDL stores `scope: "schema"`, a `CatalogWitness`, and `rollback_fidelity` (`full` or `schema_only`). Schema verify/apply run on `resolveDdlTarget()` (`CLAIX_DDL_DSN` when set). A shared `task_id` records each executed write so `claix rollback task <task_id>` can verify or revert a DML, DDL, or mixed chain `N → 1`. `allow_lossy` is required to discard rows written after the DDL. `max_age` expires the artifact. `max_capture_bytes` caps each statement. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
 
 `claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
+
+## 0.4.3
+
+0.4.3 is the release that restores managed schema changes and mixed DDL+DML tasks, and that splits agent runtime keys from admin authoring keys.
+
+- **Schema rollback.** Managed DDL captures a `CatalogWitness` and inverse SQL. Apply restores structure, and rows when they were captured (`rollback_fidelity: full` or `schema_only`). SQLite `DROP COLUMN` rebuilds the table so child `CASCADE` rows, indexes and triggers survive.
+- **Mixed task undo.** A `task_id` that mixes DDL and DML verifies and applies `N → 1`. PostgreSQL injects FORCE RLS GUCs without `SET LOCAL ROLE`. `allow_partial` refuses to undo an earlier schema step when a later gap is on the same object.
+- **Runtime vs admin keys.** `CLAIX_API_KEY` is always runtime. `CLAIX_ADMIN_API_KEY` authors routes and guards, manages approvals, and may also operate runtime. `claix mcp` starts as runtime; `claix mcp --admin` lists authoring tools. A runtime key cannot self-approve or rewrite a guard after a `deny`.
 
 ## 0.4.2
 
@@ -119,7 +127,7 @@ curl -s localhost:8787/retrieve/acme-portal \
 { "rows": [] }
 ```
 
-Without Docker: `npx -y @claix-dev/core@0.4.2` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core:0.4.2`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
+Without Docker: `npx -y @claix-dev/core@0.4.3` gives the CLI (`demo`, `init`, `serve`, `mcp`, `validate`, `doctor`, `test`, `rollback`, `approvals`). Image: `ghcr.io/claix-dev/claix-core:0.4.3`. Engines: PostgreSQL, MySQL, MariaDB, SQL Server, SQLite. Default is a read-only DB role: Guard reads the rows a write would touch. Set `execute_on_allow: true` on a DML guard only when `claix_agent` may run that write.
 
 ## Operator commands
 
@@ -201,7 +209,7 @@ Guard has two write modes:
 
 `dry_run: true` (HTTP, `claix check --dry-run`, MCP `claix_guard_check` or `claix_preview_write`) runs the same READ ONLY preflight and returns the verdict plus `changes_preview`, `state_witness` and `preview_id`. It never writes, never stores a rollback, never consumes `recent_actions`, and never opens an approval. Combining it with `decision_id` is `400`. To execute later, send the same SQL with `preview_id` or `expected_witness`.
 
-**Two keys.** `CLAIX_API_KEY` is the agent's: `/check-sql`, `/retrieve`, `/mcp`. `CLAIX_ADMIN_KEY` is yours: approvals, `POST /rollback/:id/apply`, `POST /rollback/task/:taskId/apply`, `/guards/author`, `/data-map`. `GET /rollback/:id`, `POST /rollback/:id/verify`, `GET /rollback/task/:taskId` and `POST /rollback/task/:taskId/verify` accept either key. Each key is refused on the other's routes (`403 insufficient_scope`), and without `CLAIX_ADMIN_KEY` the admin routes are off (`403 admin_disabled`). HTTP apply stays operator-only. MCP exposes `claix_verify_task_rollback` and `claix_apply_task_rollback` for a `task_id` chain; apply still requires `rollback.allow_apply`.
+**Two keys.** `CLAIX_API_KEY` is the runtime key: Retrieve, Guard check/preview, rollback verify/apply and task rollback. A legacy `CLAIX_API_KEY` without an explicit role is always runtime, never admin. `CLAIX_ADMIN_API_KEY` (legacy alias `CLAIX_ADMIN_KEY`) is the admin key: route/guard authoring, approvals and config audit, and it may also operate runtime. Optional named keys live in `CLAIX_API_KEYS` or `claix/api-keys.yaml` as `{ id, key, role }`. A runtime key on an admin route or authoring tool is `403 admin_key_required`. Without an admin key those routes stay off (`403 admin_disabled`). `claix mcp` starts in runtime mode; `claix mcp --admin` enables authoring tools. `claix keygen --role runtime|admin` prints `claix_rt_…` or `claix_adm_…`.
 
 **Rollback.** Opt in per guard with `rollback: true`. On an allow, Core captures inverse SQL (DML on all five engines; structural/DDL on PostgreSQL), then:
 
@@ -264,7 +272,7 @@ Copy this into Claude Desktop, Claude Code, or Cursor. The `env` block is requir
   "mcpServers": {
     "claix": {
       "command": "npx",
-      "args": ["-y", "@claix-dev/core@0.4.2", "mcp"],
+      "args": ["-y", "@claix-dev/core@0.4.3", "mcp"],
       "env": {
         "CLAIX_CONFIG_DIR": "/absolute/path/to/claix",
         "CLAIX_DB_ENGINE": "postgres",
@@ -402,7 +410,7 @@ Keep policy YAML read-only. Mount a **writable** volume for rollback artifacts (
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core:0.4.2
+    image: ghcr.io/claix-dev/claix-core:0.4.3
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}

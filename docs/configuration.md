@@ -4,8 +4,9 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAIX_API_KEY` / `_FILE` | The **agent** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens `/check-sql`, `/retrieve`, `/mcp`, `GET /rollback/:id`, `POST /rollback/:id/verify`, `GET /rollback/task/:taskId` and `POST /rollback/task/:taskId/verify`. |
-| `CLAIX_ADMIN_KEY` / `_FILE` | The **operator** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens `/approvals`, `POST /rollback/:id/apply`, `POST /rollback/task/:taskId/apply`, `/guards/author` and `/data-map`. Show and verify of a rollback or a task also accept this key. Without it the admin-only routes answer `403 admin_disabled`. Never give it to an agent. |
+| `CLAIX_API_KEY` / `_FILE` | The **runtime** key, at least 16 characters. `x-api-key` or `Authorization: Bearer`. Opens Retrieve, Guard check/preview, `/mcp`, and rollback/task verify and apply. A legacy key without an explicit role is always runtime, never admin. |
+| `CLAIX_ADMIN_API_KEY` / `_FILE` | The **admin** key, at least 16 characters and different from `CLAIX_API_KEY`. Opens authoring (`/routes`, `/guards`, `/guards/author`), `/approvals` and `/data-map`, and may also call runtime routes. `CLAIX_ADMIN_KEY` is a legacy alias. Without an admin key those routes answer `403 admin_disabled`. A runtime key on an admin route is `403 admin_key_required`. Never give it to an agent. |
+| `CLAIX_API_KEYS` | Optional JSON array of `{ id, key, role }` with `role` `runtime` or `admin`. Same shape in `claix/api-keys.yaml`. Traces record `api_key_id` and `api_key_role`, never the secret. |
 | `CLAIX_ALLOW_QUICKSTART_KEY` | Default `false`. Placeholder keys (`quickstart-key-change-me`, anything containing `change-me`, a single repeated character) are refused when `CLAIX_BIND` is not loopback. Set `true` only for a local demo. The quickstart compose file sets it. |
 | `CLAIX_REQUIRE_TENANT` | Default `false`. Deny every Guard check that arrives without a tenant. A `claix/tenant.yaml` already makes the tenant mandatory (`missing_tenant`) and refuses a caller-written `x-claix-tenant-conf` (`tenant_conf_not_allowed`). |
 | `CLAIX_BIND`, `CLAIX_PORT` | Listen address. `127.0.0.1` by default, `0.0.0.0` in the image. |
@@ -36,7 +37,9 @@ claix demo [--keep <dir>] [--force] [--serve] [--port <n>] [--mcp] [--json]
 claix init              .env and a claix/ skeleton
 claix init --introspect  draft routes, guards and rollback.yaml from the live catalog
 claix serve             HTTP server (the CLI default; the image default is mcp)
-claix mcp               MCP on stdin/stdout
+claix mcp [--admin]     MCP on stdin/stdout (runtime by default; --admin for authoring)
+claix keygen --role runtime|admin
+                          Print a new API key (claix_rt_… or claix_adm_…)
 claix validate          config plus the live schema
 claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]
                           Guard preflight; --dry-run returns changes_preview with no write
@@ -164,22 +167,23 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 | --- | --- | --- |
 | `GET` | `/health` | No key |
 | `GET` | `/status` | Either key. What is configured. No secrets. |
-| `POST` | `/check-sql` | Agent key. `{ sql, params?, decision_id?, dry_run?, expected_witness?, preview_id?, task_id? }`. Returns `executed`, `state_witness`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-actor-id`, `x-claix-task-id`. |
-| `POST` | `/retrieve/<agent>` | Agent key. A route, questions, or both |
-| `POST` | `/mcp` | Agent key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. |
-| `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Operator key |
-| `GET` | `/rollback/:id` | Either key. Safe metadata and inverse SQL when the archive is intact. No connection secrets. |
-| `POST` | `/rollback/:id/verify` | Either key. Live READ ONLY verify: `ready_to_revert`, `drifted`, `write_not_applied`, `not_applied`, `applied`. |
-| `POST` | `/rollback/:id/apply` | Operator key. Requires `allow_apply: true`. Verifies, then applies. |
-| `GET` | `/rollback/task/:taskId` | Either key. Task manifest. `?sql=1` adds the combined reverse script. |
-| `POST` | `/rollback/task/:taskId/verify` | Either key. READ ONLY chained verify. |
-| `POST` | `/rollback/task/:taskId/apply` | Operator key. Requires `allow_apply: true`. Optional `{ "allow_partial": true }`. |
-| `POST` | `/guards/author` | Operator key. Needs a model key. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
-| `POST` | `/data-map` | Operator key. Needs a model key |
+| `POST` | `/check-sql` | Runtime or admin key. `{ sql, params?, decision_id?, dry_run?, expected_witness?, preview_id?, task_id? }`. Returns `executed`, `state_witness`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-actor-id`, `x-claix-task-id`. |
+| `POST` | `/retrieve/<agent>` | Runtime or admin key. A route, questions, or both |
+| `POST` | `/mcp` | Runtime or admin key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. Runtime sessions do not list `claix_routes_*` / `claix_guards_*`. |
+| `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Admin key. Approvals are audited with `api_key_role: admin`. |
+| `GET` | `/rollback/:id` | Runtime or admin key. Safe metadata and inverse SQL when the archive is intact. No connection secrets. |
+| `POST` | `/rollback/:id/verify` | Runtime or admin key. Live READ ONLY verify: `ready_to_revert`, `drifted`, `write_not_applied`, `not_applied`, `applied`. |
+| `POST` | `/rollback/:id/apply` | Runtime or admin key. Requires `allow_apply: true`. Verifies, then applies. |
+| `GET` | `/rollback/task/:taskId` | Runtime or admin key. Task manifest. `?sql=1` adds the combined reverse script. |
+| `POST` | `/rollback/task/:taskId/verify` | Runtime or admin key. READ ONLY chained verify. |
+| `POST` | `/rollback/task/:taskId/apply` | Runtime or admin key. Requires `allow_apply: true`. Optional `{ "allow_partial": true }`. |
+| `GET` `PUT` `DELETE` | `/routes`, `/routes/:name`, `/guards`, `/guards/:name` | Admin key. YAML is validated like `claix validate`, written atomically, then reloaded. |
+| `POST` | `/guards/author` | Admin key. Needs a model key. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
+| `POST` | `/data-map` | Admin key. Needs a model key |
 
-A key on the other scope gets `403 insufficient_scope`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`).
+A runtime key on an admin route gets `403 admin_key_required`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`). `claix mcp` is runtime unless started with `--admin`.
 
-Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.2` (`npx @claix-dev/core@0.4.2`, `ghcr.io/claix-dev/claix-core:0.4.2`).
+Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.3` (`npx @claix-dev/core@0.4.3`, `ghcr.io/claix-dev/claix-core:0.4.3`).
 
 ## `claix init --introspect`
 

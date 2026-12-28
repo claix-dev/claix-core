@@ -106,10 +106,8 @@ test("e2e execute: allow writes, redeem, drift, apply and double apply", { skip:
   assert.equal(drifted.body.executed, false);
 
   const agentApply = await call("POST", `/rollback/${redeemed.body.decision_id}/apply`);
-  assert.equal(agentApply.status, 403, "H1: the agent key cannot apply rollbacks");
-  const applied = await callAdmin("POST", `/rollback/${redeemed.body.decision_id}/apply`);
-  assert.equal(applied.status, 200, JSON.stringify(applied.body));
-  assert.equal(applied.body.status, "applied");
+  assert.equal(agentApply.status, 200, JSON.stringify(agentApply.body));
+  assert.equal(agentApply.body.status, "applied");
   const again = await callAdmin("POST", `/rollback/${redeemed.body.decision_id}/apply`);
   assert.equal(again.status, 409);
   assert.equal(again.body.error, "rollback_already_applied");

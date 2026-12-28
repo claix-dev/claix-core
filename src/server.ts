@@ -1,5 +1,7 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
+import { deleteAuthoring, listAuthoring, showAuthoring, upsertAuthoring } from "./auth/authoring.ts";
+import { hasAdminKey, resolveApiKey } from "./auth/keys.ts";
+import { currentApiKeyScope, runWithApiKeyScope } from "./auth/scope.ts";
 import type { CoreContext } from "./context.ts";
 import { loadDataMap } from "./datamap/document.ts";
 import { DATA_MAP_MAX_BODY_BYTES, generateDataMap, parseDataMapRequest } from "./datamap/generate.ts";
@@ -38,10 +40,6 @@ function tenantFromHeaders(header: (name: string) => string | undefined): Retrie
   };
 }
 
-function digest(value: string) {
-  return createHash("sha256").update(value).digest();
-}
-
 function dataMapStatus(dir: string) {
   const { map, issue } = loadDataMap(dir);
   if (issue) return { found: true, valid: false, issue };
@@ -67,17 +65,12 @@ export function llmStatus(ctx: CoreContext) {
   return { configured: false, code: state.code, message: state.message };
 }
 
-/** Routes only the operator may call: approvals, rollback apply, guard authoring and the data map. */
+/** Control-plane routes: authoring, approvals, data map. Runtime keys get 403 admin_key_required. */
 function isAdminPath(path: string): boolean {
-  if (/^\/rollback\/[^/]+$/.test(path) || /^\/rollback\/[^/]+\/verify$/.test(path)) return false;
-  if (path.startsWith("/rollback/task/") && !/\/apply$/.test(path)) return false;
-  return /^\/approvals(\/|$)/.test(path) || /^\/rollback(\/|$)/.test(path) || /^\/guards(\/|$)/.test(path) || path === "/data-map";
-}
-
-/** Show and verify accept either key. Apply stays operator-only. */
-function isSharedRollbackPath(method: string, path: string): boolean {
-  return (method === "GET" && (/^\/rollback\/[^/]+$/.test(path) || path.startsWith("/rollback/task/")))
-    || (method === "POST" && (/^\/rollback\/[^/]+\/verify$/.test(path) || /^\/rollback\/task\/.+\/verify$/.test(path)));
+  return /^\/approvals(\/|$)/.test(path)
+    || /^\/guards(\/|$)/.test(path)
+    || /^\/routes(\/|$)/.test(path)
+    || path === "/data-map";
 }
 
 function taskIdFrom(c: { req: { param: (name: string) => string } }): string {
@@ -103,8 +96,6 @@ function approverOf(header: (name: string) => string | undefined): string {
 }
 
 export function createApp(ctx: CoreContext) {
-  const agentDigest = digest(ctx.env.apiKey);
-  const adminDigest = ctx.env.adminKey ? digest(ctx.env.adminKey) : null;
   const app = new Hono();
 
   app.use(async (c, next) => runWithTraceparent(c.req.header("traceparent"), () => next()));
@@ -122,28 +113,27 @@ export function createApp(ctx: CoreContext) {
   app.use("*", async (c, next) => {
     const key = apiKeyOf((name) => c.req.header(name));
     if (!key) throw new HttpError(401, "missing_api_key", "Send CLAIX_API_KEY in the x-api-key header or as a Bearer token in Authorization.");
-    const given = digest(key);
-    // Both digests are always compared, so timing does not reveal which scope a key almost matched.
-    const isAgent = timingSafeEqual(given, agentDigest);
-    const isAdmin = adminDigest ? timingSafeEqual(given, adminDigest) : false;
-    if (!isAgent && !isAdmin) throw new HttpError(401, "invalid_api_key", "Invalid API key.");
-    if (isSharedRollbackPath(c.req.method, c.req.path)) {
-      // Either valid key may inspect a rollback. Apply stays operator-only.
-    } else if (isAdminPath(c.req.path)) {
-      if (!ctx.env.adminKey) {
-        throw new HttpError(403, "admin_disabled", "This endpoint needs CLAIX_ADMIN_KEY, which is not set. Set it on the server and send it in x-api-key.");
+    const resolved = resolveApiKey(ctx.env.apiKeys, key);
+    if (!resolved) throw new HttpError(401, "invalid_api_key", "Invalid API key.");
+    return runWithApiKeyScope(resolved, async () => {
+      if (isAdminPath(c.req.path)) {
+        if (!hasAdminKey(ctx.env.apiKeys)) {
+          ctx.tracer.write({ kind: "auth.denied", code: "admin_disabled", path: c.req.path });
+          throw new HttpError(403, "admin_disabled", "This endpoint needs an admin API key (CLAIX_ADMIN_API_KEY), which is not set.");
+        }
+        if (resolved.role !== "admin") {
+          ctx.tracer.write({ kind: "auth.denied", code: "admin_key_required", path: c.req.path });
+          throw new HttpError(403, "admin_key_required", "This endpoint needs an admin API key. A runtime key cannot author routes or guards, change config, or approve writes.");
+        }
       }
-      if (!isAdmin) throw new HttpError(403, "insufficient_scope", "This endpoint needs the operator key (CLAIX_ADMIN_KEY). The agent key (CLAIX_API_KEY) cannot approve, apply rollbacks, author guards or write the data map.");
-    } else if (c.req.path !== "/status" && !isAgent) {
-      throw new HttpError(403, "insufficient_scope", "The operator key (CLAIX_ADMIN_KEY) is for administration. Agents call this endpoint with CLAIX_API_KEY.");
-    }
-    if (c.req.path.startsWith("/rollback/task/")) {
-      const rest = c.req.path.slice("/rollback/task/".length).replace(/\/(?:verify|apply)$/, "");
-      if (!rest.trim() || rest.length > 200 || /[\u0000-\u001f\u007f]/.test(rest)) {
-        throw new HttpError(400, "invalid_task_id", "task_id is empty, too long, or contains control characters.");
+      if (c.req.path.startsWith("/rollback/task/")) {
+        const rest = c.req.path.slice("/rollback/task/".length).replace(/\/(?:verify|apply)$/, "");
+        if (!rest.trim() || rest.length > 200 || /[\u0000-\u001f\u007f]/.test(rest)) {
+          throw new HttpError(400, "invalid_task_id", "task_id is empty, too long, or contains control characters.");
+        }
       }
-    }
-    await next();
+      await next();
+    });
   });
 
   app.get("/approvals", (c) => {
@@ -174,8 +164,10 @@ export function createApp(ctx: CoreContext) {
       const record = ctx.approvals.get(id);
       if (!record) throw new HttpError(404, "approval_unknown", "No approval with that id.");
       if (!ok) throw new HttpError(409, "approval_not_pending", `That approval is ${record.status} and can no longer be ${action === "approve" ? "approved" : "rejected"}.`, { status: record.status });
-      ctx.log.info(`approval.${action}d`, { decision_id: id, by });
-      return c.json({ ok: true, approval: approvalView(record) });
+      const auth = currentApiKeyScope();
+      ctx.tracer.write({ kind: "approval.decide", action, decision_id: id });
+      ctx.log.info(`approval.${action}d`, { decision_id: id, by, api_key_role: auth?.role ?? "admin", api_key_id: auth?.id ?? null });
+      return c.json({ ok: true, approval: approvalView(record), api_key_role: auth?.role ?? "admin" });
     });
   }
 
@@ -209,7 +201,7 @@ export function createApp(ctx: CoreContext) {
     },
     traces: ctx.env.traces,
     guard: { unmatched: ctx.env.guardUnmatched },
-    admin: { enabled: ctx.env.adminKey !== null, approvals_persistent: ctx.approvals.persistent },
+    admin: { enabled: hasAdminKey(ctx.env.apiKeys), approvals_persistent: ctx.approvals.persistent },
   }));
 
   app.post("/check-sql", async (c) => {
@@ -231,8 +223,10 @@ export function createApp(ctx: CoreContext) {
   });
 
   app.post("/rollback/task/:taskId{.+}/verify", async (c) => {
-    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name)), { requirePrincipal: false });
-    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyTaskRollback(ctx, taskIdFrom(c), taskTenantOf(ctx, (name) => c.req.header(name))));
+    const raw = await c.req.text();
+    const payload = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name), payload), { requirePrincipal: false });
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyTaskRollback(ctx, taskIdFrom(c), { allowPartial: payload.allow_partial === true, allowLossy: payload.allow_lossy === true, ...taskTenantOf(ctx, (name) => c.req.header(name)) }));
     if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
     const { ok: _ok, ...body } = result;
     return c.json(body);
@@ -267,7 +261,7 @@ export function createApp(ctx: CoreContext) {
     const payload = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
     const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name), payload), { requirePrincipal: false });
     const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyStoredRollback(ctx, c.req.param("id"), { allowLossy: payload.allow_lossy === true }));
-    if (!result.ok) return c.json({ error: result.code, message: result.message, ...("drifted" in result && result.drifted ? { drifted: result.drifted } : {}) }, result.status as 400);
+    if (!result.ok) return c.json({ error: result.code, message: result.message, ...("drifted" in result && result.drifted ? { drifted: result.drifted } : {}), ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
     const { ok: _ok, ...body } = result;
     return c.json(body);
   });
@@ -296,6 +290,7 @@ export function createApp(ctx: CoreContext) {
         message: result.message,
         ...(result.drifted ? { drifted: result.drifted } : {}),
         ...(result.failed_invariants ? { failed_invariants: result.failed_invariants } : {}),
+        ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}),
       }, result.status as 400);
     }
     return c.json(result);
@@ -319,6 +314,17 @@ export function createApp(ctx: CoreContext) {
     const body = await readJsonObject(c, AUTHOR_MAX_BODY_BYTES);
     return c.json(await authorGuard(ctx, parseAuthorRequest(body)));
   });
+
+  app.get("/routes", (c) => c.json(listAuthoring(ctx, "routes")));
+  app.get("/guards", (c) => c.json(listAuthoring(ctx, "guards")));
+  app.get("/routes/:name", (c) => c.json(showAuthoring(ctx, "routes", c.req.param("name"))));
+  app.get("/guards/:name", (c) => c.json(showAuthoring(ctx, "guards", c.req.param("name"))));
+  for (const method of ["POST", "PUT"] as const) {
+    app.on(method, "/routes/:name", async (c) => c.json(await upsertAuthoring(ctx, "routes", c.req.param("name"), await readJsonObject(c, 1_048_576))));
+    app.on(method, "/guards/:name", async (c) => c.json(await upsertAuthoring(ctx, "guards", c.req.param("name"), await readJsonObject(c, 1_048_576))));
+  }
+  app.delete("/routes/:name", async (c) => c.json(await deleteAuthoring(ctx, "routes", c.req.param("name"))));
+  app.delete("/guards/:name", async (c) => c.json(await deleteAuthoring(ctx, "guards", c.req.param("name"))));
 
   app.post("/data-map", async (c) => {
     const body = await readJsonObject(c, DATA_MAP_MAX_BODY_BYTES);
@@ -354,6 +360,7 @@ export function createApp(ctx: CoreContext) {
       actorId: actor,
       taskId: task,
       identity: identityFromHttp((name) => c.req.header(name)),
+      role: currentApiKeyScope()?.role ?? "runtime",
     });
     return response ? c.json(response) : c.body(null, 202);
   });

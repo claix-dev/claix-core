@@ -47,6 +47,8 @@ test("live postgres DROP TABLE and DROP COLUMN three capture paths", { skip: !en
     const full = await inverse("postgres", query, "DROP TABLE inv_items", "public");
     assert.equal(full.rollbackFidelity, "full");
     assert.match(full.sql, /OVERRIDING SYSTEM VALUE/i);
+    assert.match(full.sql, /INSERT INTO\s+\S+\s+\(/i);
+    assert.doesNotMatch(full.sql, /INSERT INTO\s+\S+\s+VALUES/i);
     await sql.unsafe("create table inv_bulky (id int primary key, payload text not null)");
     for (let i = 0; i < 40; i++) await sql`insert into inv_bulky (id, payload) values (${i}, ${"x".repeat(80)})`;
     const lossy = await inverse("postgres", query, "DROP TABLE inv_bulky", "public", { maxCaptureBytes: 400, allowLossy: true });
@@ -82,6 +84,8 @@ async function mysqlInverse(port: number, engine: "mysql" | "mariadb") {
     assert.equal(full.rollbackFidelity, "full");
     assert.match(full.sql, /AUTO_INCREMENT/i);
     assert.match(full.sql, /INSERT INTO/i);
+    assert.match(full.sql, /INSERT INTO\s+\S+\s+\(/i);
+    assert.doesNotMatch(full.sql, /INSERT INTO\s+\S+\s+VALUES/i);
     await admin.query("create table inv_bulky (id int primary key, payload varchar(80) not null)");
     for (let i = 0; i < 40; i++) await admin.query("insert into inv_bulky (id, payload) values (?, ?)", [i, "x".repeat(80)]);
     const lossy = await inverse(engine, query, "DROP TABLE inv_bulky", "shop", { maxCaptureBytes: 400, allowLossy: true });
@@ -155,6 +159,8 @@ test("live sqlserver DROP TABLE, DROP COLUMN and named default constraints", { s
       assert.match(full.sql, /IDENTITY/i);
       assert.match(full.sql, /DF_inv_items_status/i);
       assert.match(full.sql, /IDENTITY_INSERT/i);
+      assert.match(full.sql, /INSERT INTO\s+\S+\s+\(/i);
+      assert.doesNotMatch(full.sql, /INSERT INTO\s+\S+\s+VALUES/i);
       const lossy = await inverse("sqlserver", query, "DROP TABLE dbo.inv_bulky", "dbo", { maxCaptureBytes: 400, allowLossy: true });
       assert.equal(lossy.rollbackFidelity, "schema_only");
       await assert.rejects(

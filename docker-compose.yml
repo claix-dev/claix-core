@@ -23,7 +23,7 @@ services:
       # CLAIX_BIND is 0.0.0.0 inside the container, so the demo keys need the flag below;
       # remove the flag and set real keys before you publish the port anywhere else.
       CLAIX_API_KEY: ${CLAIX_API_KEY:-quickstart-key-change-me}
-      CLAIX_ADMIN_KEY: ${CLAIX_ADMIN_KEY:-quickstart-admin-key-change-me}
+      CLAIX_ADMIN_API_KEY: ${CLAIX_ADMIN_API_KEY:-${CLAIX_ADMIN_KEY:-quickstart-admin-key-change-me}}
       CLAIX_ALLOW_QUICKSTART_KEY: ${CLAIX_ALLOW_QUICKSTART_KEY:-true}
       CLAIX_GUARD_UNMATCHED: ${CLAIX_GUARD_UNMATCHED:-deny}
       CLAIX_DB_ENGINE: postgres

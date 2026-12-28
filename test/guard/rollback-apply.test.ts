@@ -134,11 +134,12 @@ test("GET /rollback/:id and POST /rollback/:id/verify accept either key and keep
   assert.deepEqual(drifted.body.drifted, [["2"]]);
   assert.ok(!JSON.stringify(drifted.body.drifted).includes("i:"));
 
-  assert.equal((await call("POST", `/rollback/${id}/apply`)).body.error, "insufficient_scope");
+  const driftedApply = await call("POST", `/rollback/${id}/apply`);
+  assert.equal(driftedApply.body.error, "rollback_drifted");
   assert.equal((await call("GET", `/rollback/${id}`, undefined, null)).status, 401);
 });
 
-test("GET /rollback/:id and POST /rollback/:id/verify work without CLAIX_ADMIN_KEY; apply stays off", async () => {
+test("GET /rollback/:id and POST /rollback/:id/verify work without CLAIX_ADMIN_KEY; runtime apply stays available", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "claix-rb-http-noadmin-"));
   const file = path.join(dir, "app.sqlite");
   seed(file);
@@ -149,8 +150,8 @@ test("GET /rollback/:id and POST /rollback/:id/verify work without CLAIX_ADMIN_K
   assert.equal((await call("GET", `/rollback/${id}`)).status, 200);
   assert.equal((await call("POST", `/rollback/${id}/verify`)).body.status, "ready_to_revert");
   const applied = await call("POST", `/rollback/${id}/apply`);
-  assert.equal(applied.status, 403);
-  assert.equal(applied.body.error, "admin_disabled");
+  assert.equal(applied.status, 200, JSON.stringify(applied.body));
+  assert.equal(applied.body.status, "applied");
 });
 
 test("rollback apply refuses write_not_applied", async () => {

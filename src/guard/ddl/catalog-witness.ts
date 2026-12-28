@@ -133,6 +133,21 @@ export function statementFingerprint(sql: string): string {
   return createHash("sha256").update(normalized).digest("hex");
 }
 
+function sqliteCanonicalSql(sql: string | null | undefined): string | null | undefined {
+  if (sql == null) return sql;
+  return sql.replace(/"([A-Za-z_][\w$]*)"/g, "$1");
+}
+
+function sqliteCanonicalObject(object: CatalogObject): CatalogObject {
+  return {
+    ...object,
+    definition: sqliteCanonicalSql(object.definition) ?? object.definition,
+    viewDefinition: sqliteCanonicalSql(object.viewDefinition) ?? object.viewDefinition,
+    indexes: object.indexes?.map((index) => ({ ...index, definition: sqliteCanonicalSql(index.definition) ?? index.definition })),
+    dependencies: object.dependencies?.map((item) => sqliteCanonicalSql(item) ?? item),
+  };
+}
+
 function sortValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortValue);
   if (!value || typeof value !== "object") return value;
@@ -150,11 +165,12 @@ export function catalogWitnessHash(input: {
 }): string {
   const objects = [...input.objects]
     .map(({ showCreateRaw: _raw, ...rest }) => {
-      if (!rest.columns?.length) return rest;
-      const columns = [...rest.columns]
+      const canonical = input.dialect === "sqlite" ? sqliteCanonicalObject(rest) : rest;
+      if (!canonical.columns?.length) return canonical;
+      const columns = [...canonical.columns]
         .sort((a, b) => a.ordinalPosition - b.ordinalPosition)
         .map((column, index) => ({ ...column, ordinalPosition: index + 1 }));
-      return { ...rest, columns };
+      return { ...canonical, columns };
     })
     .sort((a, b) =>
       `${a.kind}\0${a.schema}\0${a.name}\0${a.signature ?? ""}`.localeCompare(`${b.kind}\0${b.schema}\0${b.name}\0${b.signature ?? ""}`),

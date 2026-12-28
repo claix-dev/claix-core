@@ -3,6 +3,8 @@ import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs
 import path from "node:path";
 import YAML from "yaml";
 import { isLocalHost, type SsrfPolicy } from "./db/net.ts";
+import { loadNamedApiKeys } from "./auth/load.ts";
+import { apiKeysEqual, hasAdminKey, type ApiKeyRecord } from "./auth/keys.ts";
 
 export type Engine = "postgres" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
 export type SslMode = "disable" | "require" | "verify-full";
@@ -43,10 +45,12 @@ export type LogLevel = "debug" | "info" | "warn";
 export type GuardUnmatched = "allow" | "deny";
 
 export type CoreEnv = {
-  /** The agent credential: check-sql, retrieve and mcp. It cannot approve, apply, author or write the data map. */
+  /** The agent credential: check-sql, retrieve, mcp and rollback. Legacy CLAIX_API_KEY is always runtime. */
   apiKey: string;
-  /** The operator credential: approvals, rollback apply, guard authoring and the data map. Null disables those endpoints. */
+  /** The operator credential: authoring, approvals and config audit. Null disables those endpoints. */
   adminKey: string | null;
+  /** Every configured key with its role. Secrets stay in this process; traces record id and role only. */
+  apiKeys: ApiKeyRecord[];
   /** Deny every Guard check that arrives without a tenant, even when claix/tenant.yaml does not exist. */
   requireTenant: boolean;
   bind: string;
@@ -257,10 +261,13 @@ function looksWeak(key: string): boolean {
 }
 
 /** Passwords long enough to redact from errors, logs and doctor output. */
-export function configuredSecrets(env: { db: DbSettings | null; ddlDb: DbSettings | null }): string[] {
+export function configuredSecrets(env: { db: DbSettings | null; ddlDb: DbSettings | null; apiKey?: string; adminKey?: string | null; apiKeys?: ApiKeyRecord[] }): string[] {
   const secrets: string[] = [];
   for (const db of [env.db, env.ddlDb]) {
     if (db && db.engine !== "sqlite" && db.password.length >= 4) secrets.push(db.password);
+  }
+  for (const key of [env.apiKey, env.adminKey, ...(env.apiKeys ?? []).map((item) => item.key)]) {
+    if (key && key.length >= 4) secrets.push(key);
   }
   return secrets;
 }
@@ -414,15 +421,39 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   const apiKey = secret(source, "CLAIX_API_KEY", issues);
   if (!apiKey) issues.push("CLAIX_API_KEY is not set. Run `claix init` to generate one, or set it in the environment.");
   else if (apiKey.length < 16) issues.push("CLAIX_API_KEY must be at least 16 characters.");
-  const adminKey = secret(source, "CLAIX_ADMIN_KEY", issues);
-  if (adminKey !== null) {
-    if (adminKey.length < 16) issues.push("CLAIX_ADMIN_KEY must be at least 16 characters.");
-    else if (adminKey === apiKey) issues.push("CLAIX_ADMIN_KEY must differ from CLAIX_API_KEY: the agent key must never be able to approve writes.");
+  const adminApiKey = secret(source, "CLAIX_ADMIN_API_KEY", issues);
+  const adminLegacy = secret(source, "CLAIX_ADMIN_KEY", issues);
+  if (adminApiKey && adminLegacy && !apiKeysEqual(adminApiKey, adminLegacy)) {
+    issues.push("CLAIX_ADMIN_API_KEY and CLAIX_ADMIN_KEY are both set and differ. Keep one admin secret.");
+  }
+  const adminKey = adminApiKey ?? adminLegacy;
+  const adminName = adminApiKey ? "CLAIX_ADMIN_API_KEY" : "CLAIX_ADMIN_KEY";
+  if (adminKey !== null && adminKey.length < 16) issues.push(`${adminName} must be at least 16 characters.`);
+  const configDir = path.resolve(cwd, value(source, "CLAIX_CONFIG_DIR") ?? "./claix");
+  const namedKeys = loadNamedApiKeys(source, configDir, issues);
+  const apiKeys: ApiKeyRecord[] = [];
+  if (apiKey && apiKey.length >= 16) apiKeys.push({ id: "runtime", key: apiKey, role: "runtime" });
+  // Least privilege: a shared secret stays runtime and never becomes admin.
+  if (adminKey && adminKey.length >= 16 && apiKey && !apiKeysEqual(adminKey, apiKey)) {
+    apiKeys.push({ id: "admin", key: adminKey, role: "admin" });
+  }
+  for (const named of namedKeys) {
+    const clash = apiKeys.find((item) => apiKeysEqual(item.key, named.key));
+    if (clash && clash.role !== named.role) {
+      issues.push(`API key id "${named.id}" collides with "${clash.id}" under a different role.`);
+      continue;
+    }
+    if (clash) continue;
+    if (apiKeys.some((item) => item.id === named.id)) {
+      issues.push(`API key id "${named.id}" is already used.`);
+      continue;
+    }
+    apiKeys.push(named);
   }
   const bind = value(source, "CLAIX_BIND") ?? "127.0.0.1";
   const allowQuickstartKey = flag(source, "CLAIX_ALLOW_QUICKSTART_KEY", false, issues);
   if (!isLoopbackBind(bind) && !allowQuickstartKey) {
-    for (const [name, key] of [["CLAIX_API_KEY", apiKey], ["CLAIX_ADMIN_KEY", adminKey]] as const) {
+    for (const [name, key] of [["CLAIX_API_KEY", apiKey], [adminName, adminKey]] as const) {
       if (key && looksWeak(key)) {
         issues.push(`${name} is a placeholder key and CLAIX_BIND=${bind} is not loopback. Generate a real key (claix init), or set CLAIX_ALLOW_QUICKSTART_KEY=true only for a local demo.`);
       }
@@ -455,6 +486,7 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   const { db, dbIssues } = readDb(source, issues, cwd);
   const hidden: string[] = [];
   if (db && db.engine !== "sqlite") hidden.push(db.password);
+  for (const item of apiKeys) hidden.push(item.key);
   const ddlDb = readDdlDsn(source, cwd, db, issues, hidden);
 
   const llm: LlmSettings = {
@@ -468,11 +500,12 @@ export function readEnv(source: Source = process.env, cwd = process.cwd()): Core
   if (issues.length > 0) throw new EnvError(issues.map((issue) => hideSecrets(issue, hidden)));
   return {
     apiKey: apiKey!,
-    adminKey,
+    adminKey: hasAdminKey(apiKeys) ? (apiKeys.find((item) => item.role === "admin")?.key ?? null) : null,
+    apiKeys,
     requireTenant,
     bind,
     port,
-    configDir: path.resolve(cwd, value(source, "CLAIX_CONFIG_DIR") ?? "./claix"),
+    configDir,
     dataDir: path.resolve(cwd, value(source, "CLAIX_DATA_DIR") ?? "./data"),
     logLevel: logLevel!,
     traces,

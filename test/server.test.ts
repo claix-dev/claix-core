@@ -118,7 +118,7 @@ test("C1: the agent cannot redeem its own needs_approval; only the operator move
   // the agent key is not an approver
   const forged = await call("POST", "/approvals/self-approve/approve", {});
   assert.equal(forged.status, 403);
-  assert.equal(forged.body.error, "insufficient_scope");
+  assert.equal(forged.body.error, "admin_key_required");
   assert.equal(ctx.approvals.get("self-approve")?.status, "pending");
 
   const rejected = await callAdmin("POST", "/approvals/self-approve/reject", { note: "no" });
@@ -140,20 +140,21 @@ test("C1: an approval is bound to tenant, actor and guard revision", async () =>
   assert.equal((await call("POST", "/check-sql", { ...body, decision_id: "tenanted" })).body.code, "approval_tenant_mismatch");
 });
 
-test("H1: the agent key cannot reach admin routes and the admin key cannot call agent routes", async () => {
+test("H1: the runtime key cannot reach admin routes; the admin key can operate runtime", async () => {
   const { call, callAdmin } = testApp();
-  for (const [method, route] of [["GET", "/approvals"], ["POST", "/rollback/abcdef12/apply"], ["POST", "/guards/author"], ["POST", "/data-map"]] as const) {
+  for (const [method, route] of [["GET", "/approvals"], ["POST", "/guards/author"], ["POST", "/data-map"], ["GET", "/routes"], ["GET", "/guards"]] as const) {
     const res = await call(method, route, method === "POST" ? {} : undefined);
     assert.equal(res.status, 403, `${method} ${route}`);
-    assert.equal(res.body.error, "insufficient_scope");
+    assert.equal(res.body.error, "admin_key_required");
   }
   assert.equal((await callAdmin("GET", "/approvals")).status, 200);
-  assert.equal((await callAdmin("POST", "/check-sql", { sql: "select 1" })).body.error, "insufficient_scope");
+  assert.notEqual((await callAdmin("POST", "/check-sql", { sql: "select 1" })).status, 403);
   assert.equal((await callAdmin("GET", "/status")).status, 200, "status answers to both");
-  assert.notEqual((await call("GET", "/rollback/abcdef12")).body.error, "insufficient_scope");
-  assert.notEqual((await callAdmin("GET", "/rollback/abcdef12")).body.error, "insufficient_scope");
-  assert.notEqual((await call("POST", "/rollback/abcdef12/verify")).body.error, "insufficient_scope");
-  assert.notEqual((await callAdmin("POST", "/rollback/abcdef12/verify")).body.error, "insufficient_scope");
+  assert.notEqual((await call("GET", "/rollback/abcdef12")).body.error, "admin_key_required");
+  assert.notEqual((await callAdmin("GET", "/rollback/abcdef12")).body.error, "admin_key_required");
+  assert.notEqual((await call("POST", "/rollback/abcdef12/verify")).body.error, "admin_key_required");
+  assert.notEqual((await callAdmin("POST", "/rollback/abcdef12/verify")).body.error, "admin_key_required");
+  assert.notEqual((await call("POST", "/rollback/abcdef12/apply")).body.error, "admin_key_required");
 });
 
 test("H1: without CLAIX_ADMIN_KEY the admin endpoints are off, not open", async () => {

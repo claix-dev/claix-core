@@ -115,7 +115,7 @@ rules:
 
 Every action on every target must be covered. `TRUNCATE` on a table that has a `delete` guard is denied unless a `truncate` permission covers it. `SET ROLE`, `SET search_path`, `SET row_security = off`, `COPY` to a file or program, `LOCK`, `CREATE EXTENSION`, and MySQL `LOAD DATA` / `INTO OUTFILE` are always denied once any guard exists. No rule can allow them.
 
-`POST /guards/author` (operator key `CLAIX_ADMIN_KEY`, not the agent key) with `"save": true` writes the YAML and the server reloads it. `"save": false` (the default) only returns the draft. Editing an existing guard rewrites only `description`, `prompt`, `needs_approval_prompt` and `rules`: `enabled`, `rollback*`, `execute_on_allow` and `tables` are kept, and the same file (`.yaml`, `.yml` or `.json`) is updated.
+`POST /guards/author` (admin key `CLAIX_ADMIN_API_KEY`, not the runtime key) with `"save": true` writes the YAML and the server reloads it. `"save": false` (the default) only returns the draft. Editing an existing guard rewrites only `description`, `prompt`, `needs_approval_prompt` and `rules`: `enabled`, `rollback*`, `execute_on_allow` and `tables` are kept, and the same file (`.yaml`, `.yml` or `.json`) is updated.
 
 ## What the checker returns
 

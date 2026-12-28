@@ -21,7 +21,9 @@ test("C1/H1 env: the admin key is separate, long enough and never the agent key"
   assert.equal(readEnv(KEYS).adminKey, KEYS.CLAIX_ADMIN_KEY);
   assert.equal(readEnv({ CLAIX_API_KEY: KEYS.CLAIX_API_KEY }).adminKey, null, "no admin key: admin endpoints are off");
   assert.throws(() => readEnv({ ...KEYS, CLAIX_ADMIN_KEY: "short" }), /CLAIX_ADMIN_KEY must be at least 16/);
-  assert.throws(() => readEnv({ ...KEYS, CLAIX_ADMIN_KEY: KEYS.CLAIX_API_KEY }), /must differ from CLAIX_API_KEY/);
+  const collided = readEnv({ ...KEYS, CLAIX_ADMIN_KEY: KEYS.CLAIX_API_KEY });
+  assert.equal(collided.adminKey, null, "a shared secret stays runtime and never becomes admin");
+  assert.equal(collided.apiKeys.every((item) => item.role === "runtime"), true);
 });
 
 test("L6 env: a placeholder key is refused off loopback unless the demo flag is set", () => {

@@ -42,6 +42,29 @@ test("SQL Server CAS keeps a SARGable VARCHAR PK equality and adds a hex filter"
   assert.deepEqual(batches[0].params.slice(0, 2), ["ord_123", "ord_123"]);
 });
 
+test("SQL Server CAS casts decimal driver text before the binary compare", () => {
+  const batches = buildCasBatches({
+    dialect: "sqlserver",
+    sql: "update orders set amount = 3 where id = 2",
+    params: [],
+    live: {
+      schema: "dbo",
+      name: "orders",
+      kind: "table",
+      columns: [
+        { name: "id", type: "int", cast: "int", generated: false, isPrimaryKey: true },
+        { name: "amount", type: "numeric", cast: "decimal(38,10)", generated: false, isPrimaryKey: false },
+      ],
+    },
+    columns: ["id", "amount"],
+    rows: [{ pk: [2], values: { id: 2, amount: "890.50" } }],
+  });
+  assert.equal(batches.length, 1);
+  assert.match(batches[0].sql, /CAST\(\[dbo\]\.\[orders\]\.\[amount\] AS decimal\(38,10\)\)/);
+  assert.match(batches[0].sql, /CAST\(@p2 AS decimal\(38,10\)\)/);
+  assert.deepEqual(batches[0].params, [2, "890.50"]);
+});
+
 async function mysqlUp(port: number): Promise<boolean> {
   try {
     const conn = await mysql.createConnection({

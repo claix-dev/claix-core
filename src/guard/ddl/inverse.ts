@@ -365,6 +365,62 @@ async function restoreTable(input: SynthesizeInput, object: CatalogObject, withR
   return { sql, fidelity: "full", rows: captured.rowCount, relaxed: false };
 }
 
+function sqliteTempTableName(name: string): string {
+  return `${name}__claix_rb`;
+}
+
+function sqliteTableNameToken(definition: string): string | null {
+  const match = /^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:(?:"(?:[^"]|"")+")|(?:`[^`]+`)|(?:\[[^\]]+\])|(?:[A-Za-z_][\w$]*))\s*\.\s*)?((?:"(?:[^"]|"")+")|(?:`[^`]+`)|(?:\[[^\]]+\])|(?:[A-Za-z_][\w$]*))/i.exec(definition);
+  return match?.[1] ?? null;
+}
+
+function sqliteRewriteCreateTable(definition: string, toName: string): string {
+  const rewritten = definition.replace(
+    /^(\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)(?:(?:(?:"(?:[^"]|"")+")|(?:`[^`]+`)|(?:\[[^\]]+\])|(?:[A-Za-z_][\w$]*))\s*\.\s*)?((?:"(?:[^"]|"")+")|(?:`[^`]+`)|(?:\[[^\]]+\])|(?:[A-Za-z_][\w$]*))/i,
+    `$1${toName}`,
+  );
+  if (rewritten === definition) unsupported("The SQLite CREATE TABLE definition could not be rewritten for a safe rebuild.");
+  return rewritten.replace(/;+\s*$/, "");
+}
+
+async function sqliteRebuildAfterDropColumn(
+  input: SynthesizeInput,
+  table: CatalogObject,
+): Promise<{ sql: string[]; fidelity: RollbackFidelity; rows: number; relaxed: boolean }> {
+  if (!table.definition) unsupported("The SQLite table definition is missing from the catalog snapshot.");
+  const temp = sqliteTempTableName(table.name);
+  const originalToken = sqliteTableNameToken(table.definition) ?? quote("sqlite", table.name);
+  const schemaSql = [sqliteRewriteCreateTable(table.definition, temp)];
+  const columns = storedColumns(table);
+  const captured = await captureRows({
+    engine: input.engine,
+    query: input.query,
+    object: table,
+    columns: columns.map((column) => column.name),
+    maxCaptureBytes: input.maxCaptureBytes,
+    used: schemaSql.reduce((sum, line) => sum + bytes(line) + 1, 0),
+    emit: (row) => insertSql(input.engine, { ...table, name: temp }, columns, row),
+  });
+  if (captured.overflow) {
+    lossyOrDeny(input.allowLossy, "The table data exceeds max_capture_bytes.");
+    return { sql: [], fidelity: "schema_only", rows: 0, relaxed: false };
+  }
+  const sql = [...schemaSql, ...captured.statements];
+  sql.push(`DROP TABLE ${originalToken}`);
+  sql.push(`ALTER TABLE ${temp} RENAME TO ${originalToken}`);
+  for (const index of table.indexes ?? []) {
+    if (index.primary || !index.definition) continue;
+    sql.push(index.definition.replace(/;+\s*$/, ""));
+  }
+  for (const dep of table.dependencies ?? []) {
+    const kind = dep.split(":")[0];
+    if (kind !== "trigger") continue;
+    const triggerSql = dep.split(":").slice(2).join(":");
+    if (triggerSql) sql.push(triggerSql.replace(/;+\s*$/, ""));
+  }
+  return { sql, fidelity: "full", rows: captured.rowCount, relaxed: false };
+}
+
 function dropColumnName(sql: string): string | null {
   const match = /\bdrop\s+column\s+(?:if\s+exists\s+)?([A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\])/i.exec(sql);
   return match ? unquoteIdent(match[1]) : null;
@@ -503,9 +559,8 @@ export async function synthesizeDdlInverse(input: SynthesizeInput): Promise<DdlI
       }
       let sqliteRebuilt = false;
       if (input.engine === "sqlite" && fidelity !== "schema_only" && table.definition) {
-        const restored = await restoreTable(input, table, true);
+        const restored = await sqliteRebuildAfterDropColumn(input, table);
         if (restored.fidelity === "full") {
-          lines.push(`DROP TABLE ${qn(input.engine, table.schema, table.name)}`);
           lines.push(...restored.sql);
           fidelity = restored.fidelity;
           relaxed = restored.relaxed;

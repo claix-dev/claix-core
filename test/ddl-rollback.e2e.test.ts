@@ -385,6 +385,183 @@ test("MySQL mixed saga resumes from the failed schema step", { skip: !(live && (
   }
 });
 
+test("sqlite DROP COLUMN rebuild keeps child CASCADE rows and the secondary index", { skip: engine !== "sqlite" }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-ddl-fk-"));
+  writeGuards(dir);
+  const file = path.join(dir, "app.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec(`
+    pragma foreign_keys = on;
+    create table ddl_parent (id integer primary key, name text not null, note text);
+    create index idx_ddl_parent_name on ddl_parent (name);
+    create table ddl_child (id integer primary key, parent_id integer not null references ddl_parent(id) on delete cascade);
+    insert into ddl_parent values (1, 'a', 'kept');
+    insert into ddl_child values (1, 1);
+  `);
+  db.close();
+  const app = testApp(sqliteEnv(file), dir);
+  try {
+    const dropped = await app.call("POST", "/check-sql", { sql: "ALTER TABLE ddl_parent DROP COLUMN note" });
+    assert.equal(dropped.body.executed, true, JSON.stringify(dropped.body));
+    assert.equal(dropped.body.rollback_fidelity, "full");
+    const applied = await app.callAdmin("POST", `/rollback/${dropped.body.rollback_id}/apply`, {});
+    assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    const liveDb = new DatabaseSync(file);
+    liveDb.exec("pragma foreign_keys = on");
+    const child = liveDb.prepare("select count(*) as n from ddl_child").get() as { n: number };
+    assert.equal(child.n, 1);
+    const index = liveDb.prepare("select name from sqlite_master where type = 'index' and name = 'idx_ddl_parent_name'").get() as { name: string } | undefined;
+    assert.equal(index?.name, "idx_ddl_parent_name");
+    const row = liveDb.prepare("select note from ddl_parent where id = 1").get() as { note: string };
+    assert.equal(row.note, "kept");
+    const broken = liveDb.prepare("pragma foreign_key_check").all();
+    assert.equal(broken.length, 0);
+    liveDb.close();
+  } finally {
+    await app.close();
+  }
+});
+
+test("mixed task sql concatenates N to 1 statements and allow_partial blocks same-object DDL", { skip: engine !== "sqlite" && !live }, async () => {
+  if (engine === "sqlserver" && !mssqlHealthy()) return;
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-ddl-sql-"));
+  writeGuards(dir);
+  const file = path.join(dir, "app.sqlite");
+  const env = engine === "sqlite" ? sqliteEnv(file) : liveEnv();
+  await seed(file);
+  const app = testApp(env, dir);
+  try {
+    const created = await app.call("POST", "/check-sql", { sql: engine === "sqlserver" ? "CREATE TABLE ddl_refunds (id int NOT NULL PRIMARY KEY, note nvarchar(40) NOT NULL)" : "CREATE TABLE ddl_refunds (id int primary key, note varchar(40) not null)", task_id: "sql-1" });
+    assert.equal(created.body.executed, true, JSON.stringify(created.body));
+    const inserted = await app.call("POST", "/check-sql", { sql: "INSERT INTO ddl_refunds (id, note) VALUES (1, 'r')", task_id: "sql-1" });
+    assert.equal(inserted.body.executed, true, JSON.stringify(inserted.body));
+    const shown = await app.callAdmin("GET", "/rollback/task/sql-1?sql=1");
+    assert.equal(shown.status, 200, JSON.stringify(shown.body));
+    assert.equal(typeof shown.body.sql, "string");
+    assert.match(shown.body.sql, /-- task_seq 2 /);
+    assert.match(shown.body.sql, /-- task_seq 1 /);
+    assert.ok(shown.body.sql.indexOf("-- task_seq 2 ") < shown.body.sql.indexOf("-- task_seq 1 "));
+    assert.match(shown.body.sql, /INSERT INTO|DELETE FROM/i);
+    if (engine === "sqlite") {
+      await app.close();
+      writeFileSync(path.join(dir, "rollback.yaml"), "allow_apply: true\nmax_capture_bytes: 64\n");
+      const lossyApp = testApp(env, dir);
+      try {
+        const fresh = await lossyApp.call("POST", "/check-sql", { sql: "CREATE TABLE ddl_fresh (id integer primary key, extra text not null)", task_id: "lossy-1" });
+        assert.equal(fresh.body.executed, true, JSON.stringify(fresh.body));
+        const db = new DatabaseSync(file);
+        db.exec("insert into ddl_fresh values (1, 'payload-overflow-row')");
+        db.close();
+        const dropped = await lossyApp.call("POST", "/check-sql", { sql: "ALTER TABLE ddl_fresh DROP COLUMN extra", task_id: "lossy-1" });
+        assert.equal(dropped.body.executed, true, JSON.stringify(dropped.body));
+        assert.equal(dropped.body.rollback_fidelity, "schema_only");
+        const lossySql = await lossyApp.callAdmin("GET", "/rollback/task/lossy-1?sql=1");
+        assert.equal(lossySql.status, 200, JSON.stringify(lossySql.body));
+        assert.match(lossySql.body.sql, /rollback_fidelity: schema_only/);
+      } finally {
+        await lossyApp.close();
+      }
+    } else {
+      await app.close();
+    }
+
+    writeFileSync(path.join(dir, "guards", "insert.yaml"), `
+operation: insert
+execute_on_allow: true
+rules:
+  - title: Insert
+    applies_to: ["*"]
+    effect: allow
+    allow_when: { op: lit, type: boolean, value: true }
+    deny_message: no
+`);
+    const partialApp = testApp(env, dir);
+    try {
+      const table = await partialApp.call("POST", "/check-sql", { sql: engine === "sqlserver" ? "CREATE TABLE ddl_gap (id int NOT NULL PRIMARY KEY, name nvarchar(40) NOT NULL)" : "CREATE TABLE ddl_gap (id int primary key, name varchar(40) not null)", task_id: "part-1" });
+      assert.equal(table.body.executed, true, JSON.stringify(table.body));
+      const gap = await partialApp.call("POST", "/check-sql", { sql: engine === "sqlserver" ? "INSERT INTO ddl_gap (id, name) VALUES (1, N'x')" : "INSERT INTO ddl_gap (id, name) VALUES (1, 'x')", task_id: "part-1" });
+      assert.equal(gap.body.executed, true, JSON.stringify(gap.body));
+      const blocked = await partialApp.callAdmin("POST", "/rollback/task/part-1/apply", { allow_partial: true });
+      assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
+      assert.equal(blocked.body.error, "task_rollback_partial_blocked");
+      assert.equal(blocked.body.failed_step?.code, "task_rollback_partial_blocked");
+    } finally {
+      await partialApp.close();
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("postgres mixed task undo injects FORCE RLS GUCs without SET LOCAL ROLE", { skip: !(live && engine === "postgres") }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "claix-ddl-force-"));
+  writeGuards(dir);
+  writeFileSync(path.join(dir, "rls_bridge.yaml"), `
+set_local:
+  app.user_id: principal_id
+require_principal: true
+`);
+  await admin(`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ddl_force_owner') THEN
+        CREATE ROLE ddl_force_owner LOGIN PASSWORD 'ddl_force_owner_dev' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+      ELSE
+        ALTER ROLE ddl_force_owner LOGIN PASSWORD 'ddl_force_owner_dev' NOSUPERUSER NOBYPASSRLS;
+      END IF;
+    END $$;
+    GRANT CONNECT ON DATABASE shop TO ddl_force_owner;
+    GRANT USAGE, CREATE ON SCHEMA public TO ddl_force_owner;
+    DROP TABLE IF EXISTS ddl_force_items;
+    CREATE TABLE ddl_force_items (
+      id int PRIMARY KEY,
+      user_id text NOT NULL,
+      status text NOT NULL
+    );
+    ALTER TABLE ddl_force_items OWNER TO ddl_force_owner;
+    INSERT INTO ddl_force_items VALUES (1, 'user-a', 'open');
+    ALTER TABLE ddl_force_items ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE ddl_force_items FORCE ROW LEVEL SECURITY;
+    CREATE POLICY ddl_force_owner_pol ON ddl_force_items
+      USING (user_id = current_setting('app.user_id', true))
+      WITH CHECK (user_id = current_setting('app.user_id', true));
+  `);
+  const app = testApp({
+    CLAIX_DB_ENGINE: "postgres",
+    CLAIX_DB_HOST: "127.0.0.1",
+    CLAIX_DB_PORT: "5432",
+    CLAIX_DB_NAME: "shop",
+    CLAIX_DB_USER: "ddl_force_owner",
+    CLAIX_DB_PASSWORD: "ddl_force_owner_dev",
+    CLAIX_DB_SSL: "disable",
+  }, dir);
+  const who = { "x-claix-principal-id": "user-a", "x-claix-agent-id": "support-bot" };
+  try {
+    const added = await app.call("POST", "/check-sql", { sql: "ALTER TABLE ddl_force_items ADD COLUMN note varchar(40)", task_id: "force-1" }, undefined, who);
+    assert.equal(added.body.executed, true, JSON.stringify(added.body));
+    const updated = await app.call("POST", "/check-sql", { sql: "UPDATE ddl_force_items SET status = 'held' WHERE id = 1", task_id: "force-1" }, undefined, who);
+    assert.equal(updated.body.executed, true, JSON.stringify(updated.body));
+    const verified = await app.callAdmin("POST", "/rollback/task/force-1/verify", {}, who);
+    assert.equal(verified.status, 200, JSON.stringify(verified.body));
+    assert.equal(verified.body.execution_model, "atomic_transaction");
+    const applied = await app.callAdmin("POST", "/rollback/task/force-1/apply", {}, who);
+    assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    assert.equal(applied.body.execution_model, "atomic_transaction");
+    const db = postgres("postgres://shop_owner:shop_owner_dev@127.0.0.1:5432/shop", { max: 1, prepare: false, onnotice: () => {} });
+    try {
+      const cols = await db`select column_name from information_schema.columns where table_name = 'ddl_force_items' and column_name = 'note'`;
+      assert.equal(cols.length, 0);
+      const row = await db`select status from ddl_force_items where id = 1`;
+      assert.equal(row[0]?.status, "open");
+    } finally {
+      await db.end({ timeout: 1 });
+    }
+  } finally {
+    await app.close();
+    await admin("DROP TABLE IF EXISTS ddl_force_items;");
+    await cleanup();
+  }
+});
+
 test("schema DROP COLUMN apply restores captured values or a relaxed schema", { skip: engine !== "sqlite" && !live }, async () => {
   if (engine === "sqlserver" && !mssqlHealthy()) return;
   const dir = mkdtempSync(path.join(tmpdir(), "claix-ddl-dropcol-"));
