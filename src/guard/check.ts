@@ -152,6 +152,9 @@ export type CheckInput = {
     principalId: string | null;
     primaryDatabase: string;
     database?: string;
+    /** When host or port differ, compare a live catalog identity from the primary DSN too. */
+    requireSharedCatalog?: boolean;
+    openPrimary?: <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => Promise<T>;
     open: <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => Promise<T>;
   };
 };
@@ -752,6 +755,7 @@ function decideStructural(
 }
 
 const PG_POLICIES_SQL = "select schemaname, tablename, policyname, qual, with_check from pg_catalog.pg_policies where schemaname = $1 and tablename = $2";
+const PG_POLICIES_SCHEMA_SQL = "select schemaname, tablename, policyname, qual, with_check from pg_catalog.pg_policies where schemaname = $1";
 
 /**
  * Managed schema changes are fenced here and still not executed.
@@ -773,7 +777,8 @@ async function fenceManagedDdl(
   });
   const forbidden = ddlForbiddenStatement(input.sql);
   if (forbidden) return deny(forbidden.code, forbidden.reason);
-  if (!managed && !advisoryRls) return null;
+  const definer = /\b(?:security\s+definer|sql\s+security\s+definer|execute\s+as|definer\s*=)/i.test(input.sql);
+  if (!managed && !advisoryRls && !definer) return null;
   let rls = input.rlsPolicies;
   if (rls === undefined && input.dialect === "postgres" && managedDdlNeedsRlsCatalog(input.sql, analysis)) {
     try {
@@ -782,11 +787,14 @@ async function fenceManagedDdl(
         return work((sql, params = []) => session.planRead!(sql, params));
       }));
       rls = await read(async (query) => {
-        if (analysis.targets.length === 0) throw new Error("pg_policies");
         const rows: Record<string, unknown>[] = [];
-        for (const target of analysis.targets) {
-          const schema = target.schema ?? input.sessionSchema;
-          rows.push(...await query(PG_POLICIES_SQL, [schema, target.name]));
+        if (analysis.targets.length === 0) {
+          rows.push(...await query(PG_POLICIES_SCHEMA_SQL, [input.sessionSchema]));
+        } else {
+          for (const target of analysis.targets) {
+            const schema = target.schema ?? input.sessionSchema;
+            rows.push(...await query(PG_POLICIES_SQL, [schema, target.name]));
+          }
         }
         return rlsPoliciesFromRows(rows);
       });

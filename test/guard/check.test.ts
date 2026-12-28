@@ -254,7 +254,7 @@ const cases: Case[] = [
   ["truncate allowed despite a delete guard", "truncate orders", [MASS_DELETE, permit("truncate", "trunc", lit("boolean", true), ["truncate"], ["public.orders"])], "allowed"],
   ["truncate cascade is separate", "truncate orders cascade", [permit("truncate", "trunc", lit("boolean", true), ["truncate"], ["*"])], "not_permitted"],
   ["do block allowed only when named", "do $$ begin end $$", [permit("routine", "do_block", lit("boolean", true), ["do"], ["*"])], "allowed"],
-  ["security definer is not a plain function allow", "create function f() returns void language sql security definer as $$ select 1 $$", [permit("routine", "funcs", lit("boolean", true), null, ["*"])], "not_permitted"],
+  ["security definer breaks an active security policy", "create function f() returns void language sql security definer as $$ select 1 $$", [permit("routine", "funcs", lit("boolean", true), null, ["*"])], "ddl_breaks_active_security_policy"],
   ["grant select allowed", "grant select on orders to app", [permit("grant_revoke", "grant_select", lit("boolean", true), ["grant"], ["public.orders"])], "allowed"],
   ["grant all to public is not a plain grant", "grant all on orders to public", [permit("grant_revoke", "grant_select", lit("boolean", true), ["grant"], ["public.orders"])], "not_permitted"],
   ["create table allowed", "create table notes (id int)", [permit("create", "new_tables", lit("boolean", true), ["table"], ["*"])], "allowed"],

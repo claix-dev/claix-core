@@ -44,6 +44,7 @@ export type StructuralChangesPreview = {
   inbound_fks: string[];
   affected_policies?: string[];
   non_transactional?: boolean;
+  warnings?: string[];
 };
 
 export type ChangesPreview = DmlChangesPreview | StructuralChangesPreview;

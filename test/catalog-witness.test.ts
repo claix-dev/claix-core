@@ -76,7 +76,7 @@ test("preconditions fail closed for missing tables, columns, indexes, policies, 
       name: "orders",
       kind: "table",
       columns: [{ ordinalPosition: 1, name: "id", type: "integer", nullable: false, default: null, identity: false, autoIncrement: false, generated: false }],
-      indexes: [{ name: "orders_pkey", unique: true, primary: true, method: "btree", columns: [], include: [], predicate: null, indisvalid: true, indisready: true }],
+      indexes: [{ name: "orders_pkey", unique: true, primary: true, method: "btree", columns: [], include: [], predicate: null, definition: null, indisvalid: true, indisready: true }],
       constraints: [],
       inboundForeignKeys: [],
     }],
@@ -268,4 +268,229 @@ rules:
   } finally {
     await app.close();
   }
+});
+
+test("pooler 6543 and direct 5432 on the same database are not a parse-time mismatch", async () => {
+  const { readEnv } = await import("../src/env.ts");
+  const env = readEnv({
+    CLAIX_API_KEY: "agent-key-0123456789abcdef",
+    CLAIX_ADMIN_KEY: "admin-key-0123456789abcdef",
+    CLAIX_DB_ENGINE: "postgres",
+    CLAIX_DB_HOST: "127.0.0.1",
+    CLAIX_DB_PORT: "6543",
+    CLAIX_DB_NAME: "app",
+    CLAIX_DB_USER: "claix_agent",
+    CLAIX_DB_PASSWORD: "primary-secret-value",
+    CLAIX_DB_SSL: "disable",
+    CLAIX_DDL_DSN: "postgres://migrator:ddl-secret-value@127.0.0.1:5432/app",
+  });
+  assert.equal(env.db && env.db.engine !== "sqlite" ? env.db.port : 0, 6543);
+  assert.equal(env.ddlDb && env.ddlDb.engine !== "sqlite" ? env.ddlDb.port : 0, 5432);
+  assert.equal(env.ddlDb && env.ddlDb.engine !== "sqlite" ? env.ddlDb.database : "", "app");
+});
+
+test("live catalog identity mismatch is ddl_target_mismatch when host or port differ", async () => {
+  const decision = await check({
+    dialect: "postgres",
+    sql: "CREATE TABLE notes (id int)",
+    params: [],
+    rules: [permit("create", ["table"], ["*"])],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open: async () => {
+      throw new Error("primary DML session stays closed");
+    },
+    catalog: {
+      engine: "postgres",
+      principalId: "user-a",
+      primaryDatabase: "app",
+      database: "app",
+      requireSharedCatalog: true,
+      openPrimary: async (work) => work(async () => [{ db: "app", db_oid: "11", schemas: "public" }]),
+      open: async (work) => work(async (query) => {
+        if (/current_database/i.test(query) && /pg_database/i.test(query)) return [{ db: "app", db_oid: "99", schemas: "public" }];
+        if (/current_database/i.test(query)) return [{ name: "app" }];
+        return [];
+      }),
+    },
+  });
+  assert.equal(decision.code, "ddl_target_mismatch");
+});
+
+test("shared catalog identity allows pooler and direct endpoints of the same database", async () => {
+  const identity = [{ db: "app", db_oid: "42", schemas: "public,pg_catalog" }];
+  const decision = await check({
+    dialect: "postgres",
+    sql: "CREATE TABLE notes (id int)",
+    params: [],
+    rules: [permit("create", ["table"], ["*"])],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open: async () => {
+      throw new Error("primary DML session stays closed");
+    },
+    catalog: {
+      engine: "postgres",
+      principalId: "user-a",
+      primaryDatabase: "app",
+      database: "app",
+      requireSharedCatalog: true,
+      openPrimary: async (work) => work(async () => identity),
+      open: async (work) => work(async (query) => {
+        if (/pg_database/i.test(query)) return identity;
+        if (/current_database/i.test(query)) return [{ name: "app" }];
+        return [];
+      }),
+    },
+  });
+  assert.equal(decision.allowed, true, decision.reason);
+});
+
+test("MySQL AUTO_INCREMENT 10 and 99 produce the same CatalogWitness", async () => {
+  const snapshotFor = async (counter: number) => {
+    const query = async (sql: string) => {
+      if (/information_schema\.tables/i.test(sql)) return [{ name: "orders", kind: "BASE TABLE" }];
+      if (/information_schema\.columns/i.test(sql)) {
+        return [{ ordinal: 1, name: "id", type: "int", nullable: "NO", default_expr: null, extra: "auto_increment", collation: null }];
+      }
+      if (/^show create table/i.test(sql.trim())) {
+        return [{ "Create Table": `CREATE TABLE orders (id int NOT NULL AUTO_INCREMENT, PRIMARY KEY (id)) ENGINE=InnoDB AUTO_INCREMENT=${counter}` }];
+      }
+      return [];
+    };
+    return readCatalogSnapshot("mysql", query, [{ schema: "shop", name: "orders", kind: "table" }], "shop");
+  };
+  const a = await snapshotFor(10);
+  const b = await snapshotFor(99);
+  assert.match(String(a.objects[0]?.showCreateRaw), /AUTO_INCREMENT=10/);
+  assert.match(String(b.objects[0]?.showCreateRaw), /AUTO_INCREMENT=99/);
+  assert.equal(String(a.objects[0]?.showCreate).includes("AUTO_INCREMENT=10"), false);
+  assert.equal(
+    catalogWitnessHash({ dialect: "mysql", statementFingerprint: "fp", principalId: null, objects: a.objects }),
+    catalogWitnessHash({ dialect: "mysql", statementFingerprint: "fp", principalId: null, objects: b.objects }),
+  );
+});
+
+test("SQL Server adapter fixture keeps default constraints and inbound foreign keys", async () => {
+  const query = async (sql: string) => {
+    if (/sys\.objects o/i.test(sql) && /o\.type in \('U','V'\)/i.test(sql)) return [{ name: "orders", type: "U" }];
+    if (/sys\.default_constraints/i.test(sql)) return [{ name: "DF_orders_status", definition: "('open')" }];
+    if (/sys\.foreign_keys fk/i.test(sql) && /rs\.name = \?/i.test(sql)) {
+      return [{ name: "FK_lines_orders", schema_name: "dbo", table_name: "order_lines", on_delete: "NO_ACTION", on_update: "NO_ACTION" }];
+    }
+          if (/sys\.columns c/i.test(sql)) {
+      return [{ ordinal: 1, name: "status", type: "nvarchar", max_length: 40, precision: 0, scale: 0, nullable: 0, is_identity: 0, generated: 0, default_expr: "('open')", default_name: "DF_orders_status" }];
+    }
+    return [];
+  };
+  const snapshot = await readCatalogSnapshot("sqlserver", query, [{ schema: "dbo", name: "orders", kind: "table" }], "dbo");
+  const table = snapshot.objects[0];
+  assert.equal(table?.constraints?.some((item) => item.name === "DF_orders_status" && item.kind === "default" && item.definition === "('open')"), true);
+  assert.equal(table?.inboundForeignKeys?.some((item) => item.name === "FK_lines_orders"), true);
+});
+
+test("dry_run sends zero DDL to the driver on every engine", async () => {
+  for (const engine of ["postgres", "sqlite", "mysql", "mariadb", "sqlserver"] as const) {
+    const seen: string[] = [];
+    await check({
+      dialect: engine === "mariadb" ? "mysql" : engine === "sqlserver" ? "sqlserver" : engine,
+      sql: "ALTER TABLE orders ADD COLUMN note text",
+      params: [],
+      rules: [permit("alter", ["add_column"], ["*"])],
+      unmatched: "deny",
+      sessionSchema: engine === "sqlserver" ? "dbo" : engine === "sqlite" ? "main" : engine === "postgres" ? "public" : "shop",
+      now: "2026-12-28T12:00:00.000Z",
+      recent: async () => 0,
+      open: async () => {
+        throw new Error("closed");
+      },
+      catalog: {
+        engine,
+        principalId: null,
+        primaryDatabase: engine === "sqlite" ? "main" : "shop",
+        database: "shop",
+        open: async (work) => work(async (query) => {
+          seen.push(query);
+          if (/current_database|db_name|database\(\)/i.test(query)) return [{ name: "shop" }];
+          if (/sys\.objects o/i.test(query) && /o\.type in/i.test(query)) return [{ name: "orders", type: "U" }];
+          if (/information_schema\.tables/i.test(query)) return [{ name: "orders", kind: "BASE TABLE" }];
+          if (/sqlite_schema/i.test(query)) return [{ type: "table", name: "orders", tbl_name: "orders", sql: "create table orders (id integer)" }];
+          if (/pg_class/i.test(query) && /relkind/i.test(query)) return [{ kind: "r", row_security: false, force_row_security: false, view_definition: null }];
+          return [];
+        }),
+      },
+    });
+    assert.equal(seen.some((query) => /^\s*(alter|create|drop|truncate|grant|revoke)\b/i.test(query)), false, engine);
+  }
+});
+
+test("multi-object DROP and TRUNCATE pin every table in canonical order", () => {
+  const drop = implicatedObjects("DROP TABLE scratch_tmp, orders", { operation: "drop", actions: ["table"], targets: [{ schema: "public", name: "scratch_tmp" }, { schema: "public", name: "orders" }] }, "public");
+  assert.deepEqual(drop.map((item) => item.name), ["orders", "scratch_tmp"]);
+  const truncate = implicatedObjects("TRUNCATE scratch_tmp, orders", { operation: "truncate", actions: ["truncate"], targets: [{ schema: "public", name: "scratch_tmp" }, { schema: "public", name: "orders" }] }, "public");
+  assert.deepEqual(truncate.map((item) => item.name), ["orders", "scratch_tmp"]);
+  const indexes = implicatedObjects("DROP INDEX idx_a, idx_b", { operation: "drop", actions: ["index"], targets: [{ schema: "public", name: "idx_a" }, { schema: "public", name: "idx_b" }] }, "public");
+  assert.deepEqual(indexes.filter((item) => item.kind === "index").map((item) => item.name), ["idx_a", "idx_b"]);
+});
+
+test("DROP of the second table still fails preconditions and inbound FKs", () => {
+  const snapshot = {
+    dialect: "postgres" as const,
+    objects: [
+      { exists: true, schema: "public", name: "scratch_tmp", kind: "table", inboundForeignKeys: [] },
+      { exists: true, schema: "public", name: "orders", kind: "table", inboundForeignKeys: [{ name: "fk", kind: "foreign" as const, columns: [], definition: "public.order_lines", refSchema: "public", refTable: "orders", refColumns: [], onDelete: null, onUpdate: null }] },
+    ],
+  };
+  assert.match(
+    evaluatePreconditions("DROP TABLE scratch_tmp, orders", { operation: "drop", actions: ["table"], targets: [{ schema: "public", name: "scratch_tmp" }, { schema: "public", name: "orders" }] }, snapshot, "public") ?? "",
+    /order_lines/,
+  );
+});
+
+test("PostgreSQL snapshot keeps index, constraint, view, function, trigger and policy definitions", async () => {
+  const db = new PGlite();
+  await db.exec(`
+    create table orders (id int primary key, status text, tenant_id text);
+    create index orders_status_open on orders (status) where status = 'open';
+    alter table orders add constraint orders_status_chk check (status <> '');
+    create view open_orders as select id, status from orders;
+    create function touch_orders() returns trigger language plpgsql as $$ begin return new; end $$;
+    create trigger orders_touch before update on orders for each row execute function touch_orders();
+    alter table orders enable row level security;
+    create policy orders_tenant on orders as permissive for all to public using (tenant_id = 't') with check (tenant_id = 't');
+  `);
+  const query = async (sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows as Record<string, unknown>[];
+  const table = (await readCatalogSnapshot("postgres", query, [{ schema: "public", name: "orders", kind: "table" }], "public")).objects[0];
+  assert.match(table?.indexes?.find((item) => item.name === "orders_status_open")?.definition ?? "", /orders_status_open/);
+  assert.match(table?.constraints?.find((item) => item.name === "orders_status_chk")?.definition ?? "", /status/);
+  assert.equal(table?.policies?.[0]?.permissive?.toLowerCase().includes("permissive") || table?.policies?.[0]?.cmd === "SELECT" || Boolean(table?.policies?.[0]?.qual), true);
+  assert.equal(Boolean(table?.policies?.[0]?.qual), true);
+  const view = (await readCatalogSnapshot("postgres", query, [{ schema: "public", name: "open_orders", kind: "view" }], "public")).objects[0];
+  assert.match(view?.viewDefinition ?? "", /orders/);
+  const fn = (await readCatalogSnapshot("postgres", query, [{ schema: "public", name: "touch_orders", kind: "function" }], "public")).objects[0];
+  assert.match(fn?.definition ?? "", /touch_orders/);
+  const trigger = (await readCatalogSnapshot("postgres", query, [{ schema: "public", name: "orders_touch", kind: "trigger" }], "public")).objects[0];
+  assert.match(trigger?.definition ?? "", /orders_touch/);
+  await db.close();
+});
+
+test("SQLite snapshot keeps original sqlite_schema SQL for table, index, trigger and view", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    create table orders (id integer primary key, status text);
+    create index orders_status on orders (status);
+    create trigger orders_touch after update on orders begin select 1; end;
+    create view open_orders as select id, status from orders;
+  `);
+  const query = async (sql: string, params: unknown[] = []) => db.prepare(sql).all(...params as never[]) as Record<string, unknown>[];
+  const table = (await readCatalogSnapshot("sqlite", query, [{ schema: "main", name: "orders", kind: "table" }], "main")).objects[0];
+  assert.match(table?.definition ?? "", /create table orders/i);
+  assert.match(table?.indexes?.find((item) => item.name === "orders_status")?.definition ?? "", /orders_status/);
+  assert.equal(table?.dependencies?.some((item) => item.startsWith("trigger:orders_touch:")), true);
+  assert.equal(table?.dependencies?.some((item) => item.startsWith("view:open_orders:")), true);
+  db.close();
 });

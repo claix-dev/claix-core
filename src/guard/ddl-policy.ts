@@ -30,7 +30,10 @@ type Touch =
   | { kind: "drop_policy"; schema: string | null; table: string }
   | { kind: "drop_object"; schema: string | null; table: string }
   | { kind: "rename_object"; schema: string | null; table: string }
-  | { kind: "drop_column" | "rename_column" | "alter_column"; schema: string | null; table: string; column: string };
+  | { kind: "drop_column" | "rename_column" | "alter_column"; schema: string | null; table: string; column: string }
+  | { kind: "schema_grant"; schema: string | null; table: string }
+  | { kind: "grant_public"; schema: string | null; table: string }
+  | { kind: "security_definer"; schema: string | null; table: string };
 
 const ID = String.raw`(?:"[^"]+"|` + "`[^`]+`" + String.raw`|\[[^\]]+\]|[A-Za-z_][\w$]*)`;
 const QNAME = `${ID}(?:\\s*\\.\\s*${ID})?`;
@@ -153,6 +156,16 @@ function columnMatch(clause: string, re: RegExp): string | null {
   return match?.[1] ? unquoteIdent(match[1]) : null;
 }
 
+/** SECURITY DEFINER, a foreign DEFINER, or EXECUTE AS can bypass the agent role. */
+export function routinePrivilegeEscalation(sql: string): string | null {
+  const text = scrubDdl(sql);
+  if (/\bsecurity\s+definer\b/i.test(text) || /\bsql\s+security\s+definer\b/i.test(text)) return "SECURITY DEFINER";
+  const definer = /\bdefiner\s*=\s*([^\s]+)/i.exec(text);
+  if (definer && !/^current_user\b/i.test(definer[1].replace(/['"`]/g, ""))) return `DEFINER = ${definer[1]}`;
+  if (/\bexecute\s+as\b/i.test(text)) return "EXECUTE AS";
+  return null;
+}
+
 function schemaTouches(sql: string, analysis: { operation: string; actions: string[]; targets: { schema: string | null; name: string }[] }): Touch[] {
   const text = scrubDdl(sql);
   const touches: Touch[] = [];
@@ -160,6 +173,22 @@ function schemaTouches(sql: string, analysis: { operation: string; actions: stri
   if (dropTable) {
     for (const part of dropTable[1].split(",")) touches.push({ kind: "drop_object", ...parseQualified(part) });
   }
+  const truncate = new RegExp(String.raw`\btruncate\s+(?:table\s+)?(?:only\s+)?(${QNAME}(?:\s*,\s*${QNAME})*)`, "i").exec(text);
+  if (truncate) {
+    for (const part of truncate[1].split(",")) touches.push({ kind: "drop_object", ...parseQualified(part) });
+  }
+  const dropIndex = new RegExp(String.raw`\bdrop\s+index\s+(?:concurrently\s+)?(?:if\s+exists\s+)?(${QNAME}(?:\s*,\s*${QNAME})*)`, "i").exec(text);
+  if (dropIndex) {
+    for (const part of dropIndex[1].split(",")) touches.push({ kind: "drop_object", ...parseQualified(part) });
+  }
+  const schemaGrant = new RegExp(String.raw`\b(?:grant|revoke)\b[\s\S]*\bon\s+all\s+(?:tables|sequences|functions|routines|procedures)\s+in\s+schema\s+(${QNAME})`, "i").exec(text);
+  if (schemaGrant) {
+    const named = parseQualified(schemaGrant[1]);
+    touches.push({ kind: "schema_grant", schema: named.schema ?? named.table, table: "*" });
+  }
+  if (/^\s*grant\b[\s\S]*\bto\s+public\b/i.test(text)) touches.push({ kind: "grant_public", schema: null, table: "*" });
+  const definer = routinePrivilegeEscalation(text);
+  if (definer) touches.push({ kind: "security_definer", schema: null, table: definer });
   const dropView = new RegExp(String.raw`\bdrop\s+view\s+(?:if\s+exists\s+)?(${QNAME}(?:\s*,\s*${QNAME})*)`, "i").exec(text);
   if (dropView) {
     for (const part of dropView[1].split(",")) touches.push({ kind: "drop_object", ...parseQualified(part) });
@@ -209,7 +238,7 @@ function schemaTouches(sql: string, analysis: { operation: string; actions: stri
   if (first && (analysis.actions.includes("disable_rls") || analysis.actions.includes("no_force_rls")) && !touches.some((touch) => touch.kind === "weaken_rls")) {
     touches.push({ kind: "weaken_rls", schema: first.schema, table: first.name });
   }
-  if (analysis.operation === "drop" && analysis.actions.some((action) => action === "table" || action === "view") && !touches.some((touch) => touch.kind === "drop_object")) {
+  if ((analysis.operation === "drop" || analysis.operation === "truncate") && !touches.some((touch) => touch.kind === "drop_object")) {
     for (const target of analysis.targets) touches.push({ kind: "drop_object", schema: target.schema, table: target.name });
   }
   if (analysis.actions.includes("drop_column") && !touches.some((touch) => touch.kind === "drop_column")) {
@@ -269,6 +298,20 @@ export function securityPolicyImpact(input: {
     const tableLabel = labelOf(named.schema, named.table);
     if (touch.kind === "weaken_rls") {
       return { code: DDL_BREAKS_POLICY, reason: `Disabling row level security on ${tableLabel} breaks an active security control.` };
+    }
+    if (touch.kind === "security_definer") {
+      return { code: DDL_BREAKS_POLICY, reason: `${touch.table} can run with privileges beyond the agent role.` };
+    }
+    if (touch.kind === "grant_public") {
+      return { code: DDL_BREAKS_POLICY, reason: "GRANT TO PUBLIC widens access beyond the configured roles." };
+    }
+    if (touch.kind === "schema_grant") {
+      const schema = (touch.schema ?? input.defaultSchema).toLowerCase();
+      const retrieve = input.uses.find((use) => use.via === "retrieve" && (use.schema.toLowerCase() === schema || use.schema === "" || schema === ""));
+      const policy = input.rls.find((item) => item.schema.toLowerCase() === schema || item.schema === "" || schema === "");
+      if (retrieve) return { code: DDL_BREAKS_POLICY, reason: `Route ${retrieve.id} reads schema ${schema}, so GRANT or REVOKE on ALL objects in that schema needs an explicit object list.` };
+      if (policy) return { code: DDL_BREAKS_POLICY, reason: `Policy ${policy.policy} protects schema ${schema}, so GRANT or REVOKE on ALL objects in that schema needs an explicit object list.` };
+      continue;
     }
     const retrieve = input.uses.find((use) => use.via === "retrieve" && sameTable(use, named.schema, named.table));
     const policies = input.rls.filter((policy) => policy.table.toLowerCase() === named.table && (policy.schema.toLowerCase() === named.schema || policy.schema === "" || named.schema === ""));
@@ -332,6 +375,7 @@ export function managedDdlNeedsRlsCatalog(sql: string, analysis: { operation: st
   if (analysis.operation === "drop" && analysis.actions.some((action) => action === "table" || action === "view")) return true;
   if (analysis.operation === "rls_policy" && analysis.actions.some((action) => action === "drop" || action === "alter")) return true;
   if (analysis.actions.some((action) => action === "drop_column" || action === "rename" || action === "alter_column_type")) return true;
+  if (/\bon\s+all\s+(?:tables|sequences|functions|routines|procedures)\s+in\s+schema\b/i.test(scrubDdl(sql))) return true;
   return /\brename\s+(?:table|column)\b/i.test(scrubDdl(sql));
 }
 

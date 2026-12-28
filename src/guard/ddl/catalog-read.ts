@@ -145,11 +145,16 @@ async function readPostgres(query: CatalogQuery, ref: CatalogRef, schema: string
         columns: [],
         include: [],
         predicate: text(row, "definition") || null,
+        definition: text(row, "definition") || null,
         indisvalid: flag(row, "indisvalid"),
         indisready: flag(row, "indisready"),
       }],
       definition: text(row, "definition"),
     };
+  }
+  if (ref.kind === "schema") {
+    const rows = await query("select nspname from pg_catalog.pg_namespace where nspname = $1", [ref.name]);
+    return rows[0] ? { exists: true, schema: ref.name, name: ref.name, kind: "schema" } : missing(ref, ref.name);
   }
 
   const rel = await query(
@@ -186,7 +191,15 @@ async function readPostgres(query: CatalogQuery, ref: CatalogRef, schema: string
   }));
   const indexes = (await query(
     `select i.relname as name, ix.indisunique as is_unique, ix.indisprimary as is_primary, am.amname as method,
-            ix.indisvalid as indisvalid, ix.indisready as indisready, pg_get_indexdef(ix.indexrelid) as definition
+            ix.indisvalid as indisvalid, ix.indisready as indisready, pg_get_indexdef(ix.indexrelid) as definition,
+            (select string_agg(a.attname, ',' order by x.n)
+               from unnest(ix.indkey) with ordinality as x(attnum, n)
+               join pg_catalog.pg_attribute a on a.attrelid = t.oid and a.attnum = x.attnum
+              where x.n <= ix.indnkeyatts) as columns,
+            (select string_agg(a.attname, ',' order by x.n)
+               from unnest(ix.indkey) with ordinality as x(attnum, n)
+               join pg_catalog.pg_attribute a on a.attrelid = t.oid and a.attnum = x.attnum
+              where x.n > ix.indnkeyatts) as include
      from pg_catalog.pg_index ix
      join pg_catalog.pg_class i on i.oid = ix.indexrelid
      join pg_catalog.pg_class t on t.oid = ix.indrelid
@@ -200,15 +213,22 @@ async function readPostgres(query: CatalogQuery, ref: CatalogRef, schema: string
     unique: flag(row, "is_unique"),
     primary: flag(row, "is_primary"),
     method: text(row, "method") || null,
-    columns: [],
-    include: [],
+    columns: text(row, "columns").split(",").filter(Boolean).map((name) => ({ name, order: "asc" })),
+    include: text(row, "include").split(",").filter(Boolean),
     predicate: text(row, "definition") || null,
+    definition: text(row, "definition") || null,
     indisvalid: flag(row, "indisvalid"),
     indisready: flag(row, "indisready"),
   }));
   const constraints = (await query(
     `select con.conname as name, con.contype as kind, pg_get_constraintdef(con.oid) as definition,
-            fn.nspname as ref_schema, fc.relname as ref_table, con.confdeltype as on_delete, con.confupdtype as on_update
+            fn.nspname as ref_schema, fc.relname as ref_table, con.confdeltype as on_delete, con.confupdtype as on_update,
+            (select string_agg(a.attname, ',' order by x.n)
+               from unnest(con.conkey) with ordinality as x(attnum, n)
+               join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum = x.attnum) as columns,
+            (select string_agg(a.attname, ',' order by x.n)
+               from unnest(con.confkey) with ordinality as x(attnum, n)
+               join pg_catalog.pg_attribute a on a.attrelid = fc.oid and a.attnum = x.attnum) as ref_columns
      from pg_catalog.pg_constraint con
      join pg_catalog.pg_class c on c.oid = con.conrelid
      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -220,11 +240,11 @@ async function readPostgres(query: CatalogQuery, ref: CatalogRef, schema: string
   )).map((row): CatalogConstraint => ({
     name: text(row, "name"),
     kind: text(row, "kind") === "p" ? "primary" : text(row, "kind") === "u" ? "unique" : text(row, "kind") === "c" ? "check" : text(row, "kind") === "f" ? "foreign" : "default",
-    columns: [],
+    columns: text(row, "columns").split(",").filter(Boolean),
     definition: text(row, "definition") || null,
     refSchema: text(row, "ref_schema") || null,
     refTable: text(row, "ref_table") || null,
-    refColumns: [],
+    refColumns: text(row, "ref_columns").split(",").filter(Boolean),
     onDelete: text(row, "on_delete") || null,
     onUpdate: text(row, "on_update") || null,
   }));
@@ -301,6 +321,7 @@ async function readPostgresPrivileges(query: CatalogQuery, schema: string, name:
 
 async function readSqlite(query: CatalogQuery, ref: CatalogRef, schema: string): Promise<CatalogObject> {
   if (ref.kind === "role") return missing(ref, "");
+  if (ref.kind === "schema") return { exists: true, schema: ref.name, name: ref.name, kind: "schema" };
   const type = ref.kind === "view" ? "view" : ref.kind === "index" ? "index" : ref.kind === "trigger" ? "trigger" : "table";
   const rows = await query("select type, name, tbl_name, sql from sqlite_schema where name = ? and type = ?", [ref.name, type]);
   const any = rows[0] ?? (await query("select type, name, tbl_name, sql from sqlite_schema where name = ?", [ref.name]))[0];
@@ -340,10 +361,18 @@ async function readSqlite(query: CatalogQuery, ref: CatalogRef, schema: string):
       columns: cols,
       include: [],
       predicate: null,
+      definition: null,
       indisvalid: null,
       indisready: null,
     });
   }
+  const related = await query("select type, name, sql from sqlite_schema where tbl_name = ? and type in ('index', 'trigger') order by type, name", [ref.name]);
+  for (const item of related) {
+    const index = indexes.find((entry) => entry.name === text(item, "name"));
+    if (index) index.definition = text(item, "sql") || null;
+  }
+  const views = await query("select name, sql from sqlite_schema where type = 'view' order by name");
+  const associatedViews = views.filter((item) => new RegExp(`\\b${ref.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text(item, "sql")));
   const outbound = (await query(`pragma foreign_key_list(${quoteSqlite(ref.name)})`)).map((row): CatalogConstraint => ({
     name: `fk_${text(row, "id")}`,
     kind: "foreign",
@@ -384,11 +413,19 @@ async function readSqlite(query: CatalogQuery, ref: CatalogRef, schema: string):
     constraints: outbound,
     inboundForeignKeys: inbound,
     definition: text(any, "sql") || null,
+    dependencies: [
+      ...related.map((item) => `${text(item, "type")}:${text(item, "name")}:${text(item, "sql")}`),
+      ...associatedViews.map((item) => `view:${text(item, "name")}:${text(item, "sql")}`),
+    ],
   };
 }
 
 async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, engine: CatalogEngine): Promise<CatalogObject> {
   const database = schema;
+  if (ref.kind === "schema") {
+    const rows = await query("select schema_name as name from information_schema.schemata where schema_name = ?", [ref.name]);
+    return rows[0] ? { exists: true, schema: ref.name, name: ref.name, kind: "schema" } : missing(ref, ref.name);
+  }
   if (ref.kind === "role") {
     const rows = await query(
       "select grantee from information_schema.user_privileges where grantee like ? limit 1",
@@ -417,6 +454,7 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
       language: "sql",
       securityDefiner: text(rows[0], "security").toUpperCase() === "DEFINER",
       definition: text(show[0] ?? {}, "Create Procedure", "Create Function", "definition") || text(rows[0], "definition") || null,
+      showCreateRaw: text(show[0] ?? {}, "Create Procedure", "Create Function") || null,
     };
   }
   if (ref.kind === "trigger") {
@@ -426,6 +464,8 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
       [database, ref.name],
     );
     if (!rows[0]) return missing(ref, schema);
+    const show = await query(`show create trigger \`${ref.name.replace(/`/g, "")}\``).catch(() => []);
+    const raw = text(show[0] ?? {}, "SQL Original Statement", "Create Trigger") || text(rows[0], "definition") || null;
     return {
       exists: true,
       schema,
@@ -433,7 +473,8 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
       kind: "trigger",
       triggerTiming: text(rows[0], "timing") || null,
       triggerEvent: text(rows[0], "event") || null,
-      definition: text(rows[0], "definition") || null,
+      definition: raw,
+      showCreateRaw: raw,
     };
   }
   if (ref.kind === "index") {
@@ -456,6 +497,7 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
         columns: rows.map((row) => ({ name: text(row, "column_name"), order: "asc" })),
         include: [],
         predicate: null,
+        definition: null,
         indisvalid: null,
         indisready: null,
       }],
@@ -482,8 +524,11 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
     autoIncrement: /auto_increment/i.test(text(row, "extra")),
     generated: /generated/i.test(text(row, "extra")),
   }));
-  const show = await query(`show create table \`${ref.name.replace(/`/g, "")}\``).catch(() => []);
-  const showCreate = stripMysqlAutoIncrement(text(show[0] ?? {}, "Create Table", "Create View", "create table"));
+  const show = kind === "view"
+    ? await query(`show create view \`${ref.name.replace(/`/g, "")}\``).catch(() => [])
+    : await query(`show create table \`${ref.name.replace(/`/g, "")}\``).catch(() => []);
+  const showCreateRaw = text(show[0] ?? {}, "Create Table", "Create View", "create table") || null;
+  const showCreate = showCreateRaw ? stripMysqlAutoIncrement(showCreateRaw) : "";
   const indexes = (await query(
     `select index_name as name, non_unique as non_unique, index_type as method, column_name as column_name, seq_in_index as seq
      from information_schema.statistics where table_schema = ? and table_name = ? order by index_name, seq_in_index`,
@@ -501,6 +546,7 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
       columns: [column],
       include: [],
       predicate: null,
+      definition: null,
       indisvalid: null,
       indisready: null,
     });
@@ -521,13 +567,30 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
     onDelete: null,
     onUpdate: null,
   }));
+  const outboundFk = (await query(
+    `select constraint_name as name, referenced_table_name as ref_table, update_rule as on_update, delete_rule as on_delete
+     from information_schema.referential_constraints
+     where constraint_schema = ? and table_name = ? order by constraint_name`,
+    [database, ref.name],
+  ).catch(() => [])).map((row): CatalogConstraint => ({
+    name: text(row, "name"),
+    kind: "foreign",
+    columns: [],
+    definition: null,
+    refSchema: schema,
+    refTable: text(row, "ref_table") || null,
+    refColumns: [],
+    onDelete: text(row, "on_delete") || null,
+    onUpdate: text(row, "on_update") || null,
+  }));
   const inbound = (await query(
-    `select constraint_name as name, table_name as table_name, referenced_table_name as ref_table
-     from information_schema.key_column_usage
-     where referenced_table_schema = ? and referenced_table_name = ? and table_name <> ?
-     order by table_name, constraint_name`,
+    `select rc.constraint_name as name, rc.table_name as table_name, rc.referenced_table_name as ref_table,
+            rc.update_rule as on_update, rc.delete_rule as on_delete
+     from information_schema.referential_constraints rc
+     where rc.constraint_schema = ? and rc.referenced_table_name = ? and rc.table_name <> ?
+     order by rc.table_name, rc.constraint_name`,
     [database, ref.name, ref.name],
-  )).map((row): CatalogConstraint => ({
+  ).catch(() => [])).map((row): CatalogConstraint => ({
     name: text(row, "name"),
     kind: "foreign",
     columns: [],
@@ -535,8 +598,8 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
     refSchema: schema,
     refTable: ref.name,
     refColumns: [],
-    onDelete: null,
-    onUpdate: null,
+    onDelete: text(row, "on_delete") || null,
+    onUpdate: text(row, "on_update") || null,
   }));
   const privileges = (await query(
     `select grantee, privilege_type, null as column_name from information_schema.table_privileges
@@ -559,11 +622,12 @@ async function readMysql(query: CatalogQuery, ref: CatalogRef, schema: string, e
     kind,
     columns,
     indexes,
-    constraints,
+    constraints: [...constraints.filter((item) => item.kind !== "foreign"), ...outboundFk],
     inboundForeignKeys: inbound,
     privileges,
     showCreate: showCreate || null,
-    viewDefinition: kind === "view" ? showCreate || null : null,
+    showCreateRaw,
+    viewDefinition: kind === "view" ? showCreateRaw || showCreate || null : null,
   };
 }
 
@@ -571,6 +635,10 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
   if (ref.kind === "role") {
     const rows = await query("select name from sys.database_principals where name = ?", [ref.name]);
     return rows[0] ? { exists: true, schema: "", name: ref.name, kind: "role" } : missing(ref, "");
+  }
+  if (ref.kind === "schema") {
+    const rows = await query("select name from sys.schemas where name = ?", [ref.name]);
+    return rows[0] ? { exists: true, schema: ref.name, name: ref.name, kind: "schema" } : missing(ref, ref.name);
   }
   if (ref.kind === "function" || ref.kind === "procedure" || ref.kind === "trigger") {
     const rows = await query(
@@ -610,6 +678,17 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
       [schema, ref.name],
     );
     if (!rows[0]) return missing(ref, schema);
+    const cols = await query(
+      `select c.name as name, ic.is_included_column as included, ic.is_descending_key as descending, ic.key_ordinal as ordinal
+       from sys.index_columns ic
+       join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id
+       join sys.indexes i on i.object_id = ic.object_id and i.index_id = ic.index_id
+       join sys.objects o on o.object_id = i.object_id
+       join sys.schemas s on s.schema_id = o.schema_id
+       where s.name = ? and i.name = ?
+       order by ic.is_included_column, ic.key_ordinal`,
+      [schema, ref.name],
+    );
     return {
       exists: true,
       schema,
@@ -620,9 +699,10 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
         unique: flag(rows[0], "is_unique"),
         primary: flag(rows[0], "is_primary"),
         method: text(rows[0], "method") || null,
-        columns: [],
-        include: [],
+        columns: cols.filter((row) => !flag(row, "included")).map((row) => ({ name: text(row, "name"), order: flag(row, "descending") ? "desc" : "asc" })),
+        include: cols.filter((row) => flag(row, "included")).map((row) => text(row, "name")),
         predicate: text(rows[0], "predicate") || null,
+        definition: text(rows[0], "predicate") || null,
         indisvalid: null,
         indisready: null,
       }],
@@ -638,7 +718,7 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
   const kind = text(object[0], "type") === "V" ? "view" : "table";
   const columns = (await query(
     `select c.column_id as ordinal, c.name as name, t.name as type, c.max_length as max_length, c.precision as precision,
-            c.scale as scale, c.is_nullable as nullable, c.is_identity as identity, c.is_computed as generated,
+            c.scale as scale, c.is_nullable as nullable, c.is_identity as is_identity, c.is_computed as generated,
             dc.definition as default_expr, dc.name as default_name
      from sys.columns c
      join sys.types t on t.user_type_id = c.user_type_id
@@ -653,8 +733,8 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
     type: `${text(row, "type")}(${text(row, "precision")},${text(row, "scale")},${text(row, "max_length")})`,
     nullable: flag(row, "nullable"),
     default: text(row, "default_expr") || null,
-    identity: flag(row, "identity"),
-    autoIncrement: flag(row, "identity"),
+    identity: flag(row, "is_identity"),
+    autoIncrement: flag(row, "is_identity"),
     generated: flag(row, "generated"),
   }));
   const defaults = (await query(
@@ -676,12 +756,12 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
     onUpdate: null,
   }));
   const constraints = (await query(
-    `select kc.name as name, kc.type as type from sys.key_constraints kc
+    `select kc.name as name, kc.type as type, null as definition from sys.key_constraints kc
      join sys.objects o on o.object_id = kc.parent_object_id
      join sys.schemas s on s.schema_id = o.schema_id
      where s.name = ? and o.name = ?
      union all
-     select cc.name, 'C' from sys.check_constraints cc
+     select cc.name, 'C', cc.definition from sys.check_constraints cc
      join sys.objects o on o.object_id = cc.parent_object_id
      join sys.schemas s on s.schema_id = o.schema_id
      where s.name = ? and o.name = ?
@@ -691,13 +771,27 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
     name: text(row, "name"),
     kind: text(row, "type") === "PK" ? "primary" : text(row, "type") === "UQ" ? "unique" : "check",
     columns: [],
-    definition: null,
+    definition: text(row, "definition") || null,
     refSchema: null,
     refTable: null,
     refColumns: [],
     onDelete: null,
     onUpdate: null,
   }));
+  for (const constraint of constraints) {
+    const cols = await query(
+      `select c.name as name
+       from sys.index_columns ic
+       join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id
+       join sys.indexes i on i.object_id = ic.object_id and i.index_id = ic.index_id
+       join sys.objects o on o.object_id = i.object_id
+       join sys.schemas s on s.schema_id = o.schema_id
+       where s.name = ? and o.name = ? and i.name = ? and ic.is_included_column = 0
+       order by ic.key_ordinal`,
+      [schema, ref.name, constraint.name],
+    );
+    constraint.columns = cols.map((row) => text(row, "name"));
+  }
   const outbound = (await query(
     `select fk.name as name, rs.name as ref_schema, ro.name as ref_table, fk.delete_referential_action_desc as on_delete, fk.update_referential_action_desc as on_update
      from sys.foreign_keys fk
@@ -719,7 +813,7 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
     onUpdate: text(row, "on_update") || null,
   }));
   const inbound = (await query(
-    `select fk.name as name, s.name as schema, o.name as table_name, fk.delete_referential_action_desc as on_delete, fk.update_referential_action_desc as on_update
+    `select fk.name as name, s.name as schema_name, o.name as table_name, fk.delete_referential_action_desc as on_delete, fk.update_referential_action_desc as on_update
      from sys.foreign_keys fk
      join sys.objects o on o.object_id = fk.parent_object_id
      join sys.schemas s on s.schema_id = o.schema_id
@@ -731,7 +825,7 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
     name: text(row, "name"),
     kind: "foreign",
     columns: [],
-    definition: `${text(row, "schema")}.${text(row, "table_name")}`,
+    definition: `${text(row, "schema_name")}.${text(row, "table_name")}`,
     refSchema: schema,
     refTable: ref.name,
     refColumns: [],
@@ -753,9 +847,25 @@ async function readSqlServer(query: CatalogQuery, ref: CatalogRef, schema: strin
     columns: [],
     include: [],
     predicate: text(row, "predicate") || null,
+    definition: text(row, "predicate") || null,
     indisvalid: null,
     indisready: null,
   }));
+  for (const index of indexes) {
+    const cols = await query(
+      `select c.name as name, ic.is_included_column as included, ic.is_descending_key as descending, ic.key_ordinal as ordinal
+       from sys.index_columns ic
+       join sys.columns c on c.object_id = ic.object_id and c.column_id = ic.column_id
+       join sys.indexes i on i.object_id = ic.object_id and i.index_id = ic.index_id
+       join sys.objects o on o.object_id = i.object_id
+       join sys.schemas s on s.schema_id = o.schema_id
+       where s.name = ? and o.name = ? and i.name = ?
+       order by ic.is_included_column, ic.key_ordinal`,
+      [schema, ref.name, index.name],
+    );
+    index.columns = cols.filter((row) => !flag(row, "included")).map((row) => ({ name: text(row, "name"), order: flag(row, "descending") ? "desc" : "asc" }));
+    index.include = cols.filter((row) => flag(row, "included")).map((row) => text(row, "name"));
+  }
   const privileges = (await query(
     `select pr.name as grantee, pe.permission_name as privilege, c.name as column_name
      from sys.database_permissions pe
@@ -822,4 +932,32 @@ export async function readLiveDatabaseName(engine: CatalogEngine, query: Catalog
   if (engine === "sqlite") return "main";
   if (engine === "sqlserver") return text((await query("select db_name() as name"))[0] ?? {}, "name");
   return text((await query("select database() as name"))[0] ?? {}, "name");
+}
+
+/** Logical identity of the live database, used when pooler and direct endpoints differ. */
+export async function readCatalogIdentity(engine: CatalogEngine, query: CatalogQuery): Promise<string> {
+  if (engine === "postgres") {
+    const row = (await query(
+      `select current_database() as db,
+              (select oid::text from pg_catalog.pg_database where datname = current_database()) as db_oid,
+              (select string_agg(nspname, ',' order by nspname) from pg_catalog.pg_namespace) as schemas`,
+    ))[0] ?? {};
+    return `${text(row, "db")}|${text(row, "db_oid")}|${text(row, "schemas")}`;
+  }
+  if (engine === "sqlite") return "main";
+  if (engine === "sqlserver") {
+    const row = (await query(
+      `select db_name() as db, convert(varchar(36), database_guid) as guid
+       from sys.database_recovery_status where database_id = db_id()`,
+    ))[0] ?? {};
+    return `${text(row, "db")}|${text(row, "guid")}`;
+  }
+  try {
+    const row = (await query("select database() as db, @@server_uuid as server"))[0] ?? {};
+    if (text(row, "server")) return `${text(row, "db")}|${text(row, "server")}`;
+  } catch {
+    // MariaDB before 10.10 has no @@server_uuid.
+  }
+  const fallback = (await query("select database() as db, @@server_id as server"))[0] ?? {};
+  return `${text(fallback, "db")}|${text(fallback, "server")}`;
 }

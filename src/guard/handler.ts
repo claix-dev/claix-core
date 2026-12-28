@@ -344,6 +344,16 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
         principalId: identity.principalId,
         primaryDatabase: target?.settings.engine === "sqlite" ? "main" : target?.settings.database ?? "",
         database: ctx.ddlTarget.settings.engine === "sqlite" ? "main" : ctx.ddlTarget.settings.database,
+        requireSharedCatalog: Boolean(
+          target
+          && target.settings.engine !== "sqlite"
+          && ctx.ddlTarget.settings.engine !== "sqlite"
+          && (target.settings.host !== ctx.ddlTarget.settings.host || target.settings.port !== ctx.ddlTarget.settings.port),
+        ),
+        openPrimary: target ? (work) => withGuardSession(target, async (session) => {
+          if (!session.catalogRead) throw new Error("catalog");
+          return work((sql, params = []) => session.catalogRead!(sql, params));
+        }) : undefined,
         open: (work) => withGuardSession(ctx.ddlTarget!, async (session) => {
           if (!session.catalogRead) throw new Error("catalog");
           return work((sql, params = []) => session.catalogRead!(sql, params));

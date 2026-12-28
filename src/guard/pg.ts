@@ -447,7 +447,15 @@ function classifyPg(tag: string, body: Node): Analysis | null {
     if (type === "OBJECT_TABLE") return structural("drop", ["table", ...cascade], dropTargets(body.objects, "table"), "table");
     if (type === "OBJECT_VIEW" || type === "OBJECT_MATVIEW") return structural("drop", ["view", ...cascade], dropTargets(body.objects, "table"), "table");
     if (type === "OBJECT_TYPE") return structural("drop", ["type", ...cascade], [], "schema");
-    if (type === "OBJECT_INDEX") return structural("drop", ["index", ...cascade], [], "schema");
+    if (type === "OBJECT_INDEX") {
+      const targets = (Array.isArray(body.objects) ? body.objects : []).flatMap((item) => {
+        const parts = objectNames(item);
+        const name = parts.at(-1);
+        if (!name) return [];
+        return [{ schema: parts.length > 1 ? parts[parts.length - 2] : null, name }];
+      });
+      return structural("drop", ["index", ...cascade], targets, targets.length ? "schema" : "schema");
+    }
     if (type === "OBJECT_SCHEMA") {
       const targets = (Array.isArray(body.objects) ? body.objects : []).flatMap((item) => {
         const name = sval(item) ?? objectNames(item)[0];

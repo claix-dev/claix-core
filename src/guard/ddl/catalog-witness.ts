@@ -22,6 +22,7 @@ export type CatalogIndex = {
   columns: { name: string; order: string | null }[];
   include: string[];
   predicate: string | null;
+  definition: string | null;
   indisvalid: boolean | null;
   indisready: boolean | null;
 };
@@ -75,7 +76,10 @@ export type CatalogObject = {
   triggerEvent?: string | null;
   definition?: string | null;
   privileges?: CatalogPrivilege[];
+  /** Normalized SHOW CREATE used by the witness hash. */
   showCreate?: string | null;
+  /** Full SHOW CREATE TABLE / VIEW / FUNCTION, including the live AUTO_INCREMENT counter. */
+  showCreateRaw?: string | null;
 };
 
 export type CatalogRef = {
@@ -144,9 +148,11 @@ export function catalogWitnessHash(input: {
   principalId: string | null;
   objects: CatalogObject[];
 }): string {
-  const objects = [...input.objects].sort((a, b) =>
-    `${a.kind}\0${a.schema}\0${a.name}\0${a.signature ?? ""}`.localeCompare(`${b.kind}\0${b.schema}\0${b.name}\0${b.signature ?? ""}`),
-  );
+  const objects = [...input.objects]
+    .map(({ showCreateRaw: _raw, ...rest }) => rest)
+    .sort((a, b) =>
+      `${a.kind}\0${a.schema}\0${a.name}\0${a.signature ?? ""}`.localeCompare(`${b.kind}\0${b.schema}\0${b.name}\0${b.signature ?? ""}`),
+    );
   const payload = sortValue({
     version: 1,
     kind: "catalog",
@@ -199,8 +205,20 @@ export function implicatedObjects(
     add(createIndex[1], "index");
     add(createIndex[2], "table");
   }
-  const dropIndex = new RegExp(String.raw`\bdrop\s+index\s+(?:concurrently\s+)?(?:if\s+exists\s+)?(${QNAME})`, "i").exec(text);
-  if (dropIndex) add(dropIndex[1], "index");
+  const dropIndex = new RegExp(String.raw`\bdrop\s+index\s+(?:concurrently\s+)?(?:if\s+exists\s+)?(${QNAME}(?:\s*,\s*${QNAME})*)`, "i").exec(text);
+  if (dropIndex) {
+    for (const part of dropIndex[1].split(",")) add(part, "index");
+  }
+  const dropTable = new RegExp(String.raw`\bdrop\s+table\s+(?:if\s+exists\s+)?(${QNAME}(?:\s*,\s*${QNAME})*)`, "i").exec(text);
+  if (dropTable) {
+    for (const part of dropTable[1].split(",")) add(part, "table");
+  }
+  const truncate = new RegExp(String.raw`\btruncate\s+(?:table\s+)?(?:only\s+)?(${QNAME}(?:\s*,\s*${QNAME})*)`, "i").exec(text);
+  if (truncate) {
+    for (const part of truncate[1].split(",")) add(part, "table");
+  }
+  const schemaGrant = new RegExp(String.raw`\bon\s+all\s+(?:tables|sequences|functions|routines|procedures)\s+in\s+schema\s+(${QNAME})`, "i").exec(text);
+  if (schemaGrant) add(schemaGrant[1], "schema");
   const createPolicy = new RegExp(String.raw`\bcreate\s+policy\s+(${ID})\s+on\s+(${QNAME})`, "i").exec(text);
   if (createPolicy) {
     const table = splitQualified(createPolicy[2], defaultSchema);
@@ -221,14 +239,14 @@ export function implicatedObjects(
     ?? new RegExp(String.raw`\balter\s+table\s+${QNAME}\s+rename\s+to\s+(${QNAME})`, "i").exec(text);
   if (renameTo) add(renameTo[1], "table");
   const grantOn = new RegExp(String.raw`\b(?:grant|revoke)\b[\s\S]*\bon\s+(?:table\s+|function\s+|procedure\s+|sequence\s+|schema\s+)?(${QNAME})`, "i").exec(text);
-  if (grantOn) add(grantOn[1], /\bschema\b/i.test(text) ? "schema" : /\bfunction\b/i.test(text) ? "function" : "table");
+  if (grantOn && !schemaGrant) add(grantOn[1], /\bschema\b/i.test(text) ? "schema" : /\bfunction\b/i.test(text) ? "function" : "table");
   const grantee = /\b(?:grant\b[\s\S]*\bto|revoke\b[\s\S]*\bfrom)\s+([A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\])/i.exec(text);
   if (grantee) add(grantee[1], "role");
   const references = [...text.matchAll(new RegExp(String.raw`\breferences\s+(${QNAME})`, "gi"))];
   for (const match of references) add(match[1], "table");
   const alterTable = new RegExp(String.raw`\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(${QNAME})`, "i").exec(text);
   if (alterTable) add(alterTable[1], "table");
-  return out;
+  return out.sort((a, b) => `${a.kind}\0${a.schema ?? ""}\0${a.name}`.localeCompare(`${b.kind}\0${b.schema ?? ""}\0${b.name}`));
 }
 
 export function objectKey(object: { schema: string; name: string; kind: string }): string {

@@ -309,9 +309,9 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       issues.push({ file: doc.file, message: "lock_timeout_ms is only valid on managed schema guards." });
       continue;
     }
-    const policyMutationOps = new Set(["alter", "drop", "rls_policy", "grant_revoke"]);
+    const policyMutationOps = new Set(["alter", "drop", "rls_policy", "grant_revoke", "routine"]);
     if (parsed.data.allow_security_policy_mutation !== undefined && !policyMutationOps.has(parsed.data.operation)) {
-      issues.push({ file: doc.file, message: "allow_security_policy_mutation is only valid on alter, drop, rls_policy, or grant_revoke guards." });
+      issues.push({ file: doc.file, message: "allow_security_policy_mutation is only valid on alter, drop, rls_policy, grant_revoke, or routine guards." });
       continue;
     }
     const allowSecurityPolicyMutation = policyMutationOps.has(parsed.data.operation) && parsed.data.allow_security_policy_mutation === true;

@@ -301,7 +301,16 @@ export function tokenize(sql: string, mode: SqlMode = "mysql"): Tok[] {
       i = read.next;
       continue;
     }
-    if (ch === "@") deny("unsupported_sql", "@ and @@ variables depend on the session and cannot be checked.");
+    if (ch === "@") {
+      const prev = toks.at(-1);
+      const definer = toks.some((tok) => tok.t === "word" && tok.up === "DEFINER");
+      if (definer && prev && (prev.t === "str" || prev.t === "word" || prev.t === "qident")) {
+        push("op", "@");
+        i += 1;
+        continue;
+      }
+      deny("unsupported_sql", "@ and @@ variables depend on the session and cannot be checked.");
+    }
     deny("ambiguous_sql", `Character ${ch} is not allowed.`);
   }
   for (const tok of toks) {
@@ -960,8 +969,16 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   if (first === "LOAD") return lockOf("load_data");
   if (first === "TRUNCATE") {
     let i = wordAt(toks, 1) === "TABLE" ? 2 : 1;
-    const read = readQual(toks, i);
-    return struct("truncate", hasWord(toks, "CASCADE") ? ["truncate", "cascade"] : ["truncate"], read ? [read.table] : [], "table");
+    const targets: TableName[] = [];
+    while (i < toks.length) {
+      const read = readQual(toks, i);
+      if (!read) break;
+      targets.push(read.table);
+      i = read.i;
+      if (toks[i]?.t !== ",") break;
+      i += 1;
+    }
+    return struct("truncate", hasWord(toks, "CASCADE") ? ["truncate", "cascade"] : ["truncate"], targets, "table");
   }
   if (first === "MERGE") {
     let i = 1;
@@ -996,6 +1013,16 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
 
   let i = 1;
   while (["OR", "REPLACE", "TEMPORARY", "TEMP", "UNIQUE", "FULLTEXT", "SPATIAL", "ONLINE", "OFFLINE", "DEFINER", "CLUSTERED", "NONCLUSTERED", "COLUMNSTORE"].includes(wordAt(toks, i))) {
+    if (wordAt(toks, i) === "DEFINER") {
+      i += 1;
+      if (toks[i]?.t === "op" && toks[i]?.v === "=") i += 1;
+      if (toks[i]) i += 1;
+      if (toks[i]?.t === "op" && toks[i]?.v === "@") {
+        i += 1;
+        if (toks[i]) i += 1;
+      }
+      continue;
+    }
     i += wordAt(toks, i) === "OR" && ["REPLACE", "ALTER"].includes(wordAt(toks, i + 1)) ? 2 : 1;
   }
   const kind = wordAt(toks, i);
@@ -1004,8 +1031,9 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   const security = (() => {
     for (let n = 0; n < toks.length - 2; n += 1) {
       if (wordAt(toks, n) === "SQL" && wordAt(toks, n + 1) === "SECURITY" && wordAt(toks, n + 2) === "DEFINER") return true;
+      if (wordAt(toks, n) === "EXECUTE" && wordAt(toks, n + 1) === "AS") return true;
     }
-    return false;
+    return hasWord(toks, "DEFINER");
   })();
 
   if (kind === "TABLE" && first === "ALTER") return alterTable(toks, nameAt);

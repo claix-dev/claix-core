@@ -570,3 +570,119 @@ test("doctor with ddl_dsn checks both roles, the same database and DDL privilege
   assert.equal(mismatch.findings.some((item) => item.code === "role_is_superuser" && /CLAIX_DDL_DSN/.test(item.message)), true);
   assert.equal(mismatch.findings.some((item) => item.code === "role_bypasses_rls" && /CLAIX_DDL_DSN/.test(item.message)), true);
 });
+
+test("routine guards accept allow_security_policy_mutation", () => {
+  const dir = configWith({
+    "guards/create-fn.yaml": `operation: routine
+execute_on_allow: true
+allow_security_policy_mutation: true
+rules:
+  - title: Create functions
+    applies_to: "*"
+    actions: [create_function]
+`,
+  });
+  assert.equal(loadConfig(dir).guards[0]?.allowSecurityPolicyMutation, true);
+});
+
+test("SECURITY DEFINER is denied unless the routine guard allows policy mutation", async () => {
+  const open = async () => {
+    throw new Error("structural checks do not open a session");
+  };
+  const denied = await check({
+    dialect: "postgres",
+    sql: "CREATE FUNCTION f() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$",
+    params: [],
+    rules: [permit("routine", ["create_function", "security_definer"], ["*"])],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+  });
+  assert.equal(denied.code, "ddl_breaks_active_security_policy");
+  const allowed = await check({
+    dialect: "postgres",
+    sql: "CREATE FUNCTION f() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$",
+    params: [],
+    rules: [{ ...permit("routine", ["create_function", "security_definer"], ["*"]), allowSecurityPolicyMutation: true }],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+  });
+  assert.equal(allowed.code, "allowed", allowed.reason);
+  assert.match(allowed.warnings?.join(" ") ?? "", /SECURITY DEFINER/);
+});
+
+test("EXECUTE AS and a foreign DEFINER use the same policy brake", async () => {
+  const open = async () => {
+    throw new Error("closed");
+  };
+  const mssql = await check({
+    dialect: "sqlserver",
+    sql: "CREATE PROCEDURE dbo.p WITH EXECUTE AS OWNER AS BEGIN SELECT 1 END",
+    params: [],
+    rules: [permit("routine", ["create_procedure", "security_definer"], ["*"])],
+    unmatched: "deny",
+    sessionSchema: "dbo",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+  });
+  assert.equal(mssql.code, "ddl_breaks_active_security_policy");
+  const mysql = await check({
+    dialect: "mysql",
+    sql: "CREATE DEFINER = 'root'@'%' FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1",
+    params: [],
+    rules: [permit("routine", ["create_function", "security_definer"], ["*"])],
+    unmatched: "deny",
+    sessionSchema: "shop",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+  });
+  assert.equal(mysql.code, "ddl_breaks_active_security_policy");
+});
+
+test("multi-object DROP checks every protected table", async () => {
+  const hit = breaksActiveSecurityPolicy({
+    sql: "DROP TABLE scratch_tmp, orders",
+    analysis: { operation: "drop", actions: ["table"], targets: [{ schema: "public", name: "scratch_tmp" }, { schema: "public", name: "orders" }] },
+    defaultSchema: "public",
+    uses: [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: null }],
+    rls: [],
+    selfGuardIds: [],
+  });
+  assert.equal(hit?.code, "ddl_breaks_active_security_policy");
+  const truncate = breaksActiveSecurityPolicy({
+    sql: "TRUNCATE scratch_tmp, orders",
+    analysis: { operation: "truncate", actions: ["truncate"], targets: [{ schema: "public", name: "scratch_tmp" }, { schema: "public", name: "orders" }] },
+    defaultSchema: "public",
+    uses: [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: null }],
+    rls: [],
+    selfGuardIds: [],
+  });
+  assert.equal(truncate?.code, "ddl_breaks_active_security_policy");
+});
+
+test("GRANT ALL TABLES IN SCHEMA is denied when Retrieve reads that schema", async () => {
+  const open = async () => {
+    throw new Error("closed");
+  };
+  const denied = await check({
+    dialect: "postgres",
+    sql: "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app",
+    params: [],
+    rules: [permit("grant_revoke", ["grant", "grant_all"], ["*"])],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+    policyUses: [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: null }],
+    rlsPolicies: [],
+  });
+  assert.equal(denied.code, "ddl_breaks_active_security_policy");
+});

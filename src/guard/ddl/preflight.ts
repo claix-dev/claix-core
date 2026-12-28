@@ -2,7 +2,7 @@
 // The user's DDL is never sent to the driver from this module.
 import { nonTransactionalDdl } from "../ddl-policy.ts";
 import type { ChangesPreview } from "../preview.ts";
-import { readCatalogSnapshot, readLiveDatabaseName, type CatalogQuery } from "./catalog-read.ts";
+import { readCatalogIdentity, readCatalogSnapshot, readLiveDatabaseName, type CatalogQuery } from "./catalog-read.ts";
 import {
   catalogWitnessHash,
   defaultSchemaForEngine,
@@ -24,6 +24,8 @@ export type CatalogSession = {
   primaryDatabase: string;
   /** Active MySQL/MariaDB database when session schema is empty. */
   database?: string;
+  requireSharedCatalog?: boolean;
+  openPrimary?: <T>(work: (query: CatalogQuery) => Promise<T>) => Promise<T>;
   open: <T>(work: (query: CatalogQuery) => Promise<T>) => Promise<T>;
 };
 
@@ -135,11 +137,15 @@ export function evaluatePreconditions(sql: string, analysis: Structural, snapsho
       : analysis.operation === "routine" ? (analysis.actions.some((action) => action.includes("trigger")) ? "trigger" : analysis.actions.some((action) => action.includes("procedure")) ? "procedure" : "function")
         : analysis.actions.includes("view") ? "view"
           : analysis.actions.includes("index") ? "index" : "table";
-    const object = findObject(snapshot, kind, schema, name) ?? findObject(snapshot, "table", schema, name);
-    if (!object?.exists && !flags.ifExists) return `${kind} ${schema}.${name} does not exist.`;
-    if (analysis.operation === "drop" && analysis.actions.includes("table") && object?.exists && !flags.cascade) {
-      const inbound = object.inboundForeignKeys ?? [];
-      if (inbound.length > 0) return `Table ${schema}.${name} is referenced by ${inbound.map((fk) => fk.definition ?? fk.name).join(", ")}.`;
+    const refs = implicatedObjects(sql, analysis, defaultSchema).filter((ref) => ref.kind === kind || ref.kind === "table" || ref.kind === "index" || ref.kind === "view");
+    const targets = refs.length > 0 ? refs : [{ schema, name, kind }];
+    for (const ref of targets) {
+      const object = findObject(snapshot, ref.kind, ref.schema ?? defaultSchema, ref.name) ?? findObject(snapshot, "table", ref.schema ?? defaultSchema, ref.name);
+      if (!object?.exists && !flags.ifExists) return `${ref.kind} ${ref.schema ?? defaultSchema}.${ref.name} does not exist.`;
+      if (analysis.operation === "drop" && analysis.actions.includes("table") && object?.exists && !flags.cascade) {
+        const inbound = object.inboundForeignKeys ?? [];
+        if (inbound.length > 0) return `Table ${ref.schema ?? defaultSchema}.${ref.name} is referenced by ${inbound.map((fk) => fk.definition ?? fk.name).join(", ")}.`;
+      }
     }
     return null;
   }
@@ -172,8 +178,16 @@ export function evaluatePreconditions(sql: string, analysis: Structural, snapsho
   }
 
   if (analysis.operation === "grant_revoke") {
-    const objectName = /\bon\s+(?:table\s+|function\s+|procedure\s+|sequence\s+|schema\s+)?([^\s]+)/i.exec(flags.text)?.[1];
+    const schemaAll = /\bon\s+all\s+(?:tables|sequences|functions|routines|procedures)\s+in\s+schema\s+([^\s]+)/i.exec(flags.text)?.[1];
+    const objectName = schemaAll ? null : /\bon\s+(?:table\s+|function\s+|procedure\s+|sequence\s+|schema\s+)?([^\s]+)/i.exec(flags.text)?.[1];
     const grantee = /\b(?:to|from)\s+([A-Za-z_"][\w$"]*)/i.exec(flags.text)?.[1]?.replace(/"/g, "");
+    if (schemaAll) {
+      const named = splitQualified(schemaAll, defaultSchema);
+      const schemaName = named.name === defaultSchema || !schemaAll.includes(".") ? (schemaAll.includes(".") ? named.name : schemaAll.replace(/["`\[\]]/g, "")) : named.name;
+      if (!findObject(snapshot, "schema", schemaName, schemaName)?.exists && !findObject(snapshot, "schema", named.schema, named.name)?.exists) {
+        return `Schema ${schemaName} does not exist.`;
+      }
+    }
     if (objectName) {
       const named = splitQualified(objectName, defaultSchema);
       const object = findObject(snapshot, "table", named.schema, named.name)
@@ -189,7 +203,7 @@ export function evaluatePreconditions(sql: string, analysis: Structural, snapsho
         }
       }
     }
-    if (grantee && !findObject(snapshot, "role", "", grantee)?.exists) return `Role ${grantee} does not exist.`;
+    if (grantee && grantee.toLowerCase() !== "public" && !findObject(snapshot, "role", "", grantee)?.exists) return `Role ${grantee} does not exist.`;
     return null;
   }
   return null;
@@ -202,21 +216,27 @@ export function structuralPreview(input: {
   defaultSchema: string;
   warnings?: string[];
 }): ChangesPreview {
+  const names = input.snapshot.objects
+    .filter((item) => item.kind !== "role")
+    .map((item) => item.schema ? `${item.schema}.${item.name}` : item.name);
   const target = input.analysis.targets[0];
   const schema = target?.schema ?? input.defaultSchema;
   const name = target?.name ?? "";
   const object = findObject(input.snapshot, "table", schema, name) ?? input.snapshot.objects.find((item) => item.exists);
-  const inbound = (object?.inboundForeignKeys ?? []).map((fk) => fk.definition ?? fk.name);
-  const policies = input.warnings?.length ? (object?.policies ?? []).map((policy) => policy.name) : [];
+  const inbound = input.snapshot.objects.flatMap((item) => (item.inboundForeignKeys ?? []).map((fk) => fk.definition ?? fk.name));
+  const policies = input.warnings?.length
+    ? input.snapshot.objects.flatMap((item) => (item.policies ?? []).map((policy) => policy.name))
+    : [];
   return {
     kind: "schema",
     operation: input.analysis.operation,
     object_kind: input.analysis.actions[0] ?? input.analysis.operation,
-    name: schema ? `${schema}.${name}` : name,
+    name: names.length > 1 ? names.join(", ") : (schema ? `${schema}.${name}` : name),
     sub_operations: input.analysis.actions,
     inbound_fks: inbound,
     ...(policies.length ? { affected_policies: policies } : {}),
     ...(nonTransactionalDdl(input.sql) ? { non_transactional: true } : {}),
+    ...(input.warnings?.length ? { warnings: input.warnings } : {}),
   };
 }
 
@@ -238,6 +258,14 @@ export async function attachCatalogWitness<T extends DecisionLike>(
       if (catalog.primaryDatabase) {
         const live = await readLiveDatabaseName(catalog.engine, query);
         if (live && catalog.primaryDatabase && live.toLowerCase() !== catalog.primaryDatabase.toLowerCase() && catalog.engine !== "sqlite") {
+          return deny(regular, DDL_TARGET_MISMATCH, "ddl_dsn and the primary DSN point at different databases.");
+        }
+      }
+      if (catalog.requireSharedCatalog) {
+        if (!catalog.openPrimary) return deny(regular, DDL_TARGET_MISMATCH, "ddl_dsn and the primary DSN point at different databases.");
+        const ddlIdentity = await readCatalogIdentity(catalog.engine, query);
+        const primaryIdentity = await catalog.openPrimary((primaryQuery) => readCatalogIdentity(catalog.engine, primaryQuery));
+        if (!ddlIdentity || !primaryIdentity || ddlIdentity !== primaryIdentity) {
           return deny(regular, DDL_TARGET_MISMATCH, "ddl_dsn and the primary DSN point at different databases.");
         }
       }

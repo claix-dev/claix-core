@@ -91,8 +91,9 @@ export const ACTIONS: Record<StructuralOperation, { standard: readonly string[];
       "create_trigger",
       "alter_trigger",
       "drop_trigger",
+      "security_definer",
     ],
-    explicit: ["do", "security_definer", "cascade", "other"],
+    explicit: ["do", "cascade", "other"],
   },
 };
 
