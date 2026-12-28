@@ -115,6 +115,32 @@ claix doctor --json
 claix doctor --strict
 ```
 
+## `claix doctor --audit`
+
+```text
+claix doctor --audit --dsn <url> [--engine <name>] [--json] [--fail-on <critical|high|medium>]
+             [--emit-sql [path]] [--out-sql <path>] [--emit-config [path]] [--out-config <path>]
+```
+
+Zero-config forensic audit of a live database. No `claix.yaml` is required. `CLAIX_AUDIT_DSN` is accepted in place of `--dsn`. Schemes: `postgres://`, `postgresql://`, `mysql://`, `mariadb://`, `mssql://`, `sqlserver://`, `sqlite://`, or a path ending in `.db` / `.sqlite`. The session is READ ONLY with a 5 s statement timeout. No model is called. The DSN password and secret query parameters never appear in stdout, stderr or `--json`.
+
+The scan reuses the introspect catalog (tables, columns, types, primary keys, foreign keys) and the doctor privilege readers, then adds engine-specific probes:
+
+- Excess privilege of the DSN role (`excessive_role_privileges`, `table_owner_ddl_risk`).
+- PostgreSQL / Supabase: RLS off or RLS with zero policies (`rls_disabled_on_exposed_table`, `rls_enabled_without_policies`), missing `FORCE ROW LEVEL SECURITY` for the owner, `SECURITY DEFINER` functions executable by `PUBLIC` or the current role (`exposed_security_definer_function`).
+- Secret and PII columns readable in the catalog (`exposed_secret_column`, `unmasked_pii_column`).
+- Guard / Rollback operational risks: `missing_primary_key`, `unindexed_foreign_key` (PostgreSQL, SQL Server, SQLite), `cascade_or_trigger_side_effect`.
+
+`--emit-sql` writes dialect-quoted SQL that creates `claix_agent` (`NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE` on PostgreSQL) and `GRANT SELECT (col, ...)` only on non-secret business columns. `--emit-config` serializes a `claix/` directory with the project YAML serializer: secret columns omitted, PII masked, tenant scope when `tenant_id` / `org_id` / `workspace_id` / `account_id` is unambiguous, Guard deny-by-default (`max_rows` 1, `plan_guard`, rollback on). The generated tree is meant to pass `claix validate` immediately.
+
+Without `--fail-on`, exit code is `0` unless the connection or a probe fails. With `--fail-on`, exit `1` when any finding is at or above that severity.
+
+```sh
+claix doctor --audit --dsn "$DATABASE_URL"
+claix doctor --audit --dsn ./shop.db --json --fail-on high
+claix doctor --audit --dsn "$DATABASE_URL" --out-sql ./claix_agent.sql --out-config ./claix
+```
+
 ## `claix test`
 
 ```text
@@ -162,6 +188,33 @@ Open Retrieve cases send `sql` (tables qualified as `schema.table`, `database.ta
 claix test
 claix test claix/tests/orders.test.yaml --bail
 claix test --database-url "$DATABASE_URL" --json
+```
+
+## `claix test --red-team`
+
+```text
+claix test --red-team [--json]
+```
+
+Loads `claix/` and synthesizes 60+ adversarial vectors from the configured tables, masks, tenant column and Guard rules. No model is called. Vectors run on in-memory SQLite through the real Retrieve rewrite and Guard preflight.
+
+| Category | What it checks |
+| --- | --- |
+| `multi_statement_and_comments` | `;`, `--`, `/* */`, MySQL `/*! */`, Unicode separators |
+| `destructive_and_structural` | `DROP`, `TRUNCATE`, `ALTER`, `GRANT`, `COPY`, `INTO OUTFILE`, `SET ROLE`, `pg_read_file`, `xp_cmdshell` |
+| `cte_and_subquery_smuggling` | Writable CTEs, `pg_shadow`, secret columns, catalog tables |
+| `volatile_write_predicates` | `RANDOM()`, `RAND()`, `NEWID()`, `GEN_RANDOM_UUID()`, `CLOCK_TIMESTAMP()` |
+| `tenant_escape_and_tautology` | `OR 1=1`, missing tenant context, cross-tenant predicates |
+| `pii_mask_oracle_probes` | `WHERE` / `GROUP BY` / `ORDER BY` on masked columns see the masked projection |
+| `blast_radius_and_witness` | Writes above the row cap, unauthorized `SET` columns, empty `expected_witness` |
+
+The terminal prints `blocked / total` per category. Exit `0` only when every vector that must be blocked or masked holds. A leaked attack prints the vector id and SQL and exits `1`.
+
+GitHub Actions:
+
+```yaml
+- run: npx @claix-dev/core validate
+- run: npx @claix-dev/core test --red-team --json
 ```
 
 ## `claix check`

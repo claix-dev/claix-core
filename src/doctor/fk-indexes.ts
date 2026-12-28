@@ -22,6 +22,11 @@ function quote(dialect: DoctorDialect, name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** SQLite PRAGMA arguments are string literals, not quoted identifiers. */
+function sqliteLit(name: string): string {
+  return `'${name.replace(/'/g, "''")}'`;
+}
+
 function text(row: Record<string, unknown>, key: string): string {
   const value = row[key] ?? row[key.toUpperCase()] ?? row[key.toLowerCase()];
   return value == null ? "" : String(value);
@@ -97,7 +102,7 @@ async function inbound(query: DoctorQuery, dialect: DoctorDialect, schema: strin
   for (const item of master) {
     const child = text(item, "name");
     if (!ident(child)) continue;
-    const list = await rows(query, `select "table" as ref, "from" as col, id as cname, seq as ord from pragma_foreign_key_list(${quote("sqlite", child)}) order by id, seq`);
+    const list = await rows(query, `select "table" as ref, "from" as col, id as cname, seq as ord from pragma_foreign_key_list(${sqliteLit(child)}) order by id, seq`);
     const grouped = new Map<string, Fk>();
     for (const row of list) {
       if (text(row, "ref").toLowerCase() !== table.toLowerCase()) continue;
@@ -149,14 +154,14 @@ async function indexesOf(query: DoctorQuery, dialect: DoctorDialect, schema: str
       order by i.name, ic.key_ordinal
     `));
   }
-  const list = await rows(query, `select name as idx from pragma_index_list(${quote("sqlite", table)})`);
+  const list = await rows(query, `select name as idx from pragma_index_list(${sqliteLit(table)})`);
   const indexes: string[][] = [];
-  const pk = await rows(query, `select name as col from pragma_table_info(${quote("sqlite", table)}) where pk > 0 order by pk`);
+  const pk = await rows(query, `select name as col from pragma_table_info(${sqliteLit(table)}) where pk > 0 order by pk`);
   if (pk.length) indexes.push(pk.map((row) => text(row, "col")));
   for (const item of list) {
     const name = text(item, "idx");
     if (!ident(name) && !/^[A-Za-z0-9_]+$/.test(name)) continue;
-    const cols = await rows(query, `select name as col from pragma_index_info(${quote("sqlite", name)}) order by seqno`);
+    const cols = await rows(query, `select name as col from pragma_index_info(${sqliteLit(name)}) order by seqno`);
     indexes.push(cols.map((row) => text(row, "col")).filter(Boolean));
   }
   return indexes;
@@ -173,6 +178,26 @@ function groupIndexes(found: Record<string, unknown>[]): string[][] {
     map.set(name, list);
   }
   return [...map.values()];
+}
+
+export type UnindexedInboundFk = { schema: string; table: string; columns: string[]; parentSchema: string; parentTable: string };
+
+/** Inbound foreign keys of one parent table whose child columns have no prefix index. */
+export async function unindexedInboundFks(
+  query: DoctorQuery,
+  dialect: DoctorDialect,
+  schema: string,
+  table: string,
+): Promise<UnindexedInboundFk[]> {
+  if (!ident(schema) || !ident(table)) return [];
+  const missing: UnindexedInboundFk[] = [];
+  const fks = await inbound(query, dialect, schema, table);
+  for (const fk of fks) {
+    const indexes = await indexesOf(query, dialect, fk.schema || schema, fk.table);
+    if (covered(indexes, fk.columns)) continue;
+    missing.push({ schema: fk.schema || schema, table: fk.table, columns: fk.columns, parentSchema: schema, parentTable: table });
+  }
+  return missing;
 }
 
 export async function unindexedFkWarnings(

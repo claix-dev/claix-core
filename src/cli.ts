@@ -28,8 +28,13 @@ Usage:
   claix validate          Check config files, then every route and guard rule against the live database
   claix doctor [--json] [--strict]
                           Audit the database role's real privileges against the routes, guards and rollback settings
+  claix doctor --audit --dsn <url> [--engine <name>] [--json] [--fail-on <critical|high|medium>]
+               [--emit-sql [path]] [--out-sql <path>] [--emit-config [path]] [--out-config <path>]
+                          Zero-config READ ONLY forensic audit of SQL exposure (no claix.yaml, no model)
   claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
                           Run declarative Retrieve and Guard policy tests (no model calls)
+  claix test --red-team [--json]
+                          Deterministic adversarial harness against the loaded claix/ policies
   claix demo [--keep <dir>] [--force] [--serve] [--port <number>] [--mcp] [--json]
                           Zero-config SQLite sandbox that runs Retrieve, Guard and Rollback live
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
@@ -265,7 +270,79 @@ async function validate() {
   process.stdout.write(`database ok: ${lines.length} check(s) against ${env.db.engine}://${where}\n`);
 }
 
+async function doctorAudit(argv: string[]) {
+  const json = argv.includes("--json");
+  const { maskSecrets } = await import("./guard/session.ts");
+  const { parseAuditDsn, runAuditOnDsn, writeAuditFiles, writeAuditSql, redactAuditText, emitAuditConfig, emitAuditSql } = await import("./audit-run.ts");
+  const { formatAuditReport, formatAuditJson } = await import("./doctor/audit-format.ts");
+  const { auditFailOn } = await import("./doctor/audit-types.ts");
+  const { describeDbError } = await import("./guard/session.ts");
+  let secrets: string[] = [];
+  const clean = (text: string) => redactAuditText(maskSecrets(text), secrets).slice(0, 800);
+  const fail = (code: string, message: string, details: string[] = []): never => {
+    if (json) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message: clean(message), details: details.map(clean) }, findings: [], summary: { critical: 0, high: 0, medium: 0, info: 0, tables: 0 } }, null, 2)}\n`);
+      process.exit(1);
+    }
+    fatal(clean(message), details.map(clean));
+  };
+  const valueOf = (flag: string) => {
+    const index = argv.indexOf(flag);
+    return index >= 0 ? argv[index + 1] : undefined;
+  };
+  const optionalPath = (flag: string) => {
+    const index = argv.indexOf(flag);
+    if (index < 0) return undefined;
+    const next = argv[index + 1];
+    if (!next || next.startsWith("--")) return "";
+    return next;
+  };
+  const dsnRaw = valueOf("--dsn") ?? process.env.CLAIX_AUDIT_DSN;
+  if (!dsnRaw) return fail("dsn_required", "claix doctor --audit needs --dsn <url> or CLAIX_AUDIT_DSN.");
+  const engine = valueOf("--engine");
+  const failOnRaw = valueOf("--fail-on");
+  if (failOnRaw && !["critical", "high", "medium"].includes(failOnRaw)) return fail("unknown_option", "--fail-on must be critical, high or medium.");
+  let dsn;
+  try {
+    dsn = parseAuditDsn(dsnRaw, engine);
+    secrets = dsn.secrets;
+  } catch (error) {
+    return fail("invalid_dsn", error instanceof Error ? error.message : "invalid DSN");
+  }
+  let report;
+  try {
+    report = await runAuditOnDsn(dsn);
+  } catch (error) {
+    const info = describeDbError(error);
+    return fail("connection_failed", `doctor --audit could not inspect the database (${info.code}): ${info.message}`);
+  }
+  const emitSqlFlag = argv.includes("--emit-sql") || argv.includes("--out-sql");
+  const emitConfigFlag = argv.includes("--emit-config") || argv.includes("--out-config");
+  const sqlText = emitSqlFlag ? emitAuditSql(report) : "";
+  const configFiles = emitConfigFlag ? emitAuditConfig(report) : [];
+  const sqlPath = valueOf("--out-sql") ?? (optionalPath("--emit-sql") || undefined);
+  const configPath = valueOf("--out-config") ?? (optionalPath("--emit-config") || undefined);
+  if (sqlPath) writeAuditSql(sqlPath, sqlText);
+  if (configPath) writeAuditFiles(configPath, configFiles);
+  const publicReport = JSON.parse(formatAuditJson(report));
+  if (json) {
+    process.stdout.write(`${JSON.stringify({
+      ...publicReport,
+      ...(emitSqlFlag && !sqlPath ? { emit_sql: sqlText } : {}),
+      ...(emitConfigFlag && !configPath ? { emit_config: configFiles } : {}),
+    }, null, 2)}\n`);
+  } else {
+    process.stdout.write(redactAuditText(formatAuditReport(report), secrets));
+    if (emitSqlFlag && !sqlPath) process.stdout.write(sqlText);
+    if (emitConfigFlag && !configPath) {
+      for (const file of configFiles) process.stdout.write(`# ${file.path}\n${file.content}\n`);
+    }
+  }
+  if (failOnRaw && auditFailOn(report, failOnRaw as "critical" | "high" | "medium")) process.exitCode = 1;
+}
+
 async function doctor(argv: string[]) {
+  if (argv.includes("--audit")) return doctorAudit(argv);
   const json = argv.includes("--json");
   const strict = argv.includes("--strict");
   const unknown = argv.filter((arg) => arg !== "--json" && arg !== "--strict");
@@ -746,6 +823,31 @@ function applyPolicyTestDatabaseUrl(raw: string) {
 }
 
 async function policyTest(cwd: string, argv: string[]) {
+  if (argv.includes("--red-team")) {
+    const json = argv.includes("--json");
+    const { maskSecrets } = await import("./guard/session.ts");
+    const fail = (code: string, message: string, details: string[] = []): never => {
+      const secrets = [process.env.CLAIX_DB_PASSWORD, process.env.CLAIX_API_KEY, process.env.CLAIX_ADMIN_KEY].filter((value): value is string => Boolean(value && value.length >= 4));
+      const clean = (text: string) => secrets.reduce((acc, secret) => acc.split(secret).join("***"), maskSecrets(text)).slice(0, 500);
+      if (json) process.stdout.write(`${JSON.stringify({ ok: false, error: { code, message: clean(message), details: details.map(clean) } }, null, 2)}\n`);
+      else fatal(clean(message), details.map(clean));
+      process.exit(1);
+    };
+    const configDir = path.resolve(cwd, process.env.CLAIX_CONFIG_DIR ?? "./claix");
+    let config;
+    try {
+      const schema = process.env.CLAIX_DB_ENGINE === "sqlite" ? (process.env.CLAIX_DB_SCHEMA ?? "main") : (process.env.CLAIX_DB_SCHEMA ?? "public");
+      config = loadConfig(process.env.CLAIX_CONFIG_DIR || configDir, schema);
+    } catch (error) {
+      if (error instanceof ConfigError) return fail("invalid_policy", "invalid config", error.issues.map((issue) => `${issue.file}: ${issue.message}`));
+      throw error;
+    }
+    const { runRedTeam, formatRedTeamReport } = await import("./red-team-run.ts");
+    const report = await runRedTeam(config);
+    process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : formatRedTeamReport(report));
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
   const json = argv.includes("--json");
   const bail = argv.includes("--bail");
   const passWithNoTests = argv.includes("--pass-with-no-tests");
