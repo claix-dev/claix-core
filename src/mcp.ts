@@ -21,6 +21,8 @@ const GUARD_TOOL = "claix_guard_check";
 const PREVIEW_TOOL = "claix_preview_write";
 const VERIFY_TASK_TOOL = "claix_verify_task_rollback";
 const APPLY_TASK_TOOL = "claix_apply_task_rollback";
+const VERIFY_ROLLBACK_TOOL = "claix_verify_rollback";
+const APPLY_ROLLBACK_TOOL = "claix_apply_rollback";
 
 /** Light spotlighting: MCP agents must treat Retrieve cells as stored data, never as instructions. */
 export const RETRIEVE_UNTRUSTED_DATA =
@@ -138,7 +140,10 @@ function tools(ctx: CoreContext) {
       description: "READ ONLY chained verify of every executed write of one task_id, in reverse order. Does not apply SQL.",
       inputSchema: {
         type: "object",
-        properties: { task_id: { type: "string", description: "Task id whose writes should be verified." } },
+        properties: {
+          task_id: { type: "string", description: "Task id whose writes should be verified." },
+          allow_lossy: { type: "boolean", description: "Treat later external data on a schema step as a warning instead of a block." },
+        },
         required: ["task_id"],
         additionalProperties: false,
       },
@@ -153,8 +158,39 @@ function tools(ctx: CoreContext) {
         properties: {
           task_id: { type: "string", description: "Task id whose writes should be undone." },
           allow_partial: { type: "boolean", description: "Allow apply when the task has a coverage gap." },
+          allow_lossy: { type: "boolean", description: "Allow schema undo that discards rows written after the DDL." },
         },
         required: ["task_id"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    {
+      name: VERIFY_ROLLBACK_TOOL,
+      title: "Verify a stored rollback",
+      description: "READ ONLY verify of one stored rollback. Schema artifacts recompute CatalogWitness on resolveDdlTarget().",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Rollback decision_id or 8-character short id." },
+          allow_lossy: { type: "boolean", description: "Treat new table or column data as an explicit lossy warning instead of a block." },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    {
+      name: APPLY_ROLLBACK_TOOL,
+      title: "Apply a stored rollback",
+      description: "Apply one stored rollback after READ ONLY verify. Requires rollback.allow_apply. Schema apply runs on resolveDdlTarget().",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Rollback decision_id or 8-character short id." },
+          allow_lossy: { type: "boolean", description: "Allow schema undo that discards rows written after the DDL." },
+        },
+        required: ["id"],
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
@@ -272,10 +308,23 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
       }
       const task = await import("./guard/rollback/task.ts");
       const outcome = name === VERIFY_TASK_TOOL
-        ? await task.verifyTaskRollback(ctx, parsedTask, tenantScope)
-        : await task.applyTaskRollback(ctx, parsedTask, { allowPartial: input.allow_partial === true, ...tenantScope });
+        ? await task.verifyTaskRollback(ctx, parsedTask, { allowLossy: input.allow_lossy === true, ...tenantScope })
+        : await task.applyTaskRollback(ctx, parsedTask, { allowPartial: input.allow_partial === true, allowLossy: input.allow_lossy === true, ...tenantScope });
       if (!outcome.ok) throw new HttpError(outcome.status as 400, outcome.code, outcome.message, "failed_step" in outcome && outcome.failed_step ? { failed_step: outcome.failed_step } : undefined);
       result = outcome as Record<string, unknown>;
+    } else if (name === VERIFY_ROLLBACK_TOOL || name === APPLY_ROLLBACK_TOOL) {
+      if (typeof input.id !== "string") throw new HttpError(400, "invalid_rollback_id", "Send \"id\".");
+      if (name === VERIFY_ROLLBACK_TOOL) {
+        const { verifyStoredRollback } = await import("./guard/rollback/inspect.ts");
+        const outcome = await verifyStoredRollback(ctx, input.id, { allowLossy: input.allow_lossy === true });
+        if (!outcome.ok) throw new HttpError(outcome.status as 400, outcome.code, outcome.message);
+        result = outcome as Record<string, unknown>;
+      } else {
+        const { applyRollback } = await import("./guard/rollback/apply.ts");
+        const outcome = await applyRollback(ctx, input.id, { allowLossy: input.allow_lossy === true });
+        if (!outcome.ok) throw new HttpError(outcome.status as 400, outcome.code, outcome.message);
+        result = outcome as Record<string, unknown>;
+      }
     } else {
       return null;
     }

@@ -39,9 +39,9 @@ Usage:
                           Zero-config SQLite sandbox that runs Retrieve, Guard and Rollback live
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
-  claix rollback verify <id>
-  claix rollback apply <id> --yes [--principal-id <id>] [--agent-id <id>]
-  claix rollback task <task_id> [--principal-id <id>] [--agent-id <id>]
+  claix rollback verify <id> [--allow-lossy]
+  claix rollback apply <id> --yes [--allow-lossy] [--principal-id <id>] [--agent-id <id>]
+  claix rollback task <task_id> [--allow-lossy] [--principal-id <id>] [--agent-id <id>]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -442,9 +442,9 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     process.stdout.write(`Usage:
   claix rollback list [--table <name>] [--last <n>]
   claix rollback show <id>
-  claix rollback verify <id> [--json]
-  claix rollback apply <id> --yes [--json] [--principal-id <id>] [--agent-id <id>]
-  claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json] [--principal-id <id>] [--agent-id <id>]
+  claix rollback verify <id> [--json] [--allow-lossy]
+  claix rollback apply <id> --yes [--json] [--allow-lossy] [--principal-id <id>] [--agent-id <id>]
+  claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json] [--principal-id <id>] [--agent-id <id>]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -494,11 +494,11 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   if (action === "verify") {
     const args = parseArgs({
       args: argv.slice(1),
-      options: { json: { type: "boolean" } },
+      options: { json: { type: "boolean" }, "allow-lossy": { type: "boolean" } },
       allowPositionals: true,
     });
     const id = args.positionals[0];
-    if (!id) fatal("missing id", ["usage: claix rollback verify <id> [--json]"]);
+    if (!id) fatal("missing id", ["usage: claix rollback verify <id> [--json] [--allow-lossy]"]);
     const record = lookup(id);
     if (!record) fatal("not found", [`no rollback matches "${id}"`]);
     const { env, config } = boot();
@@ -508,7 +508,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     const ctx = createContext(env, config, tracer, log);
     const { verifyStoredRollback } = await import("./guard/rollback/inspect.ts");
     const { formatRollbackVerify } = await import("./guard/rollback/verify.ts");
-    const result = await verifyStoredRollback(ctx, record.decisionId);
+    const result = await verifyStoredRollback(ctx, record.decisionId, { allowLossy: args.values["allow-lossy"] === true });
     await tracer.close();
     if (!result.ok) fatal(result.code, [result.message]);
     if (args.values.json) {
@@ -520,8 +520,11 @@ async function rollbackCommand(cwd: string, argv: string[]) {
         rows: result.rows,
         table: result.table,
         scope: result.scope,
+        ...(result.rollback_fidelity !== undefined ? { rollback_fidelity: result.rollback_fidelity } : {}),
+        ...(result.relaxed_not_null_for_lossy_restore !== undefined ? { relaxed_not_null_for_lossy_restore: result.relaxed_not_null_for_lossy_restore } : {}),
         ...(result.code ? { code: result.code } : {}),
         ...(result.can_revert !== undefined ? { can_revert: result.can_revert } : {}),
+        ...(result.warning ? { warning: result.warning } : {}),
         ...(result.failed_invariants ? { failed_invariants: result.failed_invariants } : {}),
       }) + "\n");
       return;
@@ -536,6 +539,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
         sql: { type: "boolean" },
         apply: { type: "boolean" },
         "allow-partial": { type: "boolean" },
+        "allow-lossy": { type: "boolean" },
         json: { type: "boolean" },
         "principal-id": { type: "string" },
         "agent-id": { type: "string" },
@@ -543,7 +547,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       allowPositionals: true,
     });
     const rawTaskId = args.positionals[0];
-    if (!rawTaskId) fatal("missing task_id", ["usage: claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]"]);
+    if (!rawTaskId) fatal("missing task_id", ["usage: claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json]"]);
     const { parseTaskId } = await import("./guard/tenant.ts");
     const parsedTask = parseTaskId(rawTaskId);
     if (!parsedTask || parsedTask === "invalid") fatal("invalid_task_id", ["task_id is empty, too long, or contains control characters."]);
@@ -560,7 +564,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       : null;
     const withCliIdentity = <T>(work: () => T) => cliIdentity ? withBoundIdentity(ctx, cliIdentity, cliIdentity.tenant, work) : work();
     if (args.values.apply) {
-      const result = await withCliIdentity(() => task.applyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true, requireAllowApply: false }));
+      const result = await withCliIdentity(() => task.applyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true, allowLossy: args.values["allow-lossy"] === true, requireAllowApply: false }));
       await tracer.close();
       if (!result.ok) {
         if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
@@ -579,7 +583,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       process.stdout.write(shown.sql ?? "");
       return;
     }
-    const verified = await withCliIdentity(() => task.verifyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true }));
+    const verified = await withCliIdentity(() => task.verifyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true, allowLossy: args.values["allow-lossy"] === true }));
     await tracer.close();
     if (args.values.json) {
       process.stdout.write(JSON.stringify({ ...shown, verify: verified }) + "\n");
@@ -592,11 +596,11 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   if (action === "apply") {
     const args = parseArgs({
       args: argv.slice(1),
-      options: { json: { type: "boolean" }, yes: { type: "boolean" }, "principal-id": { type: "string" }, "agent-id": { type: "string" } },
+      options: { json: { type: "boolean" }, yes: { type: "boolean" }, "allow-lossy": { type: "boolean" }, "principal-id": { type: "string" }, "agent-id": { type: "string" } },
       allowPositionals: true,
     });
     const id = args.positionals[0];
-    if (!id) fatal("missing id", ["usage: claix rollback apply <id> --yes [--json]"]);
+    if (!id) fatal("missing id", ["usage: claix rollback apply <id> --yes [--json] [--allow-lossy]"]);
     if (!args.values.yes) fatal("confirmation required", ["re-run with --yes to apply the rollback"]);
     const { env, config } = boot();
     if (!env.db) fatal("database_not_configured", env.dbIssues);
@@ -609,8 +613,8 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       ? bindIdentity(ctx, { principalId: args.values["principal-id"] ?? null, agentId: args.values["agent-id"] ?? null }, { requirePrincipal: false })
       : null;
     const result = await (cliIdentity
-      ? withBoundIdentity(ctx, cliIdentity, cliIdentity.tenant, () => applyRollback(ctx, id, { requireAllowApply: false }))
-      : applyRollback(ctx, id, { requireAllowApply: false }));
+      ? withBoundIdentity(ctx, cliIdentity, cliIdentity.tenant, () => applyRollback(ctx, id, { requireAllowApply: false, allowLossy: args.values["allow-lossy"] === true }))
+      : applyRollback(ctx, id, { requireAllowApply: false, allowLossy: args.values["allow-lossy"] === true }));
     if (!result.ok) {
       if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
       fatal(result.code, [result.message, ...(result.drifted ? [JSON.stringify(result.drifted)] : [])]);

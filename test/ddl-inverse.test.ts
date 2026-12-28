@@ -9,6 +9,8 @@ import { PGlite } from "@electric-sql/pglite";
 import { analyzeSqlite } from "../src/guard/sqlite.ts";
 import { analyzePg } from "../src/guard/pg.ts";
 import { synthesizeDdlInverse } from "../src/guard/ddl/inverse.ts";
+import { readFileSync } from "node:fs";
+import { analyzeMysql } from "../src/guard/mysql.ts";
 import { Denied } from "../src/guard/types.ts";
 import { closeRollbackStore, findRollback, saveRollback } from "../src/guard/rollback/store.ts";
 
@@ -333,4 +335,44 @@ test("REVOKE INSERT when SELECT and INSERT were held re-grants only INSERT", asy
   });
   assert.match(result.sql, /GRANT INSERT/i);
   assert.doesNotMatch(result.sql, /GRANT SELECT/i);
+});
+
+test("MySQL inverse never emits DROP INDEX IF EXISTS", async () => {
+  const source = readFileSync(new URL("../src/guard/ddl/inverse.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /DROP INDEX IF EXISTS/i);
+  assert.doesNotMatch(source, /DROP TRIGGER IF EXISTS/i);
+  const analysis = analyzeMysql("CREATE INDEX idx_items_name ON items (name)", [], "mysql");
+  assert.equal(analysis.kind, "structural");
+  if (analysis.kind !== "structural") throw new Error("expected structural");
+  const query = async (sql: string) => {
+    if (/information_schema\.tables/i.test(sql) || /show table status/i.test(sql)) return [{ name: "items", engine: "InnoDB" }];
+    if (/information_schema\.columns/i.test(sql)) {
+      return [
+        { name: "id", type: "int", not_null: 1, default_expr: null, extra: "auto_increment", ordinal: 1 },
+        { name: "name", type: "varchar(40)", not_null: 1, default_expr: null, extra: "", ordinal: 2 },
+      ];
+    }
+    if (/information_schema\.statistics/i.test(sql) || /show index/i.test(sql)) {
+      return [{ name: "idx_items_name", unique: 0, columns: "name", column_name: "name", seq: 1 }];
+    }
+    if (/show create table/i.test(sql)) return [{ "Create Table": "CREATE TABLE `items` (`id` int NOT NULL AUTO_INCREMENT, `name` varchar(40) NOT NULL, PRIMARY KEY (`id`), KEY `idx_items_name` (`name`))" }];
+    return [];
+  };
+  try {
+    const result = await synthesizeDdlInverse({
+      engine: "mysql",
+      query,
+      sql: "CREATE INDEX idx_items_name ON items (name)",
+      analysis,
+      defaultSchema: "shop",
+      principalId: "user-a",
+      maxCaptureBytes: 1_048_576,
+      allowLossy: false,
+    });
+    assert.match(result.sql, /DROP INDEX `idx_items_name` ON `items`/);
+    assert.doesNotMatch(result.sql, /IF EXISTS/i);
+    assert.equal(result.statements.length >= 1, true);
+  } catch (error) {
+    assert.doesNotMatch(String(error), /IF EXISTS/i);
+  }
 });

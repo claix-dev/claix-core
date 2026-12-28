@@ -33,6 +33,7 @@ import { ensureRollbackIdentity } from "../../identity-bind.ts";
 import { emitOtlpSpan } from "../../telemetry/otlp.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
+import { applySchemaRollback, isSchemaRollback, schemaArtifactSealed } from "./schema.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
 import { mysqlSession, pgSession, sqliteSession, sqlServerSession, type Session } from "../session.ts";
 import { pgParam } from "../../db/params.ts";
@@ -43,6 +44,9 @@ export type ApplyOk = {
   id: string;
   status: "applied";
   rows: number;
+  scope?: string;
+  rollback_fidelity?: "full" | "schema_only" | null;
+  relaxed_not_null_for_lossy_restore?: boolean;
 };
 
 export type ApplyFail = {
@@ -64,6 +68,8 @@ export type ApplyOptions = {
   tenant?: string | null;
   /** When given, the record's actor must match. */
   actor?: string | null;
+  /** Schema rollback: allow inverse that discards rows written after the DDL. */
+  allowLossy?: boolean;
 };
 
 // Each statement of the PostgreSQL script ends well inside the 15 s apply
@@ -346,6 +352,25 @@ async function applyRollbackBound(
       message: "That rollback was already applied.",
     };
   }
+  if (isSchemaRollback(record) || isStructural(record.operation)) {
+    if (!schemaArtifactSealed(record)) {
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_preimage_unverified",
+        message: "Core did not execute and seal this schema change, so the artifact stays advisory.",
+      };
+    }
+    if (isExpired(record.expiresAt)) {
+      return {
+        ok: false,
+        status: 409,
+        code: "rollback_expired",
+        message: "That rollback is past its retention period and is no longer applied automatically.",
+      };
+    }
+    return await applySchemaRollback(ctx, record, { allowLossy: options.allowLossy === true });
+  }
   if (record.executionStatus === "not_applied") {
     return {
       ok: false,
@@ -362,7 +387,7 @@ async function applyRollbackBound(
       message: "That rollback is past its retention period and is no longer applied automatically.",
     };
   }
-  if (!record.probes || isStructural(record.operation) || record.scope !== "rows") {
+  if (!record.probes || record.scope !== "rows") {
     return {
       ok: false,
       status: 400,

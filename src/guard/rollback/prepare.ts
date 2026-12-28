@@ -86,6 +86,8 @@ export async function prepareRollback(input: PrepareRollbackInput): Promise<Roll
           });
           return {
             sql: inverse.sql,
+            statements: inverse.statements,
+            statementFingerprint: inverse.statementFingerprint,
             scope: "schema" as const,
             rowCount: inverse.rowCount,
             rollbackFidelity: inverse.rollbackFidelity,

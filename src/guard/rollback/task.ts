@@ -4,10 +4,28 @@ import type { CoreContext } from "../../context.ts";
 import { HttpError } from "../../http.ts";
 import {
   withMysqlWrite,
+  withPostgresDdlWrite,
   withPostgresWrite,
   withSqliteWrite,
   withSqlServerWrite,
 } from "../../db/target.ts";
+import { invalidateCatalogTarget } from "../../catalog/cache.ts";
+import { sqlServerBound, sqliteBound } from "../../db/params.ts";
+import type { CatalogQuery } from "../ddl/catalog-read.ts";
+import type { CatalogProbe } from "../ddl/inverse.ts";
+import {
+  evaluateCatalogProbes,
+  isSchemaRollback,
+  liveSchemaWitness,
+  parseSchemaJson,
+  runSchemaStatements,
+  schemaArtifactSealed,
+  schemaDefaultName,
+  schemaDdlTarget,
+  schemaEngineOf,
+  schemaLockError,
+  schemaLockTimeoutMs,
+} from "./schema.ts";
 import { dialectOf, mysqlSession, pgSession, sqliteSession, sqlServerSession, withGuardSession, type Session } from "../session.ts";
 import { isDbPermissionError, DB_PERMISSION_DENIED } from "../execute.ts";
 import { pgParam } from "../../db/params.ts";
@@ -20,6 +38,7 @@ import { postgresApplyScript } from "./apply.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
 import { bindInvariantSql, probeInvariants, invariantTables, type RollbackInvariant } from "./invariants.ts";
 import { applyMysqlRollback, mysqlInverseSql, mysqlPlanFromProbes } from "./mysql.ts";
+import { splitSqlStatements } from "../ddl/split-sql.ts";
 import { imagesEqual, sqliteDisplayKey } from "./probes.ts";
 import {
   claimTaskRollback,
@@ -27,7 +46,9 @@ import {
   listTaskRollbacks,
   listTaskTenants,
   listTaskWrites,
+  markRollbackApplied,
   markTaskRollbackApplied,
+  readRollbackArchive,
   readRollbackSql,
   resolveRollbackRoot,
   unclaimTaskRollback,
@@ -40,6 +61,7 @@ import { readRollbackRow } from "./verify.ts";
 
 export type TaskRollbackOptions = {
   allowPartial?: boolean;
+  allowLossy?: boolean;
   requireAllowApply?: boolean;
   /** When true, list and apply only this tenant_key (null = unscoped writes). */
   tenantScoped?: boolean;
@@ -58,6 +80,8 @@ type StepFail = {
   rollback_id: string;
   table: string;
   code: string;
+  scope?: string;
+  object?: string;
   drifted_pks?: (string | null)[][];
   column?: string;
   pk?: (string | null)[];
@@ -406,7 +430,18 @@ export async function showTaskRollback(ctx: CoreContext, taskId: string, options
       status: step.appliedAt ? "applied" : step.executionStatus,
     })),
     ...(sql ? { sql } : {}),
+    execution_model: executionModel(ctx, steps),
   };
+}
+
+function hasSchemaSteps(steps: RollbackRecord[]): boolean {
+  return steps.some((step) => isSchemaRollback(step));
+}
+
+function executionModel(ctx: CoreContext, steps: RollbackRecord[]): "atomic_transaction" | "compensating_saga" {
+  const engine = (ctx.ddlTarget ?? ctx.target)?.settings.engine;
+  if ((engine === "mysql" || engine === "mariadb") && hasSchemaSteps(steps)) return "compensating_saga";
+  return "atomic_transaction";
 }
 
 function sqliteIdent(name: string): string {
@@ -479,6 +514,11 @@ async function combinedTaskSql(root: string, steps: RollbackRecord[]): Promise<s
   const dialect = steps[0].dialect;
   const bodies: string[] = [];
   for (const step of steps) {
+    if (isSchemaRollback(step)) {
+      const archive = await readRollbackArchive(root, step);
+      bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${archive.statements.map((sql) => `${sql};`).join("\n")}`);
+      continue;
+    }
     if (dialect === "mysql" || dialect === "mariadb") {
       if (!step.probes) throw new HttpError(409, "rollback_apply_unsupported_scope", `Step ${step.taskSeq} has no row probes.`);
       bodies.push(`-- task_seq ${step.taskSeq} ${step.decisionId}\n${mysqlInverseSql(mysqlPlanFromProbes(step.probes))}`);
@@ -526,13 +566,15 @@ async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options
     if ((options.requireAllowApply ?? true) && !ctx.config.rollback.allowApply) {
       return { ok: false as const, status: 403, code: "rollback_apply_disabled", message: `Step ${record.taskSeq} cannot be applied because rollback.allow_apply is false.`, failed_step: stepOf(record, "rollback_apply_disabled") };
     }
-    if (record.integrity !== "ok" || !record.preimageVerified || !record.probes) {
+    if (record.integrity !== "ok" || !record.preimageVerified || (isSchemaRollback(record) ? !schemaArtifactSealed(record) : !record.probes)) {
       return { ok: false as const, status: 409, code: "rollback_preimage_unverified", message: `Step ${record.taskSeq} is not an applicable executed rollback.`, failed_step: stepOf(record, "rollback_preimage_unverified") };
     }
   }
   if (!ctx.target) throw new HttpError(503, "database_not_configured", ctx.env.dbIssues.join(" "));
   try {
-    const folded = await withGuardSession(ctx.target, (session) => foldVerify(session, pending));
+    const mixed = hasSchemaSteps(pending);
+    const target = mixed ? schemaDdlTarget(ctx) : ctx.target;
+    const folded = await withGuardSession(target, (session) => mixed ? foldMixedVerify(ctx, session, pending, options) : foldVerify(session, pending), { skipRls: mixed });
     if (!folded.ok) {
       return { ok: false as const, status: 409, code: folded.code === "intra_task_state_drift" ? "rollback_drifted" : folded.code, message: folded.message, failed_step: folded.failed_step };
     }
@@ -542,6 +584,7 @@ async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options
       status: "ready_to_revert",
       steps: pending.length,
       ...(folded.deferred.length ? { deferred_invariants: folded.deferred } : {}),
+      execution_model: executionModel(ctx, pending),
       ...(options.allowPartial && loaded.writes.some((write) => write.kind === "gap")
         ? { partial: true, skipped_steps: skippedSteps(loaded.writes) }
         : {}),
@@ -553,7 +596,7 @@ async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options
 }
 
 function stepOf(record: RollbackRecord, code: string): StepFail {
-  return { task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, table: record.tableName, code };
+  return { task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, table: record.tableName, code, scope: record.scope, object: record.tableName };
 }
 
 export async function applyTaskRollback(ctx: CoreContext, taskId: string, options: TaskRollbackOptions = {}) {
@@ -575,8 +618,11 @@ async function applyTaskRollbackBound(ctx: CoreContext, taskId: string, options:
     return { ok: false as const, status: 409, code: "rollback_apply_in_progress", message: "Another apply already claimed one or more steps of this task." };
   }
   try {
-    await runTaskApply(ctx, loaded.root, pending);
-    markTaskRollbackApplied(loaded.root, ids, new Date().toISOString());
+    const saga = executionModel(ctx, pending) === "compensating_saga";
+    if (saga) await runMixedSaga(ctx, loaded.root, pending, options);
+    else if (hasSchemaSteps(pending)) await runMixedAtomic(ctx, loaded.root, pending, options);
+    else await runTaskApply(ctx, loaded.root, pending);
+    if (!saga) markTaskRollbackApplied(loaded.root, ids, new Date().toISOString());
     emitOtlpSpan({
       name: "claix.rollback.task_apply",
       startMs: Date.now(),
@@ -599,14 +645,18 @@ async function applyTaskRollbackBound(ctx: CoreContext, taskId: string, options:
       ...(options.allowPartial && skipped.length ? { partial: true, skipped_steps: skipped } : {}),
     };
   } catch (error) {
-    unclaimTaskRollback(loaded.root, ids);
+    const remaining = pending.filter((record) => !findRollback(loaded.root, record.decisionId, { prefix: false })?.appliedAt);
+    unclaimTaskRollback(loaded.root, remaining.map((record) => record.decisionId));
     const failed = error instanceof TaskStepError ? error.step : stepOf(pending[0], "rollback_apply_failed");
+    const completed = pending.filter((record) => findRollback(loaded.root, record.decisionId, { prefix: false })?.appliedAt)
+      .map((record) => ({ task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, scope: record.scope }));
     return {
       ok: false as const,
       status: 409,
       code: failed.code,
       message: error instanceof Error ? error.message : "The task rollback failed and was rolled back.",
       failed_step: failed,
+      ...(completed.length ? { completed_steps: completed, remaining_steps: remaining.map((record) => ({ task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, scope: record.scope })) } : {}),
     };
   }
 }
@@ -737,6 +787,212 @@ function wrapStep(steps: RollbackRecord[], error: unknown): TaskStepError {
   const step = steps[0];
   const code = error instanceof RollbackApplyRefused ? error.code : "rollback_apply_failed";
   return new TaskStepError(stepOf(step, code), error instanceof Error ? error.message : "The task rollback failed and was rolled back.");
+}
+
+async function foldMixedVerify(
+  ctx: CoreContext,
+  session: Session,
+  steps: RollbackRecord[],
+  options: TaskRollbackOptions,
+): Promise<{ ok: true; deferred: DeferredInvariant[] } | { ok: false; code: string; message: string; failed_step: StepFail }> {
+  const dml = steps.filter((step) => !isSchemaRollback(step));
+  if (dml.length) {
+    const folded = await foldVerify(session, dml);
+    if (!folded.ok) return folded;
+  }
+  const deferred: DeferredInvariant[] = [];
+  const query: CatalogQuery = async (sql, params = []) => {
+    if (!session.catalogRead) throw new Error("catalog");
+    return await session.catalogRead(sql, params);
+  };
+  const target = schemaDdlTarget(ctx);
+  const engine = schemaEngineOf(target);
+  const schema = schemaDefaultName(target);
+  const root = rollbackRoot(ctx);
+  const ordered = [...steps].sort((a, b) => (b.taskSeq ?? 0) - (a.taskSeq ?? 0));
+  const lastDdl = new Map<string, RollbackRecord>();
+  for (const step of [...steps].sort((a, b) => (a.taskSeq ?? 0) - (b.taskSeq ?? 0))) {
+    if (!isSchemaRollback(step)) continue;
+    for (const object of parseSchemaJson<{ schema: string; name: string; kind: string }[]>(step.affectedObjectsJson, [])) {
+      lastDdl.set(`${object.kind}:${object.schema}:${object.name}`.toLowerCase(), step);
+    }
+  }
+  for (const record of ordered) {
+    if (!isSchemaRollback(record)) continue;
+    const archive = await readRollbackArchive(root, record);
+    const objects = parseSchemaJson<{ schema: string; name: string; kind: string }[]>(record.affectedObjectsJson, []);
+    const isLast = objects.every((object) => lastDdl.get(`${object.kind}:${object.schema}:${object.name}`.toLowerCase())?.decisionId === record.decisionId);
+    if (!isLast) {
+      deferred.push({ task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, name: "catalog_witness", status: "deferred_to_apply" });
+    } else {
+      const live = await liveSchemaWitness(engine, query, record, archive.statementFingerprint, record.principal, schema);
+      if (live.hash !== record.postCatalogWitness) {
+        return { ok: false, code: "rollback_schema_drifted", message: `Step ${record.taskSeq} catalog no longer matches the sealed post-DDL witness.`, failed_step: stepOf(record, "rollback_schema_drifted") };
+      }
+    }
+    const laterTouches = ordered.filter((item) => (item.taskSeq ?? 0) > (record.taskSeq ?? 0));
+    const probes = parseSchemaJson<CatalogProbe[]>(record.catalogProbesJson, []);
+    for (const probe of probes) {
+      if (probe.kind !== "table_empty" && probe.kind !== "column_empty" && probe.kind !== "column_all_null_or_default") continue;
+      const explained = laterTouches.some((item) => {
+        if (isSchemaRollback(item)) return false;
+        const table = item.probes?.table ?? item.tableName;
+        return table.toLowerCase().includes((probe.name ?? "").toLowerCase());
+      });
+      if (explained) {
+        deferred.push({ task_seq: record.taskSeq ?? 0, rollback_id: record.decisionId, name: probe.kind, status: "deferred_to_apply" });
+        continue;
+      }
+      const live = await liveSchemaWitness(engine, query, record, archive.statementFingerprint, record.principal, schema);
+      const hits = await evaluateCatalogProbes(engine, query, [probe], live.objects);
+      if (hits.length && options.allowLossy !== true) {
+        return { ok: false, code: "rollback_schema_data_present", message: `Step ${record.taskSeq} would discard data on ${hits.map((hit) => hit.detail).join(", ")}.`, failed_step: stepOf(record, "rollback_schema_data_present") };
+      }
+    }
+  }
+  return { ok: true, deferred };
+}
+
+function rlsGucsWithoutRole(): string[] {
+  return currentRlsSetupSql().filter((sql) => !/^\s*set\s+local\s+role\b/i.test(sql));
+}
+
+async function applyMixedStep(
+  ctx: CoreContext,
+  root: string,
+  step: RollbackRecord,
+  query: CatalogQuery,
+  run: (sql: string) => Promise<void>,
+  options: TaskRollbackOptions,
+  transactionalIndex: boolean,
+) {
+  if (isSchemaRollback(step)) {
+    const target = schemaDdlTarget(ctx);
+    const engine = schemaEngineOf(target);
+    const schema = schemaDefaultName(target);
+    const archive = await readRollbackArchive(root, step);
+    const live = await liveSchemaWitness(engine, query, step, archive.statementFingerprint, step.principal, schema);
+    if (live.hash !== step.postCatalogWitness) {
+      throw new TaskStepError(stepOf(step, "rollback_schema_drifted"), "The live catalog changed since verify.");
+    }
+    const probes = parseSchemaJson<CatalogProbe[]>(step.catalogProbesJson, []);
+    const hits = await evaluateCatalogProbes(engine, query, probes, live.objects);
+    if (hits.length && options.allowLossy !== true) {
+      throw new TaskStepError(stepOf(step, "rollback_schema_data_present"), `New data is present on ${hits.map((hit) => hit.detail).join(", ")}.`);
+    }
+    await runSchemaStatements(engine, archive.statements, run, transactionalIndex);
+    const after = await liveSchemaWitness(engine, query, step, archive.statementFingerprint, step.principal, schema);
+    if (after.hash !== step.preCatalogWitness && !step.relaxedNotNullForLossyRestore) {
+      throw new TaskStepError(stepOf(step, "rollback_restore_mismatch"), "The catalog did not return to the pre-DDL witness.");
+    }
+    return;
+  }
+  if (!step.probes) throw new TaskStepError(stepOf(step, "rollback_apply_unsupported_scope"), `Step ${step.taskSeq} has no row probes.`);
+  for (const sql of rlsGucsWithoutRole()) await run(sql);
+  const dialect = dialectOf(schemaDdlTarget(ctx).settings.engine);
+  const sql = dialect === "mysql"
+    ? mysqlInverseSql(mysqlPlanFromProbes(step.probes))
+    : dialect === "sqlite"
+      ? sqliteInverseSql(step.probes)
+      : dialect === "sqlserver"
+        ? sqlServerInverseSql(step.probes)
+        : postgresInverseSql(step.probes);
+  for (const statement of splitSqlStatements(sql)) await run(statement);
+}
+
+async function runMixedAtomic(ctx: CoreContext, root: string, steps: RollbackRecord[], options: TaskRollbackOptions) {
+  const target = schemaDdlTarget(ctx);
+  const engine = schemaEngineOf(target);
+  const timeout = schemaLockTimeoutMs(ctx);
+  if (engine === "postgres") {
+    await withPostgresDdlWrite(target, timeout, async (run) => {
+      const query: CatalogQuery = async (sql, params = []) => (await run(sql, params.map((value, i) => pgParam(value, i)))).rows;
+      await run("begin");
+      let current = steps[0];
+      try {
+        await run(`set local lock_timeout = '${timeout}ms'`);
+        for (const step of steps) {
+          current = step;
+          await applyMixedStep(ctx, root, step, query, async (sql) => { await run(sql); }, options, true);
+        }
+        await run("commit");
+      } catch (error) {
+        await run("rollback").catch(() => {});
+        throw error instanceof TaskStepError ? error : wrapStep([current], error);
+      }
+    });
+  } else if (engine === "sqlserver") {
+    await withSqlServerWrite(target, async (conn) => {
+      const query: CatalogQuery = async (sql, params = []) => (await conn.query(sqlServerBound(sql, params, "qmark")))[0];
+      let current = steps[0];
+      try {
+        await conn.exec("BEGIN TRANSACTION");
+        await conn.exec(`SET LOCK_TIMEOUT ${timeout}`);
+        for (const step of steps) {
+          current = step;
+          await applyMixedStep(ctx, root, step, query, async (sql) => { await conn.exec(sql); }, options, false);
+        }
+        await conn.exec("COMMIT TRANSACTION");
+      } catch (error) {
+        await conn.exec("ROLLBACK TRANSACTION").catch(() => {});
+        throw error instanceof TaskStepError ? error : wrapStep([current], error);
+      } finally {
+        await conn.exec("SET LOCK_TIMEOUT -1").catch(() => {});
+      }
+    });
+  } else {
+    await withSqliteWrite(target, async (conn) => {
+      const query: CatalogQuery = async (sql, params = []) => {
+        const bound = sqliteBound(sql, params, "qmark");
+        const mode = /^pragma\b/i.test(bound.sql) ? "internal" : "select";
+        return (await conn.query(bound.sql, bound.params, mode))[0];
+      };
+      conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+      conn.exec("BEGIN IMMEDIATE");
+      let current = steps[0];
+      try {
+        for (const step of steps) {
+          current = step;
+          await applyMixedStep(ctx, root, step, query, async (sql) => { conn.exec(sql); }, options, false);
+        }
+        const broken = (await conn.query("PRAGMA foreign_key_check", [], "internal"))[0];
+        if (broken.length > 0) throw new TaskStepError(stepOf(current, "rollback_restore_mismatch"), "The inverse left a foreign key violation.");
+        conn.exec("COMMIT");
+      } catch (error) {
+        try { conn.exec("ROLLBACK"); } catch { /* already closed */ }
+        throw error instanceof TaskStepError ? error : wrapStep([current], error);
+      }
+    });
+  }
+  invalidateCatalogTarget(target);
+  if (ctx.target && ctx.target !== target) invalidateCatalogTarget(ctx.target);
+}
+
+async function runMixedSaga(ctx: CoreContext, root: string, steps: RollbackRecord[], options: TaskRollbackOptions) {
+  const target = schemaDdlTarget(ctx);
+  const engine = schemaEngineOf(target);
+  const timeout = schemaLockTimeoutMs(ctx);
+  await withMysqlWrite(target, async (conn) => {
+    const query: CatalogQuery = async (sql, params = []) => (await conn.query(sql, params))[0];
+    const previous = Number((await conn.query("select @@SESSION.lock_wait_timeout as n"))[0][0]?.n ?? 31536000);
+    const seconds = Math.max(1, Math.ceil(timeout / 1000));
+    try {
+      await conn.query(`set session lock_wait_timeout = ${seconds}`);
+      for (const step of steps) {
+        try {
+          await applyMixedStep(ctx, root, step, query, async (sql) => { await conn.query(sql); }, options, false);
+          markRollbackApplied(root, step.decisionId, new Date().toISOString());
+          invalidateCatalogTarget(target);
+          if (ctx.target && ctx.target !== target) invalidateCatalogTarget(ctx.target);
+        } catch (error) {
+          if (schemaLockError(error)) throw new TaskStepError(stepOf(step, "ddl_lock_timeout"), "A metadata lock the inverse needs is held by another session.");
+          throw error instanceof TaskStepError ? error : wrapStep([step], error);
+        }
+      }
+    } finally {
+      await conn.query(`set session lock_wait_timeout = ${Number.isFinite(previous) ? previous : 31536000}`).catch(() => {});
+    }
+  });
 }
 
 export { findRollback };

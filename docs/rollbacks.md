@@ -11,7 +11,7 @@ Session-level undo groups the writes of one agent task and restores them togethe
 1. The check carries `task_id` in the JSON body, header `x-claix-task-id`, CLI `--task-id`, or MCP `task_id`. A `recent_actions` rule with `scope: task` requires that id (`missing_task_id` otherwise).
 2. After an executed write, Core records `task_seq` in `index.sqlite` under `(task_id, tenant_key, task_seq)`. A deny, a `dry_run`, or a pending unredeemed `needs_approval` does not add a step. A write that ran without a rollback artifact is stored as a coverage gap.
 3. `GET /rollback/task/:taskId` returns the manifest. `?sql=1` adds the combined reverse script. `POST /rollback/task/:taskId/verify` folds the chain backwards in `READ ONLY`, so a later write on the same primary key is not treated as drift. `claix rollback task <task_id>` prints the manifest and then runs that same READ ONLY verify.
-4. `POST /rollback/task/:taskId/apply`, `claix rollback task <task_id> --apply`, or MCP `claix_apply_task_rollback` claims every pending executed artifact (`execution_status = applying`) and undoes `N → 1` in one transaction on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite. Combined `--sql` emits one outer `BEGIN` / `COMMIT` and no inner transaction markers.
+4. `POST /rollback/task/:taskId/apply`, `claix rollback task <task_id> --apply`, or MCP `claix_apply_task_rollback` claims every pending executed artifact (`execution_status = applying`) and undoes `N → 1`. DML-only tasks stay on the primary DSN in one transaction. A task with any `scope: "schema"` step runs on one dedicated `resolveDdlTarget()` connection. PostgreSQL, SQL Server and SQLite keep one `BEGIN` / `COMMIT`. MySQL and MariaDB mixed tasks use `execution_model: "compensating_saga"` and resume from the failed step. Combined `--sql` emits one outer `BEGIN` / `COMMIT` and no inner transaction markers.
 
 Tenant isolation: a caller with tenant headers sees only that `tenant_key`. An operator call without tenant headers fails closed with `task_rollback_ambiguous_tenant` when the same `task_id` string exists for two tenants. Guessing another tenant's `task_id` returns `404 task_rollback_not_found` when the caller is scoped.
 
@@ -51,4 +51,21 @@ claix rollback task job-42 --apply --allow-partial
 
 When `rls_bridge` is on, verify and apply restore the `principal_id` and `claims` stored on the artifact if the operator omits `--principal-id`. A different `--principal-id` is `rollback_principal_mismatch`. User B cannot apply User A's artifact or task.
 
-MCP: `claix_verify_task_rollback` `{ "task_id": "job-42" }` and `claix_apply_task_rollback` `{ "task_id": "job-42", "allow_partial": true }`. HTTP task apply stays operator-only and requires `rollback.allow_apply: true`.
+MCP: `claix_verify_task_rollback` `{ "task_id": "job-42" }` and `claix_apply_task_rollback` `{ "task_id": "job-42", "allow_partial": true, "allow_lossy": false }`. HTTP task apply stays operator-only and requires `rollback.allow_apply: true`.
+
+## Managed schema rollback
+
+A managed DDL write stores `scope: "schema"`, `rollback_fidelity` (`full` restores captured rows, `schema_only` restores structure), `pre_catalog_witness` and `post_catalog_witness`. `POST /rollback/:id/verify` recomputes the live `CatalogWitness` on `resolveDdlTarget()` in `READ ONLY`. Drift is `rollback_schema_drifted`. New rows on a table the inverse would drop, or new values on a column the inverse would drop, are `rollback_schema_data_present` unless `allow_lossy` is true. Apply runs `statements[]` with `lock_timeout_ms` and checks the catalog against `pre_catalog_witness`. Advisory DDL that Core did not execute stays `rollback_preimage_unverified`.
+
+```http
+POST /rollback/<id>/verify
+POST /rollback/<id>/apply
+{ "allow_lossy": true }
+```
+
+```bash
+claix rollback verify <id>
+claix rollback apply <id> --yes --allow-lossy
+```
+
+MCP: `claix_verify_rollback` `{ "id": "<id>" }` and `claix_apply_rollback` `{ "id": "<id>", "allow_lossy": true }`.

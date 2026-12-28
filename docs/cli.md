@@ -9,7 +9,9 @@ These commands sit on top of Guard, Rollback and Retrieve. They call no model. E
 | [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
 | [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
 | `claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. `--expected-witness` / `--preview-id` bind execute to a previous `state_witness`. |
-| `claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json] [--principal-id <id>]` | Shows, verifies in `READ ONLY`, or applies the reverse chain of one `task_id`. `--sql` prints the combined `N → 1` script with one outer transaction. `--apply` needs `rollback.allow_apply: true` on HTTP/MCP; the host CLI does not ask for `--yes`. `--allow-partial` reverts steps that still have artifacts and reports `skipped_steps`. With `rls_bridge`, omitting `--principal-id` restores the identity recorded on the artifact. |
+| `claix rollback verify <id> [--allow-lossy]` | READ ONLY verify. Schema artifacts recompute `CatalogWitness` on `resolveDdlTarget()`. |
+| `claix rollback apply <id> --yes [--allow-lossy]` | Applies a sealed DML or managed schema rollback. `--allow-lossy` permits discarding rows written after the DDL. |
+| `claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json] [--principal-id <id>]` | Shows, verifies in `READ ONLY`, or applies the reverse chain of one `task_id`. `--sql` prints the combined `N → 1` script with one outer transaction. `--apply` needs `rollback.allow_apply: true` on HTTP/MCP; the host CLI does not ask for `--yes`. `--allow-partial` reverts steps that still have artifacts and reports `skipped_steps`. `--allow-lossy` applies to schema steps. Mixed DDL+DML tasks report `execution_model`. With `rls_bridge`, omitting `--principal-id` restores the identity recorded on the artifact. |
 
 A typical first hour:
 

@@ -89,6 +89,8 @@ export type RollbackArtifact = {
   catalogProbes?: import("../ddl/inverse.ts").CatalogProbe[];
   affectedObjects?: { schema: string; name: string; kind: string }[];
   relaxedNotNullForLossyRestore?: boolean;
+  statements?: string[];
+  statementFingerprint?: string | null;
 };
 
 /** A safety check refused the automatic apply. The message is safe to return to API callers. */

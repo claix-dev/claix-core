@@ -15,6 +15,7 @@ import {
 import { isExpired } from "./age.ts";
 import { probeInvariants, type FailedInvariant } from "./invariants.ts";
 import { verifyRollbackPlan, type RollbackVerifyResult } from "./verify.ts";
+import { isSchemaRollback, verifySchemaRollback } from "./schema.ts";
 
 export type RollbackPublicStatus = "captured" | "not_applied" | "applied";
 
@@ -55,6 +56,9 @@ export type RollbackVerifyOk = {
   code?: string;
   can_revert?: boolean;
   failed_invariants?: FailedInvariant[];
+  rollback_fidelity?: "full" | "schema_only" | null;
+  relaxed_not_null_for_lossy_restore?: boolean;
+  warning?: string;
 };
 
 export type RollbackInspectFail = {
@@ -62,6 +66,7 @@ export type RollbackInspectFail = {
   status: number;
   code: string;
   message: string;
+  drifted?: string[];
 };
 
 function parseJson(raw: string | null): unknown {
@@ -152,14 +157,33 @@ export async function showRollback(ctx: CoreContext, rawId: string): Promise<Rol
 }
 
 /** Live READ ONLY verify. Same diagnosis as `claix rollback verify`. */
-export async function verifyStoredRollback(ctx: CoreContext, rawId: string): Promise<RollbackVerifyOk | RollbackInspectFail> {
+export async function verifyStoredRollback(ctx: CoreContext, rawId: string, options: { allowLossy?: boolean } = {}): Promise<RollbackVerifyOk | RollbackInspectFail> {
   const found = lookup(ctx, rawId);
   if ("ok" in found) return found;
   const { record } = found;
-  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent, claims: record.claims }, () => verifyStoredRollbackBound(ctx, record));
+  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent, claims: record.claims }, () => verifyStoredRollbackBound(ctx, record, options));
 }
 
-async function verifyStoredRollbackBound(ctx: CoreContext, record: import("./store.ts").RollbackRecord): Promise<RollbackVerifyOk | RollbackInspectFail> {
+async function verifyStoredRollbackBound(ctx: CoreContext, record: import("./store.ts").RollbackRecord, options: { allowLossy?: boolean } = {}): Promise<RollbackVerifyOk | RollbackInspectFail> {
+  if (isSchemaRollback(record)) {
+    const schema = await verifySchemaRollback(ctx, record, options);
+    if (!schema.ok) return schema;
+    return {
+      ok: true,
+      id: schema.id,
+      decision_id: schema.decision_id,
+      status: schema.status,
+      drifted: schema.drifted,
+      rows: schema.rows,
+      table: schema.table,
+      scope: schema.scope,
+      rollback_fidelity: schema.rollback_fidelity,
+      relaxed_not_null_for_lossy_restore: schema.relaxed_not_null_for_lossy_restore,
+      ...(schema.code ? { code: schema.code } : {}),
+      ...(schema.can_revert !== undefined ? { can_revert: schema.can_revert } : {}),
+      ...(schema.warning ? { warning: schema.warning } : {}),
+    };
+  }
   if (record.appliedAt) {
     return {
       ok: true,

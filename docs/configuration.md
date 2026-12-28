@@ -19,7 +19,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_DB_SCHEMA` | Schema for unqualified table names. Default `public`, `CLAIX_DB_NAME`, `dbo`, or `main`. |
 | `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. SQL Server defaults to `verify-full` and checks the certificate. `require` encrypts and accepts a self-signed certificate; use it only with an explicit local opt-in such as `trustServerCertificate=true` or `sslmode=no-verify`. |
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
-| `CLAIX_DDL_DSN` | Optional. Same dialect as the primary database. `${NAME}` expands an environment variable. Doctor opens it READ ONLY when set. The password is redacted like the primary DSN. |
+| `CLAIX_DDL_DSN` | Optional. Same dialect as the primary database. `${NAME}` expands an environment variable. Retrieve and DML stay on the primary DSN. Managed DDL execute, schema rollback verify/apply, and mixed task undo use this DSN when set. Doctor opens it READ ONLY when set. The password is redacted like the primary DSN. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
 | `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks cloud metadata addresses: `169.254.0.0/16` (also as `::169.254...` and NAT64), Alibaba `100.100.100.200`, Azure `168.63.129.16`, `192.0.0.192`. |
 | `USER_LLM_KEY` / `_FILE` | Optional. Required only for questions, reasoned answers, `/guards/author`, and `/data-map`. |
@@ -45,9 +45,9 @@ claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] 
                           run declarative Retrieve and Guard policy tests
 claix rollback list     saved rollback scripts
 claix rollback show <id>
-claix rollback verify <id>
-claix rollback apply <id> --yes
-claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]
+claix rollback verify <id> [--allow-lossy]
+claix rollback apply <id> --yes [--allow-lossy]
+claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json]
 claix rollback rm|prune|clear
 claix approvals list|show|approve|reject   operator actions on needs_approval writes
 claix version
@@ -128,7 +128,7 @@ When a guard has `rollback: true` and `execute_on_allow: true`, Core re-reads th
 | `webhook.mode` | `local` | `local`, `local_and_push`, or `push_only`. |
 | `webhook.url` | — | HTTPS endpoint (or `http://localhost…`). |
 | `webhook.secret_env` | `CLAIX_ROLLBACK_WEBHOOK_SECRET` | HMAC signing secret from the environment. |
-| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` and `POST /rollback/task/:taskId/apply` (operator key). MCP `claix_apply_task_rollback` also requires this flag. CLI task apply does not need `--yes`. |
+| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` and `POST /rollback/task/:taskId/apply` (operator key). MCP `claix_apply_rollback` and `claix_apply_task_rollback` also require this flag. CLI task apply does not need `--yes`. Schema apply accepts `allow_lossy`. |
 | `max_task_steps` | `100` | Hard cap on writes of one `task_id`. Above the cap, task show/verify/apply answer `409 task_rollback_too_many_steps` before reading `.sql.gz` files. |
 
 `push_only` does not keep a local copy: if the webhook does not return 2xx, Guard denies the write and does not open the write transaction. `local_and_push` stores locally and still POSTs; a webhook failure is logged and the check stays allowed.

@@ -103,6 +103,8 @@ async function captureIfNeeded(input: DdlExecuteInput, query: CatalogQuery, anal
   });
   return {
     sql: inverse.sql,
+    statements: inverse.statements,
+    statementFingerprint: inverse.statementFingerprint,
     scope: "schema" as const,
     rowCount: inverse.rowCount,
     rollbackFidelity: inverse.rollbackFidelity,

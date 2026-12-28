@@ -149,7 +149,13 @@ export function catalogWitnessHash(input: {
   objects: CatalogObject[];
 }): string {
   const objects = [...input.objects]
-    .map(({ showCreateRaw: _raw, ...rest }) => rest)
+    .map(({ showCreateRaw: _raw, ...rest }) => {
+      if (!rest.columns?.length) return rest;
+      const columns = [...rest.columns]
+        .sort((a, b) => a.ordinalPosition - b.ordinalPosition)
+        .map((column, index) => ({ ...column, ordinalPosition: index + 1 }));
+      return { ...rest, columns };
+    })
     .sort((a, b) =>
       `${a.kind}\0${a.schema}\0${a.name}\0${a.signature ?? ""}`.localeCompare(`${b.kind}\0${b.schema}\0${b.name}\0${b.signature ?? ""}`),
     );
@@ -186,14 +192,16 @@ export function implicatedObjects(
     pushRef(out, seen, { schema: named.schema, name: named.name, kind });
   };
 
+  const createIndexTarget = new RegExp(String.raw`\bcreate\s+(?:unique\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(${QNAME})\s+on\s+(${QNAME})`, "i").exec(text);
   for (const target of analysis.targets) {
     const triggerAction = analysis.actions.some((action) => action.includes("trigger"));
     const procedureAction = analysis.actions.some((action) => action.includes("procedure"));
+    const indexOnTable = Boolean(createIndexTarget && splitQualified(createIndexTarget[2], defaultSchema).name.toLowerCase() === target.name.toLowerCase());
     const kind = analysis.operation === "routine"
       ? (triggerAction ? "table" : procedureAction ? "procedure" : analysis.targets.length ? "function" : "table")
       : analysis.operation === "rls_policy" ? "table"
         : analysis.actions.includes("view") ? "view"
-          : analysis.actions.includes("index") ? "index"
+          : analysis.actions.includes("index") && !indexOnTable ? "index"
             : "table";
     pushRef(out, seen, { schema: target.schema ?? defaultSchema, name: target.name, kind });
   }

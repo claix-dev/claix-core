@@ -26,18 +26,18 @@ Measured on Windows x64, 12th Gen Intel Core i7-1255U, Node v24.18.1, PostgreSQL
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.65 | 3.57 | 4.09 | — |
-| Claix Retrieve | 1000 | 3.88 | 7.09 | 7.91 | 2.23 / 3.51 |
-| Direct UPDATE (txn) | 1000 | 3.42 | 6.66 | 8.47 | — |
-| Claix Guard allow (cold cache) | 1000 | 30.14 | 40.24 | 48.28 | 26.72 / 33.59 |
-| Claix Guard allow (warm cache) | 1000 | 16.15 | 20.49 | 24.34 | 12.73 / 13.84 |
-| Claix Guard deny (blast radius) | 1000 | 8.64 | 14.30 | 17.01 | 5.22 / 7.64 |
-| Claix Guard execute + rollback capture | 1000 | 27.98 | 33.67 | 40.64 | 24.56 / 27.02 |
-| Claix Rollback verify + apply | 1000 | 15.04 | 18.33 | 21.63 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.00 | 34.02 | 39.21 | 24.58 / 27.36 |
-| UI `updated_at` writer during Claix execute | 2870 | 2.00 | 3.13 | 4.41 | — |
+| Direct SELECT | 1000 | 2.63 | 4.06 | 5.00 | — |
+| Claix Retrieve | 1000 | 2.84 | 6.73 | 8.67 | 0.21 / 2.68 |
+| Direct UPDATE (txn) | 1000 | 2.45 | 4.09 | 6.04 | — |
+| Claix Guard allow (cold cache) | 1000 | 21.88 | 27.45 | 33.60 | 19.44 / 23.35 |
+| Claix Guard allow (warm cache) | 1000 | 11.55 | 15.05 | 19.17 | 9.11 / 10.96 |
+| Claix Guard deny (blast radius) | 1000 | 5.10 | 7.43 | 9.43 | 2.66 / 3.34 |
+| Claix Guard execute + rollback capture | 1000 | 19.92 | 26.96 | 32.73 | 17.47 / 22.87 |
+| Claix Rollback verify + apply | 1000 | 11.63 | 15.05 | 20.34 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 20.33 | 26.17 | 31.61 | 17.89 / 22.08 |
+| UI `updated_at` writer during Claix execute | 2266 | 1.57 | 2.69 | 3.91 | — |
 
-On that run, `execute + rollback capture` was 27.98 ms p50 and `rollback verify + apply` was 15.04 ms p50. The concurrent UI `updated_at` writer stayed at 2.00 ms p50; the scoped witness ignores `updated_at`, so that writer did not stall for seconds.
+On that run, `execute + rollback capture` was 19.92 ms p50 and `rollback verify + apply` was 11.63 ms p50. The concurrent UI `updated_at` writer stayed at 1.57 ms p50; the scoped witness ignores `updated_at`, so that writer did not stall for seconds.
 
 Claix Retrieve, Guard and Rollback are timed with a live connection pool, the same condition as `claix serve` / `claix mcp`. Direct SELECT and Direct UPDATE reuse one client. One-shot CLI commands still open and close a connection per call.
 

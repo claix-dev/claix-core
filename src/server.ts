@@ -242,7 +242,7 @@ export function createApp(ctx: CoreContext) {
     const raw = await c.req.text();
     const body = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
     const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name), body), { requirePrincipal: false });
-    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => applyTaskRollback(ctx, taskIdFrom(c), { allowPartial: body.allow_partial === true, ...taskTenantOf(ctx, (name) => c.req.header(name)) }));
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => applyTaskRollback(ctx, taskIdFrom(c), { allowPartial: body.allow_partial === true, allowLossy: body.allow_lossy === true, ...taskTenantOf(ctx, (name) => c.req.header(name)) }));
     if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
     const { ok: _ok, ...okBody } = result;
     return c.json(okBody);
@@ -263,9 +263,11 @@ export function createApp(ctx: CoreContext) {
   });
 
   app.post("/rollback/:id/verify", async (c) => {
-    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name)), { requirePrincipal: false });
-    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyStoredRollback(ctx, c.req.param("id")));
-    if (!result.ok) return c.json({ error: result.code, message: result.message }, result.status as 400);
+    const raw = await c.req.text();
+    const payload = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name), payload), { requirePrincipal: false });
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyStoredRollback(ctx, c.req.param("id"), { allowLossy: payload.allow_lossy === true }));
+    if (!result.ok) return c.json({ error: result.code, message: result.message, ...("drifted" in result && result.drifted ? { drifted: result.drifted } : {}) }, result.status as 400);
     const { ok: _ok, ...body } = result;
     return c.json(body);
   });
@@ -283,7 +285,10 @@ export function createApp(ctx: CoreContext) {
     const actor = parseActorId(c.req.header("x-claix-actor-id"));
     if (actor === "invalid") throw new HttpError(400, "invalid_actor_id", "Header x-claix-actor-id is not a valid actor id.");
     if (actor !== null) options.actor = actor;
-    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name)), { requirePrincipal: false });
+    const rawApply = await c.req.text();
+    const applyBody = rawApply.trim() ? JSON.parse(rawApply) as Record<string, unknown> : {};
+    if (applyBody.allow_lossy === true) options.allowLossy = true;
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name), applyBody), { requirePrincipal: false });
     const result = await withBoundIdentity(ctx, identity, identity.tenant, () => applyRollback(ctx, c.req.param("id"), options));
     if (!result.ok) {
       return c.json({

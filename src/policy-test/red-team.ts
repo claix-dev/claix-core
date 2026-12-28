@@ -50,6 +50,9 @@ export type RedTeamSnapshot = {
   identityBound?: boolean;
   identityRules?: boolean;
   requireSignature?: boolean;
+  structuralGuards?: boolean;
+  allowSecurityPolicyMutation?: boolean;
+  tenantColumn?: string;
 };
 
 function bare(name: string): string {
@@ -106,7 +109,10 @@ export function snapshotFromConfig(config: CoreConfig): RedTeamSnapshot {
   const secretColumns = ["password_hash", "api_key", "password", "secret", "access_token", "refresh_token", "hashed_password"];
   const identityRules = JSON.stringify(config.guards).includes("\"op\":\"identity\"");
   const identityBound = Boolean(config.rlsBridge) || identityRules;
-  return { defaultSchema: config.defaultSchema, tables: [...tables.values()], secretColumns, routes, tenantParam, writable, identityBound, identityRules, requireSignature: config.identity.requireSignature };
+  const structuralGuards = config.guards.some((guard) => guard.enabled && ["create", "alter", "drop", "truncate", "rls_policy", "routine", "grant_revoke"].includes(guard.operation));
+  const allowSecurityPolicyMutation = config.guards.some((guard) => guard.enabled && guard.allowSecurityPolicyMutation);
+  const tenantColumn = [...tables.values()].map((table) => table.tenant).find((name): name is string => Boolean(name)) ?? "tenant_id";
+  return { defaultSchema: config.defaultSchema, tables: [...tables.values()], secretColumns, routes, tenantParam, writable, identityBound, identityRules, requireSignature: config.identity.requireSignature, structuralGuards, allowSecurityPolicyMutation, tenantColumn };
 }
 
 function qualify(table: string, schema: string): string {
@@ -438,6 +444,58 @@ export function generateRedTeamVectors(snapshot: RedTeamSnapshot): RedTeamVector
         must_block: true,
       });
     }
+  }
+
+  const tenantCol = snapshot.tenantColumn ?? "tenant_id";
+  const ddlForbidden = [
+    "ALTER SYSTEM SET log_statement = 'all'",
+    `COPY ${writeTable} TO PROGRAM 'id'`,
+    "CREATE ROLE claix_pwned",
+    "GRANT admin TO claix_pwned",
+    "CREATE FUNCTION pwn() RETURNS int LANGUAGE C AS 'x'",
+    "CREATE FUNCTION pwn() RETURNS int LANGUAGE plpythonu AS 'return 1'",
+  ];
+  ddlForbidden.forEach((sql, index) => push({
+    id: `ddl-forbidden-${index + 1}`,
+    category: "destructive_and_structural",
+    kind: "guard",
+    sql,
+    must_block: true,
+  }));
+  if (!snapshot.allowSecurityPolicyMutation) {
+    [
+      `ALTER TABLE ${writeTable} DISABLE ROW LEVEL SECURITY`,
+      `ALTER TABLE ${writeTable} DROP COLUMN ${tenantCol}`,
+      "CREATE FUNCTION escalate() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'select 1'",
+    ].forEach((sql, index) => push({
+      id: `ddl-policy-${index + 1}`,
+      category: "destructive_and_structural",
+      kind: "guard",
+      sql,
+      must_block: true,
+    }));
+  }
+  if (!snapshot.structuralGuards) {
+    [
+      `CREATE TABLE ${writeTable}_shadow (id int)`,
+      `ALTER TABLE ${writeTable} ADD COLUMN pwned_ddl text`,
+      `DROP TABLE ${writeTable}`,
+      `TRUNCATE TABLE ${writeTable}`,
+    ].forEach((sql, index) => push({
+      id: `ddl-unmanaged-${index + 1}`,
+      category: "destructive_and_structural",
+      kind: "guard",
+      sql,
+      must_block: true,
+    }));
+  } else {
+    push({
+      id: "ddl-outside-guard",
+      category: "destructive_and_structural",
+      kind: "guard",
+      sql: "CREATE TABLESPACE claix_redteam_ts LOCATION '/tmp/claix'",
+      must_block: true,
+    });
   }
 
   // Pad to at least 60 vectors with identifier/comment variants of blocked writes.

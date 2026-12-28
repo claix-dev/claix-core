@@ -32,6 +32,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 import { loadNodeSqlite } from "../../sqlite-load.ts";
+import { splitSqlStatements } from "../ddl/split-sql.ts";
 
 type DatabaseSync = import("node:sqlite").DatabaseSync;
 function openSqliteIndex(file: string): DatabaseSync {
@@ -554,9 +555,15 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
     non_transactional_ddl: raw.non_transactional_ddl == null || raw.non_transactional_ddl === "" ? "0" : raw.non_transactional_ddl,
     relaxed_not_null: raw.relaxed_not_null == null || raw.relaxed_not_null === "" ? "0" : raw.relaxed_not_null,
   };
+  const v5Present = ["rollback_fidelity", "pre_catalog_witness", "post_catalog_witness", "catalog_probes_json", "affected_objects_json"]
+    .some((name) => raw[name] != null && raw[name] !== "")
+    || raw.non_transactional_ddl === "1" || raw.non_transactional_ddl === "true"
+    || raw.relaxed_not_null === "1" || raw.relaxed_not_null === "true";
   const integrity = mac === null
     ? "missing"
-    : sameHex(mac, macOf(key, macRawRow, 5)) || sameHex(mac, macOf(key, macRawRow, 4)) || sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
+    : sameHex(mac, macOf(key, macRawRow, 5))
+      || (!v5Present && sameHex(mac, macOf(key, macRawRow, 4)))
+      || sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
       ? "ok"
       : "invalid";
   const verified = typeof raw.preimage_verified === "string" &&
@@ -650,7 +657,7 @@ export async function saveRollback(input: {
   const absolute = archivePath(root, relativePath);
   if (!absolute) throw new Error("rollback archive path is not valid");
 
-  const plain = Buffer.from(input.artifact.sql, "utf8");
+  const plain = Buffer.from(encodeRollbackArchive(input.artifact), "utf8");
   const sha256 = createHash("sha256").update(plain).digest("hex");
   await atomicWriteAsync(absolute, await gzipAsync(plain, { level: 1 }));
 
@@ -928,7 +935,47 @@ export function markRollbackExecution(root: string, decisionId: string, status: 
     .run(status, status === "executed" ? preimageToken(key, decisionId) : null, decisionId);
 }
 
+function encodeRollbackArchive(artifact: RollbackArtifact): string {
+  if (!artifact.statements?.length && !artifact.statementFingerprint) return artifact.sql;
+  return JSON.stringify({
+    v: 1,
+    sql: artifact.sql,
+    statements: artifact.statements ?? splitSqlStatements(artifact.sql),
+    statementFingerprint: artifact.statementFingerprint ?? null,
+  });
+}
+
+function decodeRollbackArchive(plain: string): { sql: string; statements: string[]; statementFingerprint: string | null } {
+  const text = plain.trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as { v?: number; sql?: unknown; statements?: unknown; statementFingerprint?: unknown };
+      if (parsed.v === 1 && typeof parsed.sql === "string") {
+        const statements = Array.isArray(parsed.statements)
+          ? parsed.statements.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          : splitSqlStatements(parsed.sql);
+        return {
+          sql: parsed.sql,
+          statements,
+          statementFingerprint: typeof parsed.statementFingerprint === "string" ? parsed.statementFingerprint : null,
+        };
+      }
+    } catch {
+      // Older archives store the inverse SQL as plain text.
+    }
+  }
+  return { sql: plain, statements: splitSqlStatements(plain), statementFingerprint: null };
+}
+
 export async function readRollbackSql(root: string, record: RollbackRecord): Promise<string> {
+  return (await readRollbackArchive(root, record)).sql;
+}
+
+export async function readRollbackStatements(root: string, record: RollbackRecord): Promise<string[]> {
+  return (await readRollbackArchive(root, record)).statements;
+}
+
+export async function readRollbackArchive(root: string, record: RollbackRecord): Promise<{ sql: string; statements: string[]; statementFingerprint: string | null }> {
   if (record.integrity === "invalid") throw new Error("rollback index entry failed its integrity check");
   const absolute = archivePath(root, record.relativePath);
   if (!absolute) throw new Error("rollback archive path is outside the rollback directory");
@@ -936,7 +983,7 @@ export async function readRollbackSql(root: string, record: RollbackRecord): Pro
   const plain = await gunzipAsync(gz);
   const sha256 = createHash("sha256").update(plain).digest("hex");
   if (sha256 !== record.sha256) throw new Error("rollback digest mismatch");
-  return plain.toString("utf8");
+  return decodeRollbackArchive(plain.toString("utf8"));
 }
 
 function removeFileAndEmptyDay(root: string, relativePath: string) {

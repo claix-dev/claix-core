@@ -235,12 +235,19 @@ test("claix demo --mcp answers tools/list with clean JSON-RPC on stdout", async 
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
   });
 
-  const tools = ((listed.result as { tools: { name: string }[] }).tools).map((tool) => tool.name);
-  assert.deepEqual(tools, ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write", "claix_verify_task_rollback", "claix_apply_task_rollback"]);
-  for (const line of stdout.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
-
-  child.stdin.end();
-  await new Promise<void>((resolve) => child.on("exit", () => resolve()));
+  try {
+    const tools = ((listed.result as { tools: { name: string }[] }).tools).map((tool) => tool.name);
+    assert.deepEqual(tools, ["claix_retrieve_ask", "claix_guard_check", "claix_preview_write", "claix_verify_task_rollback", "claix_apply_task_rollback", "claix_verify_rollback", "claix_apply_rollback"]);
+    for (const line of stdout.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
+  } finally {
+    child.stdin.end();
+    const exited = await Promise.race([
+      new Promise<boolean>((resolve) => child.on("exit", () => resolve(true))),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8_000)),
+    ]);
+    if (!exited) child.kill();
+    await new Promise<void>((resolve) => child.exitCode === null ? child.on("exit", () => resolve()) : resolve());
+  }
   const leftover = [...demoDirs()].filter((name) => !before.has(name));
   assert.deepEqual(leftover, []);
 });

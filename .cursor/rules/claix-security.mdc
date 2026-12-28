@@ -18,14 +18,17 @@ Ambiguous SQL AST constructs, unsupported clauses, unresolved catalog metadata, 
 ## Opt-in write boundary (`execute_on_allow`)
 
 - Check-only (`executed: false`) remains the default.
-- DML execution applies strictly to single-statement `INSERT`, `UPDATE`, `DELETE`.
-- Managed DDL execution (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `rls_policy`, `routine`, `grant_revoke`) runs only on `resolveDdlTarget()`, never under the application `rls_bridge` role, and only after a READ ONLY catalog preflight.
-- When `rollback: true`, capture and persist the rollback artifact *before* COMMIT of a transactional write. MySQL/MariaDB DDL uses a write-ahead pending artifact because those engines implicit-commit DDL.
+- DML execution applies strictly to single-statement `INSERT`, `UPDATE`, `DELETE`. Retrieve and DML stay on the primary `dsn`.
+- Managed DDL execution (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `rls_policy`, `routine`, `grant_revoke`) runs only on `resolveDdlTarget()` (`CLAIX_DDL_DSN` when set, otherwise the primary DSN), never under the application `rls_bridge` role, and only after a READ ONLY catalog preflight that issues a `CatalogWitness`.
+- Schema guards apply `lock_timeout_ms` (default 3000). A lock wait that expires is `ddl_lock_timeout`.
+- When `rollback: true`, capture and persist the rollback artifact *before* COMMIT of a transactional write. MySQL/MariaDB DDL uses a write-ahead pending artifact because those engines implicit-commit DDL. A failed MySQL/MariaDB DDL marks that artifact `not_applied` and does not leave it as an active `task_writes` step.
 - Inside a DML write transaction, enforce `affected_row_count === expected_row_count` before `COMMIT`. Trigger immediate `ROLLBACK` on any mismatch or error, and mark any pre-captured rollback artifact as `not_applied`.
 
 ## Compare-and-swap (CAS) rollback integrity
 
-`rollback apply` requires `allow_apply: true`, acquires an atomic single-claim status transition before opening the DB write session, runs live `READ ONLY` drift verification immediately prior to execution, and executes inside an all-or-nothing transaction without requiring routine/DDL privileges on the target DB.
+DML `rollback apply` requires `allow_apply: true`, acquires an atomic single-claim status transition before opening the DB write session, runs live `READ ONLY` drift verification immediately prior to execution, and executes inside an all-or-nothing transaction without requiring routine/DDL privileges on the application `dsn`.
+
+Schema `rollback apply` uses the same claim and READ ONLY verify, then runs the sealed inverse on `resolveDdlTarget()` with `lock_timeout_ms`. `rollback_fidelity` is `full` when rows were captured and `schema_only` when only structure is restored. Advisory DDL that Core did not execute stays blocked with `rollback_preimage_unverified`. Mixed `DDL + DML` task undo of any schema step runs `N → 1` on one dedicated `resolveDdlTarget()` connection.
 
 ## Deterministic path (no LLM calls)
 

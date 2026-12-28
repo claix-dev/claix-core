@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -278,6 +279,49 @@ test("two captures in the same second that share the short id keep separate arch
     assert.equal(await readRollbackSql(root, findRollback(root, b.decisionId)!), "UPDATE b;");
     assert.equal(removeRollback(root, b.decisionId), true);
     assert.equal(await readRollbackSql(root, findRollback(root, a.decisionId)!), "UPDATE a;", "removing one keeps the other archive");
+  } finally {
+    closeRollbackStore(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const MAC_V4 = [
+  "decision_id", "id", "created_at", "operation", "table_name", "scope", "row_count", "bytes",
+  "dialect", "sha256", "relative_path", "statement_hash", "expected_row_count", "pks_hash",
+  "tenant", "actor", "probes_json", "expires_at", "invariants_json", "tenant_id",
+  "task_id", "task_seq", "target_key", "principal_id", "agent_id", "claims_json",
+];
+
+test("MAC v4 DML rows still verify, and tampering v5 fields fails closed", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claix-rb-mac-v4-"));
+  try {
+    const id = "dddd4444-0000-4000-8000-000000000001";
+    await sample(root, id);
+    const db = new DatabaseSync(path.join(root, "index.sqlite"));
+    const row = db.prepare("select * from rollbacks where decision_id = ?").get(id) as Record<string, unknown>;
+    const key = Buffer.from(readFileSync(path.join(root, "index.key"), "utf8").trim(), "hex");
+    const fields = MAC_V4.map((name) => row[name] == null ? null : String(row[name]));
+    const mac = createHmac("sha256", key).update(JSON.stringify(["claix-rollback-v4", ...fields])).digest("hex");
+    db.prepare("update rollbacks set mac = ? where decision_id = ?").run(mac, id);
+    db.close();
+    closeRollbackStore(root);
+    assert.equal(findRollback(root, id)?.integrity, "ok");
+    const tampers: [string, string][] = [
+      ["rollback_fidelity", "full"],
+      ["pre_catalog_witness", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      ["post_catalog_witness", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+      ["non_transactional_ddl", "1"],
+      ["scope", "schema"],
+    ];
+    for (const [column, value] of tampers) {
+      const tamper = new DatabaseSync(path.join(root, "index.sqlite"));
+      tamper.prepare("update rollbacks set rollback_fidelity = null, pre_catalog_witness = null, post_catalog_witness = null, non_transactional_ddl = null, scope = ?, mac = ? where decision_id = ?")
+        .run(String(row.scope), mac, id);
+      tamper.prepare(`update rollbacks set ${column} = ? where decision_id = ?`).run(value, id);
+      tamper.close();
+      closeRollbackStore(root);
+      assert.equal(findRollback(root, id)?.integrity, "invalid", column);
+    }
   } finally {
     closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });

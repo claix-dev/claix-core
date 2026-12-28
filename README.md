@@ -14,7 +14,7 @@ The agent talks to Claix. Claix talks to your database.
 
 1. **Retrieve** — `POST /retrieve/{agent}` runs scoped reads. Column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL, so an outer `WHERE` / `LIKE` cannot probe the raw value.
 2. **Guard** — `POST /check-sql` parses the statement with the database AST, rebuilds the rows it would touch, and allows only YAML permissions in Git. Default is Read-Only Advisory (`execute_on_allow: false`). Managed CAS Execution (`execute_on_allow: true`) rechecks in `READ COMMITTED` and pins the write to `(primary key + scoped witness)`. Allow and `needs_approval` return `state_witness` and a redacted `changes_preview`. `dry_run: true` and MCP `claix_preview_write` run that preflight with no write; a later execute can send `preview_id` or `expected_witness`.
-3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. A shared `task_id` records each executed write so `claix rollback task <task_id>` can verify or revert the chain `N → 1`. `max_age` expires the artifact. `max_capture_bytes` caps each statement. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
+3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. Managed DDL stores `scope: "schema"`, a `CatalogWitness`, and `rollback_fidelity` (`full` or `schema_only`). Schema verify/apply run on `resolveDdlTarget()` (`CLAIX_DDL_DSN` when set). A shared `task_id` records each executed write so `claix rollback task <task_id>` can verify or revert a DML, DDL, or mixed chain `N → 1`. `allow_lossy` is required to discard rows written after the DDL. `max_age` expires the artifact. `max_capture_bytes` caps each statement. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
 
 `claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
 
@@ -150,18 +150,18 @@ Measured with `npm run bench` on Windows x64, 12th Gen Intel Core i7-1255U, Node
 
 | Operation | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Net Overhead (p50 / p95) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Direct SELECT | 1000 | 1.65 | 3.57 | 4.09 | — |
-| Claix Retrieve | 1000 | 3.88 | 7.09 | 7.91 | 2.23 / 3.51 |
-| Direct UPDATE (txn) | 1000 | 3.42 | 6.66 | 8.47 | — |
-| Claix Guard allow (cold cache) | 1000 | 30.14 | 40.24 | 48.28 | 26.72 / 33.59 |
-| Claix Guard allow (warm cache) | 1000 | 16.15 | 20.49 | 24.34 | 12.73 / 13.84 |
-| Claix Guard deny (blast radius) | 1000 | 8.64 | 14.30 | 17.01 | 5.22 / 7.64 |
-| Claix Guard execute + rollback capture | 1000 | 27.98 | 33.67 | 40.64 | 24.56 / 27.02 |
-| Claix Rollback verify + apply | 1000 | 15.04 | 18.33 | 21.63 | — |
-| Claix Guard execute + concurrent UI `updated_at` | 1000 | 28.00 | 34.02 | 39.21 | 24.58 / 27.36 |
-| UI `updated_at` writer during Claix execute | 2870 | 2.00 | 3.13 | 4.41 | — |
+| Direct SELECT | 1000 | 2.63 | 4.06 | 5.00 | — |
+| Claix Retrieve | 1000 | 2.84 | 6.73 | 8.67 | 0.21 / 2.68 |
+| Direct UPDATE (txn) | 1000 | 2.45 | 4.09 | 6.04 | — |
+| Claix Guard allow (cold cache) | 1000 | 21.88 | 27.45 | 33.60 | 19.44 / 23.35 |
+| Claix Guard allow (warm cache) | 1000 | 11.55 | 15.05 | 19.17 | 9.11 / 10.96 |
+| Claix Guard deny (blast radius) | 1000 | 5.10 | 7.43 | 9.43 | 2.66 / 3.34 |
+| Claix Guard execute + rollback capture | 1000 | 19.92 | 26.96 | 32.73 | 17.47 / 22.87 |
+| Claix Rollback verify + apply | 1000 | 11.63 | 15.05 | 20.34 | — |
+| Claix Guard execute + concurrent UI `updated_at` | 1000 | 20.33 | 26.17 | 31.61 | 17.89 / 22.08 |
+| UI `updated_at` writer during Claix execute | 2266 | 1.57 | 2.69 | 3.91 | — |
 
-On that run, execute + rollback capture was 27.98 ms p50 and rollback verify + apply was 15.04 ms p50. The concurrent UI `updated_at` writer stayed at 2.00 ms p50. The default scoped witness leaves `updated_at` out, so that writer did not stall for seconds. Full table: [bench/README.md](bench/README.md).
+On that run, execute + rollback capture was 19.92 ms p50 and rollback verify + apply was 11.63 ms p50. The concurrent UI `updated_at` writer stayed at 1.57 ms p50. The default scoped witness leaves `updated_at` out, so that writer did not stall for seconds. Full table: [bench/README.md](bench/README.md).
 
 ```sh
 npm run bench
