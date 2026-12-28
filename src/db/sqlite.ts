@@ -59,7 +59,8 @@ function assertReadable(sql: string, mode: "select" | "internal") {
   const text = sql.trim().replace(/^\(+/, "").trim();
   const explainPlan = /^explain\s+query\s+plan\s+(select|with)\b/i.test(text) && !/\banalyze\b/i.test(text);
   const head = /^(select|with|pragma)\b/i.exec(text)?.[1]?.toLowerCase() ?? "";
-  if (mode === "select" && head !== "select" && head !== "with" && !explainPlan) throw withCode(new Error("write"), "SQLITE_WRITE");
+  const catalogPragma = /^pragma\s+(?:table_xinfo|index_list|index_info|index_xinfo|foreign_key_list|table_list)\b/i.test(text);
+  if (mode === "select" && head !== "select" && head !== "with" && !explainPlan && !catalogPragma) throw withCode(new Error("write"), "SQLITE_WRITE");
   if (mode === "internal" && head !== "select" && head !== "with" && head !== "pragma" && !explainPlan) throw withCode(new Error("write"), "SQLITE_WRITE");
   if (/\b(attach|detach|load_extension|vacuum|reindex)\b/i.test(text)) throw withCode(new Error("attach"), "SQLITE_WRITE");
 }

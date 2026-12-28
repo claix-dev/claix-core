@@ -32,8 +32,11 @@ export function isStructural(operation: string): operation is StructuralOperatio
   return (STRUCTURAL_OPERATIONS as readonly string[]).includes(operation);
 }
 
-/** Schema changes a managed guard may name. `rename` is an `alter` action, not its own operation. */
-export const MANAGED_DDL_OPERATIONS = ["create", "alter", "drop", "truncate"] as const;
+/**
+ * Schema changes a managed guard may name. `rename` is an `alter` action.
+ * `merge_replace` stays outside this set.
+ */
+export const MANAGED_DDL_OPERATIONS = ["create", "alter", "drop", "truncate", "rls_policy", "routine", "grant_revoke"] as const;
 export type ManagedDdlOperation = (typeof MANAGED_DDL_OPERATIONS)[number];
 
 export function isManagedDdl(operation: string): operation is ManagedDdlOperation {

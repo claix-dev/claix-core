@@ -117,7 +117,7 @@ rules:
     actions: [grant]
 `,
   });
-  assert.match(issuesOf(grant).join("\n"), /execute_on_allow_unsupported_operation/);
+  assert.equal(issuesOf(grant).join("\n"), "");
   const low = configWith({
     "guards/orders-alter.yaml": `operation: alter
 lock_timeout_ms: 99
@@ -191,8 +191,7 @@ const FORBIDDEN_SQL = [
   "ALTER SYSTEM SET work_mem = '64MB'",
   "DROP DATABASE app",
   "CREATE ROLE app_admin",
-  "GRANT SELECT ON orders TO app",
-  "CREATE INDEX CONCURRENTLY orders_status ON orders (status)",
+  "GRANT postgres TO app_user",
   "VACUUM orders",
   "ATTACH DATABASE 'other.db' AS other",
   "COPY orders FROM PROGRAM 'cat /tmp/orders.csv'",
@@ -207,6 +206,9 @@ test("ddl_forbidden_statement denies cluster, privilege and external-code statem
   }
   assert.equal(ddlForbiddenStatement("ALTER TABLE orders DROP COLUMN legacy_note"), null);
   assert.equal(ddlForbiddenStatement("DROP TABLE scratch_tmp"), null);
+  assert.equal(ddlForbiddenStatement("GRANT SELECT ON orders TO authenticated"), null);
+  assert.equal(ddlForbiddenStatement("CREATE INDEX CONCURRENTLY orders_status ON orders (status)"), null);
+  assert.equal(ddlForbiddenStatement("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ begin end $$"), null);
 });
 
 function analysis(operation: string, actions: string[], table: string) {
@@ -367,6 +369,104 @@ test("managed schema checks fence DDL and still do not execute it", async () => 
     open,
   });
   assert.equal(checkOnly.code, "allowed");
+  const concurrent = await run("CREATE INDEX CONCURRENTLY orders_status ON orders (status)", [permit("create", ["index"], ["public.orders"])]);
+  assert.equal(concurrent.code, "allowed");
+  assert.equal(concurrent.nonTransactionalDdl, true);
+  const grant = await run("GRANT SELECT ON orders TO authenticated", [permit("grant_revoke", ["grant"], ["public.orders"])]);
+  assert.equal(grant.code, "allowed");
+  const roleGrant = await run("GRANT postgres TO app_user", [permit("grant_revoke", ["grant"], ["*"])]);
+  assert.equal(roleGrant.code, "ddl_forbidden_statement");
+  const unsafe = await run("CREATE FUNCTION f() RETURNS void LANGUAGE plpythonu AS 'return'", [permit("routine", ["create_function"], ["*"])]);
+  assert.equal(unsafe.code, "ddl_forbidden_statement");
+  const advisory = await check({
+    dialect: "postgres",
+    sql: "ALTER TABLE orders DISABLE ROW LEVEL SECURITY",
+    params: [],
+    rules: [{ ...permit("alter", ["disable_rls"], ["public.orders"]), executeOnAllow: undefined }],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+    rlsBridge: true,
+  });
+  assert.equal(advisory.code, "ddl_breaks_active_security_policy");
+  const override = await check({
+    dialect: "postgres",
+    sql: "ALTER TABLE orders DROP COLUMN legacy_note, DROP COLUMN tenant_id",
+    params: [],
+    rules: [{ ...permit("alter", ["drop_column"], ["public.orders"]), allowSecurityPolicyMutation: true }],
+    unmatched: "deny",
+    sessionSchema: "public",
+    now: "2026-12-28T12:00:00.000Z",
+    recent: async () => 0,
+    open,
+    policyUses: [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: "tenant_id" }],
+    rlsPolicies: [],
+  });
+  assert.equal(override.code, "allowed");
+  assert.match(override.warnings?.join(" ") ?? "", /tenant_id/);
+  const multi = await run(
+    "ALTER TABLE orders DROP COLUMN legacy_note, DROP COLUMN tenant_id",
+    [permit("alter", ["drop_column"], ["public.orders"])],
+    [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: "tenant_id" }],
+  );
+  assert.equal(multi.code, "ddl_breaks_active_security_policy");
+  const harden = await run("ALTER TABLE orders ENABLE ROW LEVEL SECURITY", [permit("alter", ["enable_rls"], ["public.orders"])]);
+  assert.equal(harden.code, "allowed");
+  const createPolicy = await run("CREATE POLICY p ON orders USING (true)", [permit("rls_policy", ["create"], ["public.orders"])]);
+  assert.equal(createPolicy.code, "allowed");
+});
+
+test("public.orders and orders name the same table after schema normalization", () => {
+  const hit = breaksActiveSecurityPolicy({
+    sql: "ALTER TABLE orders DROP COLUMN tenant_id",
+    analysis: analysis("alter", ["drop_column"], "orders"),
+    defaultSchema: "public",
+    uses: [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: "tenant_id" }],
+    rls: [],
+    selfGuardIds: [],
+  });
+  assert.equal(hit?.code, "ddl_breaks_active_security_policy");
+  assert.equal(
+    breaksActiveSecurityPolicy({
+      sql: "ALTER TABLE orders DROP COLUMN tenant_id",
+      analysis: analysis("alter", ["drop_column"], "orders"),
+      defaultSchema: "public",
+      uses: [{ via: "retrieve", id: "orders", schema: "public", table: "orders", column: "tenant_id" }],
+      rls: [],
+      selfGuardIds: [],
+      allowMutation: true,
+    }),
+    null,
+  );
+});
+
+test("ddl_dsn in YAML, same database, and context.close", async () => {
+  const dir = configWith({
+    "database.yaml": "ddl_dsn: postgres://migrator:yaml-ddl-secret@127.0.0.1:5432/app\n",
+  });
+  const env = readEnv({ ...DB, CLAIX_CONFIG_DIR: dir }, path.dirname(dir));
+  assert.equal(env.ddlDb?.engine, "postgres");
+  if (!env.ddlDb || env.ddlDb.engine !== "postgres") throw new Error("yaml ddl");
+  assert.equal(env.ddlDb.user, "migrator");
+  assert.throws(
+    () => readEnv({ ...DB, CLAIX_DDL_DSN: "postgres://migrator:other-secret@127.0.0.1:5432/other" }),
+    (error: unknown) => {
+      assert.ok(error instanceof EnvError);
+      assert.match(error.message, /ddl_target_mismatch/);
+      assert.equal(error.message.includes("other-secret"), false);
+      return true;
+    },
+  );
+  const { createContext, createLogger } = await import("../src/context.ts");
+  const { loadConfig, defaultSchemaFor } = await import("../src/config/index.ts");
+  const { Tracer } = await import("../src/trace.ts");
+  const live = readEnv(DB);
+  const ctx = createContext(live, loadConfig(configWith({}), defaultSchemaFor(live.db)), new Tracer(dir, false, () => {}), createLogger("warn", () => {}));
+  assert.equal(typeof ctx.close, "function");
+  await ctx.close();
+  ctx.approvals.close();
 });
 
 function fakePg(opts: { ddl: boolean; database?: string }): DoctorQuery {

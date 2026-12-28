@@ -77,8 +77,22 @@ test("disabled guards may be empty, disabled rules are skipped", () => {
   assert.deepEqual(config.guards.find((guard) => guard.name === "partial")?.rules.map((rule) => rule.id), ["partial#1"]);
 });
 
-test("execute_on_allow is rejected on privilege guards", () => {
+test("execute_on_allow is rejected on merge_replace guards", () => {
   const denied = configWith({
+    "guards/orders-merge.yaml": `
+operation: merge_replace
+execute_on_allow: true
+rules:
+  - title: Upsert orders
+    applies_to: orders
+    actions: [upsert_update]
+`,
+  });
+  assert.match(issuesOf(denied).join("\n"), /execute_on_allow_unsupported_operation/);
+});
+
+test("grant_revoke guards may set execute_on_allow", () => {
+  const dir = configWith({
     "guards/orders-grant.yaml": `
 operation: grant_revoke
 execute_on_allow: true
@@ -88,7 +102,7 @@ rules:
     actions: [grant]
 `,
   });
-  assert.match(issuesOf(denied).join("\n"), /execute_on_allow_unsupported_operation/);
+  assert.equal(loadConfig(dir).guards.find((guard) => guard.name === "orders-grant")?.executeOnAllow, true);
 });
 
 test("rollback plus cascade or triggers is rejected unless rollback_scope is rows_only", () => {

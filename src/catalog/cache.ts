@@ -208,6 +208,16 @@ export function wrapCatalogSession(session: Session, target: Target): Session {
       }
     };
   }
+  if (session.catalogRead) {
+    wrapped.catalogRead = async (sql, params) => {
+      try {
+        return await session.catalogRead!(sql, params);
+      } catch (error) {
+        if (isStaleCatalogError(error)) dropSeen();
+        throw error;
+      }
+    };
+  }
   if (session.sideEffects) {
     wrapped.sideEffects = async (schema, table) => {
       if (config.ttlMs > 0) {

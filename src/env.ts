@@ -1,6 +1,7 @@
 // The only place that reads process.env. Everything else receives CoreEnv.
-import { closeSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import path from "node:path";
+import YAML from "yaml";
 import { isLocalHost, type SsrfPolicy } from "./db/net.ts";
 
 export type Engine = "postgres" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
@@ -307,8 +308,24 @@ function sqlitePathFromUrl(url: URL, cwd: string): string {
  * CLAIX_DDL_DSN uses the same URL shape as a database DSN and expands ${NAME}.
  * The raw URL is never copied into an issue.
  */
+function yamlDdlDsn(source: Source, cwd: string): string | null {
+  if (value(source, "CLAIX_DDL_DSN")) return null;
+  const dir = path.resolve(cwd, value(source, "CLAIX_CONFIG_DIR") ?? "./claix");
+  for (const name of ["database.yaml", "database.yml"]) {
+    const file = path.join(dir, name);
+    if (!existsSync(file)) continue;
+    try {
+      const parsed = YAML.parse(readFileSync(file, "utf8")) as { ddl_dsn?: unknown } | null;
+      if (parsed && typeof parsed.ddl_dsn === "string" && parsed.ddl_dsn.trim()) return parsed.ddl_dsn.trim();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function readDdlDsn(source: Source, cwd: string, primary: DbSettings | null, issues: string[], secrets: string[]): DbSettings | null {
-  const raw = value(source, "CLAIX_DDL_DSN");
+  const raw = value(source, "CLAIX_DDL_DSN") ?? yamlDdlDsn(source, cwd);
   if (raw === null) return null;
   if (!primary) {
     issues.push("CLAIX_DDL_DSN is set but no primary database is configured.");
@@ -316,8 +333,13 @@ function readDdlDsn(source: Source, cwd: string, primary: DbSettings | null, iss
   }
   const expanded = expandEnvRefs(raw, source, issues);
   if (!expanded) return null;
-  if (primary.engine === "sqlite" && !/^[a-z][a-z0-9+.-]*:/i.test(expanded)) {
-    return { engine: "sqlite", path: path.resolve(cwd, expanded), database: primary.database, schema: primary.schema };
+  if (primary.engine === "sqlite" && !/^[a-z][a-z0-9+.-]*:\/\//i.test(expanded)) {
+    const file = path.resolve(cwd, expanded);
+    if (path.resolve(file) !== path.resolve(primary.path)) {
+      issues.push("ddl_target_mismatch: CLAIX_DDL_DSN and the primary DSN point at different databases.");
+      return null;
+    }
+    return { engine: "sqlite", path: file, database: primary.database, schema: primary.schema };
   }
   let url: URL;
   try {
@@ -339,6 +361,10 @@ function readDdlDsn(source: Source, cwd: string, primary: DbSettings | null, iss
     const file = sqlitePathFromUrl(url, cwd);
     if (!file) {
       issues.push("CLAIX_DDL_DSN is not a valid database URL.");
+      return null;
+    }
+    if (primary.engine === "sqlite" && path.resolve(file) !== path.resolve(primary.path)) {
+      issues.push("ddl_target_mismatch: CLAIX_DDL_DSN and the primary DSN point at different databases.");
       return null;
     }
     return { engine: "sqlite", path: file, database: primary.database, schema: primary.schema };
@@ -373,6 +399,10 @@ function readDdlDsn(source: Source, cwd: string, primary: DbSettings | null, iss
   }
   if (ssl === "disable" && !isLocalHost(host)) {
     issues.push("CLAIX_DDL_DSN sslmode=disable is only allowed for localhost and single-label hosts.");
+    return null;
+  }
+  if (database !== primary.database) {
+    issues.push("ddl_target_mismatch: CLAIX_DDL_DSN and the primary DSN point at different databases.");
     return null;
   }
   return { engine, host, port, database, user, password, ssl, ca: primary.ca, schema: primary.schema };

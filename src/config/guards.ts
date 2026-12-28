@@ -30,6 +30,8 @@ export type GuardConfig = {
   allowLossyRollback: boolean;
   /** Schema guards: lock wait in milliseconds. Stored now; the engine applies it later. */
   lockTimeoutMs: number;
+  /** When true, a schema change may weaken an active Retrieve, Guard or RLS policy. Default false. */
+  allowSecurityPolicyMutation: boolean;
   planGuard?: PlanGuardConfig;
   rollbackMaxAgeMs: number | null;
   rollbackInvariants: RollbackInvariant[];
@@ -106,6 +108,8 @@ const guardSchema = z.object({
   allow_lossy_rollback: z.boolean().optional(),
   /** Lock wait for a managed schema change, in milliseconds. Default 3000. Range 100–60000. */
   lock_timeout_ms: z.number().int().min(100).max(60_000).optional(),
+  /** Allow a schema change that weakens an active security policy. Default false. */
+  allow_security_policy_mutation: z.boolean().optional(),
   /** Run the approved statement after allow. Default false. DML and schema DDL. */
   execute_on_allow: z.boolean().optional(),
   state_witness: z.enum(["scoped", "full_row"]).optional(),
@@ -292,19 +296,25 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
     if (executeOnAllow && !isDml(parsed.data.operation) && !isManagedDdl(parsed.data.operation)) {
       issues.push({
         file: doc.file,
-        message: "execute_on_allow: true is only valid on insert, update, delete, create, alter, drop, or truncate guards (execute_on_allow_unsupported_operation).",
+        message: "execute_on_allow: true is only valid on insert, update, delete, create, alter, drop, truncate, rls_policy, routine, or grant_revoke guards (execute_on_allow_unsupported_operation).",
       });
       continue;
     }
     const schemaGuard = isManagedDdl(parsed.data.operation);
     if (!schemaGuard && parsed.data.allow_lossy_rollback !== undefined) {
-      issues.push({ file: doc.file, message: "allow_lossy_rollback is only valid on create, alter, drop, or truncate guards." });
+      issues.push({ file: doc.file, message: "allow_lossy_rollback is only valid on managed schema guards." });
       continue;
     }
     if (!schemaGuard && parsed.data.lock_timeout_ms !== undefined) {
-      issues.push({ file: doc.file, message: "lock_timeout_ms is only valid on create, alter, drop, or truncate guards." });
+      issues.push({ file: doc.file, message: "lock_timeout_ms is only valid on managed schema guards." });
       continue;
     }
+    const policyMutationOps = new Set(["alter", "drop", "rls_policy", "grant_revoke"]);
+    if (parsed.data.allow_security_policy_mutation !== undefined && !policyMutationOps.has(parsed.data.operation)) {
+      issues.push({ file: doc.file, message: "allow_security_policy_mutation is only valid on alter, drop, rls_policy, or grant_revoke guards." });
+      continue;
+    }
+    const allowSecurityPolicyMutation = policyMutationOps.has(parsed.data.operation) && parsed.data.allow_security_policy_mutation === true;
     if (
       parsed.data.allow_lossy !== undefined
       && parsed.data.allow_lossy_rollback !== undefined
@@ -380,6 +390,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
         rollbackScope: rollbackEnabled ? rollbackScope : undefined,
         allowLossy: rollbackEnabled && (parsed.data.allow_lossy === true || allowLossyRollback) ? true : undefined,
         executeOnAllow: executeOnAllow || undefined,
+        allowSecurityPolicyMutation: allowSecurityPolicyMutation || undefined,
         stateWitness: parsed.data.state_witness ?? "scoped",
         planGuard,
         rollbackMaxAgeMs: rollbackEnabled ? rollbackMaxAgeMs : undefined,
@@ -407,6 +418,7 @@ export function loadGuards(documents: ConfigDocument[], issues: ConfigIssue[], d
       executeOnAllow,
       allowLossyRollback,
       lockTimeoutMs,
+      allowSecurityPolicyMutation,
       planGuard,
       rollbackMaxAgeMs,
       rollbackInvariants,

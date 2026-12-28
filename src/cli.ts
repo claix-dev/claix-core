@@ -1032,6 +1032,8 @@ async function main(argv: string[]) {
     return await demoCommand(argv.slice(1));
   }
   loadDotEnv(cwd);
+  const ddlFlag = argv.indexOf("--ddl-dsn");
+  if (ddlFlag >= 0 && argv[ddlFlag + 1]) process.env.CLAIX_DDL_DSN = argv[ddlFlag + 1];
   if (command === "serve") return start();
   if (command === "mcp") {
     if (argv[1] === "help" || argv[1] === "--help" || argv[1] === "-h") return void process.stdout.write(HELP + "\n");

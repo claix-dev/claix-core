@@ -24,7 +24,8 @@ import { inspectPlanGuard } from "./plan/inspect.ts";
 import { mergePlanGuards, planGuardActive } from "./plan/types.ts";
 import { buildChangesPreview, mergePreview } from "./preview.ts";
 import { readProjectedRows, scopedWitnessColumns, whereColumnsOf, witnessFromRows, witnessModeOf } from "./witness.ts";
-import { evaluateManagedDdl, managedDdlNeedsRlsCatalog, rlsPoliciesFromRows, type PolicyUse, type RlsPolicyRef } from "./ddl-policy.ts";
+import { ddlForbiddenStatement, evaluateManagedDdl, managedDdlNeedsRlsCatalog, nonTransactionalDdl, rlsPoliciesFromRows, securityPolicyImpact, type PolicyUse, type RlsPolicyRef } from "./ddl-policy.ts";
+import { attachCatalogWitness } from "./ddl/preflight.ts";
 
 type Structural = Extract<Analysis, { kind: "structural" }>;
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -43,6 +44,8 @@ export type StoredRule = {
   allowLossy?: boolean;
   /** When true, an allow verdict may execute the approved DML. */
   executeOnAllow?: boolean;
+  /** Guard opted in to a schema change that weakens an active security policy. */
+  allowSecurityPolicyMutation?: boolean;
   planGuard?: import("./plan/types.ts").PlanGuardConfig;
   rollbackMaxAgeMs?: number | null;
   rollbackInvariants?: import("./rollback/invariants.ts").RollbackInvariant[];
@@ -85,6 +88,10 @@ export type Decision = {
   /** sha256:... of the scoped (or full_row) state witness. */
   stateWitness?: string | null;
   witness?: import("./witness.ts").StateWitness | null;
+  /** True when stateWitness is a CatalogWitness, so a mismatch is schema_state_drift. */
+  catalogWitness?: boolean;
+  nonTransactionalDdl?: boolean;
+  warnings?: string[];
 };
 
 export type CheckInput = {
@@ -137,6 +144,16 @@ export type CheckInput = {
    * An array, including empty, skips that read.
    */
   rlsPolicies?: RlsPolicyRef[];
+  /** When set, RLS weakening is denied even if the guard is check-only. */
+  rlsBridge?: boolean;
+  /** READ ONLY catalog session on the DDL target. Absent in unit checks that do not open a database. */
+  catalog?: {
+    engine: "postgres" | "mysql" | "mariadb" | "sqlserver" | "sqlite";
+    principalId: string | null;
+    primaryDatabase: string;
+    database?: string;
+    open: <T>(work: (query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>) => Promise<T>) => Promise<T>;
+  };
 };
 
 const NO_GUARDS_DENY = "No guard is configured. Guard denies the statement: only what a permission allows can pass.";
@@ -746,23 +763,30 @@ async function fenceManagedDdl(
   regular: Decision,
   matching: StoredRule[],
 ): Promise<Decision | null> {
-  if (!matching.some((rule) => rule.executeOnAllow)) return null;
   if (!regular.allowed && !regular.needsApproval) return null;
+  const managed = matching.some((rule) => rule.executeOnAllow);
+  const advisoryRls = input.rlsBridge === true;
   const deny = (code: string, reason: string): Decision => decision(false, code, reason, {
     operation: analysis.operation,
     table: regular.table,
     violations: [statementViolation(code, reason)],
   });
+  const forbidden = ddlForbiddenStatement(input.sql);
+  if (forbidden) return deny(forbidden.code, forbidden.reason);
+  if (!managed && !advisoryRls) return null;
   let rls = input.rlsPolicies;
   if (rls === undefined && input.dialect === "postgres" && managedDdlNeedsRlsCatalog(input.sql, analysis)) {
     try {
-      rls = await input.open(async (session) => {
+      const read = input.catalog?.open ?? (async (work) => input.open(async (session) => {
         if (!session.planRead) throw new Error("pg_policies");
+        return work((sql, params = []) => session.planRead!(sql, params));
+      }));
+      rls = await read(async (query) => {
         if (analysis.targets.length === 0) throw new Error("pg_policies");
         const rows: Record<string, unknown>[] = [];
         for (const target of analysis.targets) {
           const schema = target.schema ?? input.sessionSchema;
-          rows.push(...await session.planRead(PG_POLICIES_SQL, [schema, target.name]));
+          rows.push(...await query(PG_POLICIES_SQL, [schema, target.name]));
         }
         return rlsPoliciesFromRows(rows);
       });
@@ -770,15 +794,32 @@ async function fenceManagedDdl(
       return deny("ddl_policy_unverified", "Guard could not read pg_policies, so this schema change is denied.");
     }
   }
-  const hit = evaluateManagedDdl({
+  const allowMutation = matching.some((rule) => rule.allowSecurityPolicyMutation);
+  const impact = securityPolicyImpact({
     sql: input.sql,
     analysis,
     defaultSchema: input.sessionSchema,
     uses: input.policyUses ?? [],
     rls: rls ?? [],
-    selfGuardIds: matching.filter((rule) => rule.executeOnAllow).map((rule) => rule.guardId),
+    selfGuardIds: matching.map((rule) => rule.guardId),
   });
-  return hit ? deny(hit.code, hit.reason) : null;
+  if (impact && !allowMutation) return deny(impact.code, impact.reason);
+  if (impact && allowMutation) {
+    regular.warnings = [...(regular.warnings ?? []), impact.reason];
+  }
+  if (managed) {
+    const hit = evaluateManagedDdl({
+      sql: input.sql,
+      analysis,
+      defaultSchema: input.sessionSchema,
+      uses: input.policyUses ?? [],
+      rls: rls ?? [],
+      selfGuardIds: matching.filter((rule) => rule.executeOnAllow).map((rule) => rule.guardId),
+      allowMutation,
+    });
+    if (hit) return deny(hit.code, hit.reason);
+  }
+  return null;
 }
 
 export async function check(input: CheckInput): Promise<Decision> {
@@ -847,7 +888,11 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     );
     const fenced = await fenceManagedDdl(input, analysis, regular, matching);
     if (fenced) return fenced;
-    return await attachRollback(input, regular, matching, analysis);
+    const witnessed = await attachCatalogWitness(input, analysis, regular);
+    if (witnessed && !witnessed.allowed && !witnessed.needsApproval) return witnessed;
+    const decided = witnessed ?? regular;
+    if (nonTransactionalDdl(input.sql)) decided.nonTransactionalDdl = true;
+    return await attachRollback(input, decided, matching, analysis);
   }
 
   const { operation, target } = analysis;

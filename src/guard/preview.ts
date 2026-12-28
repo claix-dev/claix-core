@@ -26,7 +26,7 @@ export const DEFAULT_PREVIEW: PreviewConfig = {
   masks: {},
 };
 
-export type ChangesPreview = {
+export type DmlChangesPreview = {
   operation: "insert" | "update" | "delete";
   table: string;
   total_rows: number;
@@ -34,6 +34,19 @@ export type ChangesPreview = {
   redacted_columns: string[];
   rows: PreviewRow[];
 };
+
+export type StructuralChangesPreview = {
+  kind: "schema";
+  operation: string;
+  object_kind: string;
+  name: string;
+  sub_operations: string[];
+  inbound_fks: string[];
+  affected_policies?: string[];
+  non_transactional?: boolean;
+};
+
+export type ChangesPreview = DmlChangesPreview | StructuralChangesPreview;
 
 export type PreviewRow =
   | { pk: unknown; changed_columns: string[]; before: Record<string, unknown>; after: Record<string, unknown> }
@@ -352,7 +365,7 @@ export async function buildChangesPreview(input: {
 }
 
 export function previewTraceMeta(preview: ChangesPreview | null | undefined): { preview_rows?: number; preview_columns?: string[] } {
-  if (!preview) return {};
+  if (!preview || !("rows" in preview)) return {};
   const columns = new Set<string>();
   for (const row of preview.rows) {
     if ("changed_columns" in row) row.changed_columns.forEach((name) => columns.add(name));

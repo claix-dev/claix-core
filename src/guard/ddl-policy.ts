@@ -46,10 +46,10 @@ const FORBIDDEN: { re: RegExp; reason: string }[] = [
   { re: /(?:^|;)\s*cluster\b/i, reason: "CLUSTER rewrites a table outside a normal schema change." },
   { re: /\bcluster\s+on\b/i, reason: "CLUSTER rewrites a table outside a normal schema change." },
   { re: /(?:^|;)\s*reindex\b/i, reason: "REINDEX is maintenance and can run outside a transaction." },
-  { re: /\bconcurrently\b/i, reason: "CONCURRENTLY index changes cannot run inside a transaction." },
+  { re: /\bset\s+persist\b/i, reason: "SET PERSIST changes server configuration." },
+  { re: /\bshutdown\b/i, reason: "SHUTDOWN stops the server." },
   { re: /\b(?:create|alter|drop)\s+(?:role|user|login)\b/i, reason: "Role, user and login statements change privileges." },
-  { re: /\bgrant\s+(?:select|insert|update|delete|all|usage|execute|create|connect|temporary|temp|truncate|references|trigger|maintain|\S+\s+to)\b/i, reason: "GRANT changes privileges." },
-  { re: /\brevoke\b/i, reason: "REVOKE changes privileges." },
+  { re: /\bwith\s+(?:grant|admin)\s+option\b/i, reason: "WITH GRANT OPTION and WITH ADMIN OPTION escalate privileges." },
   { re: /\balter\s+default\s+privileges\b/i, reason: "ALTER DEFAULT PRIVILEGES changes privileges." },
   { re: /\bowner\s+to\b/i, reason: "OWNER TO changes object ownership." },
   { re: /\bsecurity\s+label\b/i, reason: "SECURITY LABEL changes security labels." },
@@ -59,9 +59,12 @@ const FORBIDDEN: { re: RegExp; reason: string }[] = [
   { re: /\b(?:create|alter|drop)\s+server\b/i, reason: "CREATE SERVER opens a foreign server." },
   { re: /\buser\s+mapping\b/i, reason: "USER MAPPING stores credentials for a foreign server." },
   { re: /\bcopy\b[\s\S]{0,800}\b(?:from|to)\s+program\b/i, reason: "COPY ... PROGRAM runs an external program." },
-  { re: /\blanguage\s+['"]?(?:c|internal|plpython\w*|plperl\w*|pltcl\w*|plsh)\b/i, reason: "This routine language can run code outside SQL." },
   { re: /\bexternal\s+name\b/i, reason: "EXTERNAL NAME loads a binary routine." },
+  { re: /\bcreate\s+assembly\b/i, reason: "CREATE ASSEMBLY loads a CLR binary." },
   { re: /\bsoname\b/i, reason: "SONAME loads a shared library." },
+  { re: /\binto\s+(?:outfile|dumpfile)\b/i, reason: "INTO OUTFILE and INTO DUMPFILE write files on the server." },
+  { re: /\bload\s+data\s+local\b/i, reason: "LOAD DATA LOCAL reads a client file." },
+  { re: /\bxp_cmdshell\b/i, reason: "xp_cmdshell runs an operating-system command." },
 ];
 
 const SQL_WORDS = new Set(
@@ -79,10 +82,37 @@ export function scrubDdl(sql: string): string {
     .trim();
 }
 
+/** CREATE/DROP INDEX CONCURRENTLY cannot run inside BEGIN. Later steps execute it in autocommit. */
+export function nonTransactionalDdl(sql: string): boolean {
+  const text = scrubDdl(sql);
+  return /\b(?:create\s+(?:unique\s+)?index|drop\s+index)\s+concurrently\b/i.test(text)
+    || (/\bconcurrently\b/i.test(text) && /\b(?:create|drop)\s+(?:unique\s+)?index\b/i.test(text));
+}
+
+function unsafeLanguage(text: string): string | null {
+  const match = /\blanguage\s+['"]?([a-z_][a-z0-9_]*)/i.exec(text);
+  if (!match) return null;
+  const language = match[1].toLowerCase();
+  if (language === "sql" || language === "plpgsql") return null;
+  return language;
+}
+
+function roleMembershipGrant(text: string): boolean {
+  if (!/^\s*(?:grant|revoke)\b/i.test(text)) return false;
+  if (/\bon\b/i.test(text)) return false;
+  return /^\s*grant\b[\s\S]+\bto\b/i.test(text) || /^\s*revoke\b[\s\S]+\bfrom\b/i.test(text);
+}
+
 export function ddlForbiddenStatement(sql: string): DdlFenceHit | null {
   const text = scrubDdl(sql);
   for (const item of FORBIDDEN) {
     if (item.re.test(text)) return { code: DDL_FORBIDDEN, reason: item.reason };
+  }
+  const language = unsafeLanguage(text);
+  if (language) return { code: DDL_FORBIDDEN, reason: `LANGUAGE ${language} can run code outside SQL.` };
+  if (roleMembershipGrant(text)) return { code: DDL_FORBIDDEN, reason: "GRANT or REVOKE of role membership escalates privileges." };
+  if (/^\s*(?:create|alter)\s+(?:role|user|login)\b/i.test(text) && /\b(?:superuser|bypassrls|createdb|createrole|replication)\b/i.test(text)) {
+    return { code: DDL_FORBIDDEN, reason: "This statement grants a server privilege attribute." };
   }
   return null;
 }
@@ -140,6 +170,8 @@ function schemaTouches(sql: string, analysis: { operation: string; actions: stri
   if (dropPolicy) touches.push({ kind: "drop_policy", ...parseQualified(dropPolicy[1]) });
   const alterPolicy = new RegExp(String.raw`\balter\s+policy\s+${ID}\s+on\s+(${QNAME})`, "i").exec(text);
   if (alterPolicy) touches.push({ kind: "drop_policy", ...parseQualified(alterPolicy[1]) });
+  const revoked = new RegExp(String.raw`\brevoke\b[\s\S]*\bon\s+(?:table\s+|function\s+|procedure\s+|sequence\s+|schema\s+)?(${QNAME})`, "i").exec(text);
+  if (revoked) touches.push({ kind: "drop_object", ...parseQualified(revoked[1]) });
 
   const alter = new RegExp(String.raw`\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(${QNAME})\s+([\s\S]*)$`, "i").exec(text);
   if (alter) {
@@ -198,7 +230,10 @@ function qualify(schema: string | null, table: string, defaultSchema: string): {
 
 function sameTable(use: PolicyUse, schema: string, table: string): boolean {
   if (use.table === "*") return true;
-  return use.table.toLowerCase() === table && use.schema.toLowerCase() === schema;
+  const useTable = use.table.toLowerCase();
+  const useSchema = use.schema.toLowerCase();
+  if (useTable !== table) return false;
+  return useSchema === schema || useSchema === "" || schema === "";
 }
 
 function labelOf(schema: string, table: string): string {
@@ -206,6 +241,21 @@ function labelOf(schema: string, table: string): string {
 }
 
 export function breaksActiveSecurityPolicy(input: {
+  sql: string;
+  analysis: { operation: string; actions: string[]; targets: { schema: string | null; name: string }[] };
+  defaultSchema: string;
+  uses: PolicyUse[];
+  rls: RlsPolicyRef[];
+  selfGuardIds: string[];
+  allowMutation?: boolean;
+}): DdlFenceHit | null {
+  const impact = securityPolicyImpact(input);
+  if (input.allowMutation) return null;
+  return impact;
+}
+
+/** Reasons a schema change would weaken an active policy. Empty when the statement only hardens. */
+export function securityPolicyImpact(input: {
   sql: string;
   analysis: { operation: string; actions: string[]; targets: { schema: string | null; name: string }[] };
   defaultSchema: string;
@@ -221,7 +271,7 @@ export function breaksActiveSecurityPolicy(input: {
       return { code: DDL_BREAKS_POLICY, reason: `Disabling row level security on ${tableLabel} breaks an active security control.` };
     }
     const retrieve = input.uses.find((use) => use.via === "retrieve" && sameTable(use, named.schema, named.table));
-    const policies = input.rls.filter((policy) => policy.table.toLowerCase() === named.table && policy.schema.toLowerCase() === named.schema);
+    const policies = input.rls.filter((policy) => policy.table.toLowerCase() === named.table && (policy.schema.toLowerCase() === named.schema || policy.schema === "" || named.schema === ""));
     if (touch.kind === "drop_policy") {
       if (retrieve) {
         return { code: DDL_BREAKS_POLICY, reason: `Route ${retrieve.id} reads ${tableLabel}, so this policy change is denied.` };
@@ -270,6 +320,7 @@ export function evaluateManagedDdl(input: {
   uses: PolicyUse[];
   rls: RlsPolicyRef[];
   selfGuardIds: string[];
+  allowMutation?: boolean;
 }): DdlFenceHit | null {
   return ddlForbiddenStatement(input.sql) ?? breaksActiveSecurityPolicy(input);
 }

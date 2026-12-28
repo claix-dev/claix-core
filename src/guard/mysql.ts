@@ -980,7 +980,7 @@ function classifyMysql(toks: Tok[], mode: SqlMode): Analysis | null {
   if (first === "GRANT" || first === "REVOKE") {
     const actions = [first === "GRANT" ? "grant" : "revoke"];
     if (hasWord(toks, "ALL")) actions.push("grant_all");
-    if (first === "GRANT" && toks.some((tok) => tok.t === "word" && ["PUBLIC", "ANON", "AUTHENTICATED"].includes(tok.up))) actions.push("grant_public");
+    if (first === "GRANT" && toks.some((tok) => tok.t === "word" && tok.up === "PUBLIC")) actions.push("grant_public");
     let target: TableName | null = null;
     for (let i = 0; i < toks.length; i += 1) {
       if (wordAt(toks, i) !== "ON") continue;

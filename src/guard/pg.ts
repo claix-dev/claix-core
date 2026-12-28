@@ -403,7 +403,7 @@ function grantActions(body: Node): string[] {
     const role = inner(item, "RoleSpec");
     const kind = String(role?.roletype ?? "");
     const name = String(role?.rolename ?? "").toLowerCase();
-    return kind === "ROLESPEC_PUBLIC" || name === "public" || name === "anon" || name === "authenticated";
+    return kind === "ROLESPEC_PUBLIC" || name === "public";
   })) actions.push("grant_public");
   return actions;
 }

@@ -32,6 +32,8 @@ export type Session = {
   sideEffects?(schema: string, table: string): Promise<SideEffects>;
   /** EXPLAIN of a SELECT, or a catalog SELECT that returns several rows. Never ANALYZE. */
   planRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
+  /** Internal catalog SELECT, PRAGMA or SHOW. Never user SQL. */
+  catalogRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
 };
 
 function pgCatalogSql(): string {
@@ -104,6 +106,10 @@ export function pgSession(query: (sql: string, params: unknown[]) => Promise<Rec
     rollbackRead: (sql, params) => query(sql, params.map((value, i) => pgParam(value, i))),
     planRead: (sql, params) => {
       assertPlanRead(sql);
+      return query(sql, params.map((value, i) => pgParam(value, i)));
+    },
+    catalogRead: (sql, params) => {
+      assertCatalogRead(sql);
       return query(sql, params.map((value, i) => pgParam(value, i)));
     },
     async sideEffects(schema, table) {
@@ -279,6 +285,10 @@ export function mysqlSession(db: Pick<MysqlConnection, "query">, database: strin
       assertPlanRead(sql);
       return (await db.query(sql, params))[0];
     },
+    async catalogRead(sql, params) {
+      assertCatalogRead(sql);
+      return (await db.query(sql, params))[0];
+    },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
         `select k.table_schema as s, k.table_name as t, k.constraint_name as cname,
@@ -341,6 +351,18 @@ function assertPlanRead(sql: string) {
     return;
   }
   assertSelect(sql);
+}
+
+/** Catalog adapter statements only. User SQL never reaches this gate. */
+export function assertCatalogRead(sql: string) {
+  const head = sql.trim().replace(/^\(+/, "").trim();
+  if (/^(select|with)\b/i.test(head)) {
+    assertSelect(sql);
+    return;
+  }
+  if (/^pragma\s+(?:table_xinfo|index_list|index_info|index_xinfo|foreign_key_list|table_list)\b/i.test(head) && !head.includes(";")) return;
+  if (/^show\s+(?:create\s+)?(?:table|view|function|procedure|trigger|grants)\b/i.test(head) && !head.includes(";")) return;
+  throw new DbError("not_select", "Catalog inspection only runs an internal SELECT, PRAGMA or SHOW.");
 }
 
 function assertSelect(sql: string) {
@@ -497,6 +519,10 @@ export function sqlServerSession(db: Pick<SqlServerConnection, "query">): Sessio
       assertPlanRead(sql);
       return (await db.query(sqlServerBound(sql, params, "qmark")))[0];
     },
+    async catalogRead(sql, params) {
+      assertCatalogRead(sql);
+      return (await db.query(sqlServerBound(sql, params, "qmark")))[0];
+    },
     async sideEffects(schema, table) {
       const [fks] = await db.query(
         `SELECT sch.name AS s, tab.name AS t, fk.name AS cname, refcol.name AS refcol,
@@ -610,6 +636,11 @@ export function sqliteSession(db: SqliteReader, schema: string): Session {
     },
     async planRead(sql, params) {
       assertPlanRead(sql);
+      const bound = sqliteBound(sql, params, "qmark");
+      return (await db.query(bound.sql, bound.params, "select"))[0];
+    },
+    async catalogRead(sql, params) {
+      assertCatalogRead(sql);
       const bound = sqliteBound(sql, params, "qmark");
       return (await db.query(bound.sql, bound.params, "select"))[0];
     },

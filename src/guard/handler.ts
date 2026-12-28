@@ -157,6 +157,8 @@ export type CheckResponse = {
   dry_run?: boolean;
   changes_preview?: import("./preview.ts").ChangesPreview;
   state_witness?: string | null;
+  non_transactional_ddl?: boolean;
+  warnings?: string[];
   preview_id?: string | null;
   witness_drift?: { pk: string; column: string }[];
 };
@@ -336,6 +338,17 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
         target?.settings.schema
           ?? (dialect === "sqlserver" ? "dbo" : dialect === "sqlite" ? "main" : dialect === "mysql" ? "" : "public"),
       ),
+      rlsBridge: Boolean(ctx.config.rlsBridge),
+      catalog: ctx.ddlTarget ? {
+        engine: ctx.ddlTarget.settings.engine,
+        principalId: identity.principalId,
+        primaryDatabase: target?.settings.engine === "sqlite" ? "main" : target?.settings.database ?? "",
+        database: ctx.ddlTarget.settings.engine === "sqlite" ? "main" : ctx.ddlTarget.settings.database,
+        open: (work) => withGuardSession(ctx.ddlTarget!, async (session) => {
+          if (!session.catalogRead) throw new Error("catalog");
+          return work((sql, params = []) => session.catalogRead!(sql, params));
+        }),
+      } : undefined,
     });
   } catch (error) {
     // Raw database text can carry data from any table the statement reads
@@ -371,8 +384,12 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
       if (rowCount !== snapshot.rowCount || pksHash !== snapshot.pksHash) {
         result = denyRollback(result, "approval_state_drift", "The rows this write would touch changed since the approval was requested.");
       } else if ((snapshot.stateWitness ?? null) && (result.stateWitness ?? null) !== snapshot.stateWitness) {
-        const detail = snapshot.witness && result.witness ? formatWitnessDrift(diffWitness(snapshot.witness, result.witness)) : "the scoped state witness no longer matches";
-        result = denyRollback(result, "approval_state_drift", `The rows this write would touch changed since the approval was requested (${detail}).`);
+        if (result.catalogWitness) {
+          result = denyRollback(result, "schema_state_drift", "The catalog changed since the approval was requested.");
+        } else {
+          const detail = snapshot.witness && result.witness ? formatWitnessDrift(diffWitness(snapshot.witness, result.witness)) : "the scoped state witness no longer matches";
+          result = denyRollback(result, "approval_state_drift", `The rows this write would touch changed since the approval was requested (${detail}).`);
+        }
       } else if (result.needsApproval && ruleIds.join("\n") !== snapshot.ruleIds.join("\n")) {
         result = denyRollback(result, "approval_state_drift", "A different rule asks for approval now than when the approval was requested.");
       } else if (pksHash === null && rowCount > 0 && result.operation !== "insert") {
@@ -466,9 +483,13 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
     }
   }
   if (expectedWitness && (result.allowed || result.needsApproval) && (result.stateWitness ?? null) !== expectedWitness) {
-    const preview = request.previewId ? lookupPreview(request.previewId) : null;
-    const detail = preview && result.witness ? formatWitnessDrift(diffWitness(preview.witness, result.witness)) : "the scoped state witness no longer matches";
-    result = denyRollback(result, "preview_state_drift", `The previewed rows changed before this call (${detail}).`);
+    if (result.catalogWitness) {
+      result = denyRollback(result, "schema_state_drift", "The catalog changed since the witness was issued.");
+    } else {
+      const preview = request.previewId ? lookupPreview(request.previewId) : null;
+      const detail = preview && result.witness ? formatWitnessDrift(diffWitness(preview.witness, result.witness)) : "the scoped state witness no longer matches";
+      result = denyRollback(result, "preview_state_drift", `The previewed rows changed before this call (${detail}).`);
+    }
   }
   const willExecute = !dryRun && result.allowed && !!target && executeOnAllowFor(rules, dialect, result.operation, result.table);
   let rollbackMeta: CheckResponse["rollback"];
@@ -806,6 +827,8 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
     ...(dryRun ? { dry_run: true } : {}),
     ...(result.changesPreview ? { changes_preview: result.changesPreview } : {}),
     ...(result.stateWitness ? { state_witness: result.stateWitness } : {}),
+    ...(result.nonTransactionalDdl ? { non_transactional_ddl: true } : {}),
+    ...(result.warnings?.length ? { warnings: result.warnings } : {}),
     ...(dryRun && result.witness && result.stateWitness ? { preview_id: rememberPreview(statementHash, result.witness) } : {}),
   };
   } finally {

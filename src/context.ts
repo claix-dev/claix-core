@@ -1,7 +1,7 @@
 // Everything a handler needs, passed explicitly. No handler reads process.env or a global.
 import path from "node:path";
 import type { CoreConfig } from "./config/index.ts";
-import { resolveDdlTarget, type Target } from "./db/target.ts";
+import { closeAllTargets, resolveDdlTarget, type Target } from "./db/target.ts";
 import type { CoreEnv, LogLevel } from "./env.ts";
 import { configureCatalogCache } from "./catalog/cache.ts";
 import { configureOtlp } from "./telemetry/otlp.ts";
@@ -24,6 +24,8 @@ export type CoreContext = {
   /** DDL connection: CLAIX_DDL_DSN when set, otherwise the primary target. Not opened at startup. */
   ddlTarget: Target | null;
   approvals: ApprovalStore;
+  /** Closes the primary pool and the lazy DDL pool if either was opened. */
+  close: () => Promise<void>;
 };
 
 const ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30 };
@@ -41,5 +43,14 @@ export function createContext(env: CoreEnv, config: CoreConfig, tracer: Tracer, 
   configureOtlp(config.telemetry);
   const approvals = new ApprovalStore(path.join(env.dataDir, "approvals.sqlite"));
   if (!approvals.persistent) log.warn("approvals.not_persistent", { detail: "CLAIX_DATA_DIR is not writable: pending approvals live in memory and are lost on restart." });
-  return { env, config, tracer, log, target: env.db ? { settings: env.db, policy: env.ssrf } : null, ddlTarget: resolveDdlTarget(env), approvals };
+  return {
+    env,
+    config,
+    tracer,
+    log,
+    target: env.db ? { settings: env.db, policy: env.ssrf } : null,
+    ddlTarget: resolveDdlTarget(env),
+    approvals,
+    close: () => closeAllTargets(),
+  };
 }
