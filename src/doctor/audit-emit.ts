@@ -60,6 +60,7 @@ export function emitAuditSql(report: AuditReport): string {
     `-- Dialect: ${dialect}`,
     "",
   ];
+  const schemas = [...new Set(businessTables(report).map((table) => table.schema ?? schema).filter(Boolean))];
   if (dialect === "postgres") {
     lines.push(
       "DO $$ BEGIN",
@@ -68,7 +69,11 @@ export function emitAuditSql(report: AuditReport): string {
       "  END IF;",
       "END $$;",
       "REVOKE ALL ON SCHEMA public FROM claix_agent;",
-      `GRANT USAGE ON SCHEMA ${auditQuote(dialect, schema === "main" ? "public" : schema)} TO claix_agent;`,
+    );
+    for (const name of schemas.length ? schemas : [schema === "main" ? "public" : schema]) {
+      lines.push(`GRANT USAGE ON SCHEMA ${auditQuote(dialect, name === "main" ? "public" : name)} TO claix_agent;`);
+    }
+    lines.push(
       "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
       "",
     );
@@ -84,6 +89,11 @@ export function emitAuditSql(report: AuditReport): string {
       "  CREATE USER [claix_agent] WITHOUT LOGIN;",
       "",
     );
+    for (const name of schemas) {
+      if (name.toLowerCase() === "dbo") continue;
+      lines.push(`GRANT SELECT ON SCHEMA::${auditQuote(dialect, name)} TO [claix_agent];`);
+    }
+    if (schemas.some((name) => name.toLowerCase() !== "dbo")) lines.push("");
   } else {
     lines.push("-- SQLite has no roles. Restrict the process to a read-only file or a dedicated copy.", "");
   }

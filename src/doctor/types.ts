@@ -59,6 +59,8 @@ export type DoctorInput = {
   sqliteFileCheck?: SqliteFileCheck;
   /** `ok` also requires zero warnings. */
   strict?: boolean;
+  /** When set, doctor checks the connection role cannot bypass RLS. */
+  rlsBridge?: { localRole: string | null } | null;
 };
 
 export type DoctorSeverity = "error" | "warn" | "info";

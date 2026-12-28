@@ -2,7 +2,8 @@ import { buildPgRows, parsePg, type PgPlan } from "../pg.ts";
 import type { Session } from "../session.ts";
 import type { Analysis, LiveTable } from "../types.ts";
 import { ident, withPgRollbackFormat } from "./emit-sql.ts";
-import { pgTableSignature, plainPgTable, safePgTable } from "./pg-catalog.ts";
+import { pgPlainTable, pgSafeTable, pgTableSignature } from "./pg-catalog.ts";
+import { currentRequestScope } from "../../request-scope.ts";
 import { addCaptureBytes, captureByteLimit, type Cell, failRollback, payloadTooLarge, type RollbackCapture } from "./types.ts";
 
 type Dml = Extract<Analysis, { kind: "dml" }>;
@@ -81,9 +82,10 @@ async function livePgSignatures(session: Session, table: LiveTable): Promise<{ s
     return { safe: table.pgRollbackSignature, plain: table.pgRollbackPlainSignature };
   }
   if (!session.rollbackRead) return {};
+  const allowRls = Boolean(currentRequestScope()?.rlsBridge);
   const rows = await session.rollbackRead(
-    `select case when ${safePgTable} then ${pgTableSignature} end as rollback_signature,
-            case when ${plainPgTable} then ${pgTableSignature} end as rollback_plain_signature
+    `select case when ${pgSafeTable(allowRls)} then ${pgTableSignature} end as rollback_signature,
+            case when ${pgPlainTable(allowRls)} then ${pgTableSignature} end as rollback_plain_signature
      from pg_catalog.pg_class c
      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
      where n.nspname = $1 and c.relname = $2

@@ -10,7 +10,8 @@ import { DbError, type Target, withMysql, withPostgres, withSqlServer, withSqlit
 
 export { sessionSettingsFor } from "../db/session-settings.ts";
 import { wrapCatalogSession } from "../catalog/cache.ts";
-import { pgTableSignature, plainPgTable, safePgTable } from "./rollback/pg-catalog.ts";
+import { pgSafeTable, pgTableSignature, pgPlainTable } from "./rollback/pg-catalog.ts";
+import { currentRequestScope } from "../request-scope.ts";
 import type { Dialect, LiveColumn, LiveTable, TableName } from "./types.ts";
 
 const STATEMENT_TIMEOUT_MS = 5_000;
@@ -33,10 +34,12 @@ export type Session = {
   planRead?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
 };
 
-const PG_CATALOG = `
+function pgCatalogSql(): string {
+  const allowRls = Boolean(currentRequestScope()?.rlsBridge);
+  return `
 select n.nspname as schema, c.relname as name, c.relkind::text as kind,
-  case when ${safePgTable} then ${pgTableSignature} end as rollback_signature,
-  case when ${plainPgTable} then ${pgTableSignature} end as rollback_plain_signature,
+  case when ${pgSafeTable(allowRls)} then ${pgTableSignature} end as rollback_signature,
+  case when ${pgPlainTable(allowRls)} then ${pgTableSignature} end as rollback_plain_signature,
   coalesce((
     select json_agg(json_build_object(
       'name', a.attname,
@@ -64,6 +67,7 @@ where c.relkind in ('r', 'p', 'v', 'm', 'f')
   )
 order by n.nspname, c.relname
 limit 50`;
+}
 
 function pgKind(kind: string): LiveTable["kind"] {
   return kind === "r" || kind === "p" ? "table" : kind === "v" || kind === "m" ? "view" : "other";
@@ -72,7 +76,7 @@ function pgKind(kind: string): LiveTable["kind"] {
 export function pgSession(query: (sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>): Session {
   return {
     async catalog(qualified, bare) {
-      const rows = await query(PG_CATALOG, [JSON.stringify({
+      const rows = await query(pgCatalogSql(), [JSON.stringify({
         qualified: qualified.map((table) => ({ s: table.schema ?? "", t: table.name })),
         bare,
       })]);

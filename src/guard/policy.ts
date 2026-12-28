@@ -54,11 +54,12 @@ export type Expr =
     op: "recent_actions";
     window_seconds: number;
     same_table: boolean;
-    scope?: "global" | "tenant" | "actor" | "task";
+    scope?: "global" | "tenant" | "actor" | "task" | "principal" | "agent";
     max_rows?: number;
     max_sum?: { column: string; mode: "new" | "abs_delta"; limit: number };
   }
-  | { op: "where_pins"; columns: string[]; mode: "all" | "any" };
+  | { op: "where_pins"; columns: string[]; mode: "all" | "any" }
+  | { op: "identity"; field: string };
 
 export type PolicyRule = {
   title: string;
@@ -405,8 +406,8 @@ function infer(raw: unknown, ctx: Ctx, scope: Scope, path: string, depth: number
         return issue(ctx, `${path}.window_seconds`, "integer_1_to_2592000");
       }
       if (typeof node.same_table !== "boolean") return issue(ctx, `${path}.same_table`, "boolean_expected");
-      if (node.scope !== undefined && node.scope !== "global" && node.scope !== "tenant" && node.scope !== "actor" && node.scope !== "task") {
-        return issue(ctx, `${path}.scope`, "scope_global_tenant_actor_or_task");
+      if (node.scope !== undefined && node.scope !== "global" && node.scope !== "tenant" && node.scope !== "actor" && node.scope !== "task" && node.scope !== "principal" && node.scope !== "agent") {
+        return issue(ctx, `${path}.scope`, "scope_global_tenant_actor_task_principal_or_agent");
       }
       if (node.max_rows !== undefined && (typeof node.max_rows !== "number" || !Number.isInteger(node.max_rows) || node.max_rows < 0)) {
         return issue(ctx, `${path}.max_rows`, "integer_0_or_more");
@@ -422,6 +423,14 @@ function infer(raw: unknown, ctx: Ctx, scope: Scope, path: string, depth: number
         }
       }
       return { type: "number", rowLevel: false };
+    }
+    case "identity": {
+      if (!keysOk(node, ["op", "field"], ctx, path)) return null;
+      if (typeof node.field !== "string" || !/^(principal_id|agent_id|claims\.[A-Za-z_][A-Za-z0-9_]{0,62})$/.test(node.field)) {
+        return issue(ctx, `${path}.field`, "identity_field_principal_agent_or_claims");
+      }
+      const claim = node.field.startsWith("claims.");
+      return { type: claim ? "text" : "text", rowLevel: false };
     }
     case "where_pins": {
       if (!keysOk(node, ["op", "columns", "mode"], ctx, path)) return null;
@@ -721,6 +730,8 @@ export function formatExpr(expr: Expr, parent = ""): string {
       return `recent_actions(${expr.window_seconds}s${expr.same_table ? ", same table" : ""}${expr.scope && expr.scope !== "global" ? `, ${expr.scope}` : ""})`;
     case "where_pins":
       return `where_pins(${expr.mode}: ${expr.columns.join(", ")})`;
+    case "identity":
+      return `identity.${expr.field}`;
     default:
       if ("left" in expr) {
         const arith = ARITH_OPS.has(expr.op);

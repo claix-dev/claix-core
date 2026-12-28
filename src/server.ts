@@ -9,6 +9,7 @@ import { applyRollback, type ApplyOptions } from "./guard/rollback/apply.ts";
 import { showRollback, verifyStoredRollback } from "./guard/rollback/inspect.ts";
 import { applyTaskRollback, showTaskRollback, verifyTaskRollback } from "./guard/rollback/task.ts";
 import { parseActorId, parseTaskId, parseTaskIdParam, resolveGuardTenant } from "./guard/tenant.ts";
+import { bindIdentity, identityFromHttp, withBoundIdentity } from "./identity-bind.ts";
 import { approvalView, type ApprovalStatus } from "./guard/approval.ts";
 import { handleMcpBody, MCP_MAX_BODY_BYTES } from "./mcp.ts";
 import { errorBody, HttpError, readBodyLimited, readJsonObject } from "./http.ts";
@@ -222,11 +223,13 @@ export function createApp(ctx: CoreContext) {
       tenant: tenantFromHeaders((name) => c.req.header(name)),
       actorId: actor,
       taskId: request.taskId ?? headerTask,
+      identity: identityFromHttp((name) => c.req.header(name), body),
     }));
   });
 
   app.post("/rollback/task/:taskId{.+}/verify", async (c) => {
-    const result = await verifyTaskRollback(ctx, taskIdFrom(c), taskTenantOf(ctx, (name) => c.req.header(name)));
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name)), { requirePrincipal: false });
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyTaskRollback(ctx, taskIdFrom(c), taskTenantOf(ctx, (name) => c.req.header(name))));
     if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
     const { ok: _ok, ...body } = result;
     return c.json(body);
@@ -235,7 +238,8 @@ export function createApp(ctx: CoreContext) {
   app.post("/rollback/task/:taskId{.+}/apply", async (c) => {
     const raw = await c.req.text();
     const body = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {};
-    const result = await applyTaskRollback(ctx, taskIdFrom(c), { allowPartial: body.allow_partial === true, ...taskTenantOf(ctx, (name) => c.req.header(name)) });
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name), body), { requirePrincipal: false });
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => applyTaskRollback(ctx, taskIdFrom(c), { allowPartial: body.allow_partial === true, ...taskTenantOf(ctx, (name) => c.req.header(name)) }));
     if (!result.ok) return c.json({ error: result.code, message: result.message, ...("failed_step" in result && result.failed_step ? { failed_step: result.failed_step } : {}) }, result.status as 400);
     const { ok: _ok, ...okBody } = result;
     return c.json(okBody);
@@ -256,7 +260,8 @@ export function createApp(ctx: CoreContext) {
   });
 
   app.post("/rollback/:id/verify", async (c) => {
-    const result = await verifyStoredRollback(ctx, c.req.param("id"));
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name)), { requirePrincipal: false });
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => verifyStoredRollback(ctx, c.req.param("id")));
     if (!result.ok) return c.json({ error: result.code, message: result.message }, result.status as 400);
     const { ok: _ok, ...body } = result;
     return c.json(body);
@@ -275,7 +280,8 @@ export function createApp(ctx: CoreContext) {
     const actor = parseActorId(c.req.header("x-claix-actor-id"));
     if (actor === "invalid") throw new HttpError(400, "invalid_actor_id", "Header x-claix-actor-id is not a valid actor id.");
     if (actor !== null) options.actor = actor;
-    const result = await applyRollback(ctx, c.req.param("id"), options);
+    const identity = bindIdentity(ctx, identityFromHttp((name) => c.req.header(name)), { requirePrincipal: false });
+    const result = await withBoundIdentity(ctx, identity, identity.tenant, () => applyRollback(ctx, c.req.param("id"), options));
     if (!result.ok) {
       return c.json({
         error: result.code,
@@ -298,7 +304,7 @@ export function createApp(ctx: CoreContext) {
       vars: fromBody.varsPresent ? fromBody.vars : headers.vars,
       varsPresent: Boolean(fromBody.varsPresent || headers.varsPresent),
     };
-    return c.json(await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenant));
+    return c.json(await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenant, identityFromHttp((name) => c.req.header(name), body)));
   });
 
   app.post("/guards/author", async (c) => {
@@ -336,7 +342,11 @@ export function createApp(ctx: CoreContext) {
     if (task === "invalid") {
       return c.json({ jsonrpc: "2.0", id: null, error: { code: -32602, message: "Header x-claix-task-id is not a valid task id." } }, 400);
     }
-    const response = await handleMcpBody(ctx, body, tenantHeaders, { actorId: actor, taskId: task });
+    const response = await handleMcpBody(ctx, body, tenantHeaders, {
+      actorId: actor,
+      taskId: task,
+      identity: identityFromHttp((name) => c.req.header(name)),
+    });
     return response ? c.json(response) : c.body(null, 202);
   });
   app.on(["GET", "DELETE"], "/mcp", (c) => c.json({ error: "method_not_allowed", message: "This MCP endpoint is stateless: send JSON-RPC with POST." }, 405, { allow: "POST" }));

@@ -4,6 +4,7 @@
 import type { CoreContext } from "./context.ts";
 import { checkSql, parseCheckRequest } from "./guard/handler.ts";
 import { parseActorId, parseTaskId, resolveGuardTenant } from "./guard/tenant.ts";
+import type { IdentityCall } from "./identity-bind.ts";
 import { errorBody, HttpError } from "./http.ts";
 import { findAgent, parseRetrieveRequest, retrieve, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
@@ -74,6 +75,10 @@ function tools(ctx: CoreContext) {
           },
           format: { type: "string", description: "Answer type for reasoned agents: string, int, boolean, date, timestamp, timestamptz, json, array:string, array:int. Applies to `question`, and to every entry of `questions` that does not set its own." },
           explain: { type: "boolean", description: "Also return how the answer was produced." },
+          principal_id: { type: "string", description: "Human or originating account. Ignored when CLAIX_PRINCIPAL_ID is set on stdio." },
+          agent_id: { type: "string", description: "NHI / agent id. Ignored when CLAIX_AGENT_ID is set on stdio." },
+          identity: { type: "object", description: "Optional { principal_id, agent_id, claims }.", additionalProperties: true },
+          identity_assertion: { type: "string", description: "Signed HS256 JWT or clx1 HMAC identity token." },
         },
         required: ["agent"],
         additionalProperties: false,
@@ -94,6 +99,10 @@ function tools(ctx: CoreContext) {
           expected_witness: { type: "string", description: "Optional sha256:... state_witness from a previous preview or check. A mismatch denies with preview_state_drift." },
           preview_id: { type: "string", description: "Optional preview_id from claix_preview_write. Chain preview then execute: call claix_preview_write, then claix_guard_check with the same sql/params and this preview_id (or expected_witness)." },
           task_id: { type: "string", description: "Optional task id. recent_actions scope task counts only this task. Required when a rule uses scope: task." },
+          principal_id: { type: "string", description: "Human or originating account. Ignored when CLAIX_PRINCIPAL_ID is set on stdio." },
+          agent_id: { type: "string", description: "NHI / agent id. Ignored when CLAIX_AGENT_ID is set on stdio." },
+          identity: { type: "object", description: "Optional { principal_id, agent_id, claims }.", additionalProperties: true },
+          identity_assertion: { type: "string", description: "Signed HS256 JWT or clx1 HMAC identity token." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -113,6 +122,10 @@ function tools(ctx: CoreContext) {
           sql: { type: "string", description: "The exact statement you intend to run." },
           params: { type: "array", items: {}, description: "Positional parameters, in order: $1, $2 on PostgreSQL; ? on MySQL, MariaDB, SQL Server, and SQLite." },
           task_id: { type: "string", description: "Optional task id. recent_actions scope task counts only this task. Required when a rule uses scope: task." },
+          principal_id: { type: "string", description: "Human or originating account. Ignored when CLAIX_PRINCIPAL_ID is set on stdio." },
+          agent_id: { type: "string", description: "NHI / agent id. Ignored when CLAIX_AGENT_ID is set on stdio." },
+          identity: { type: "object", description: "Optional { principal_id, agent_id, claims }.", additionalProperties: true },
+          identity_assertion: { type: "string", description: "Signed HS256 JWT or clx1 HMAC identity token." },
         },
         required: ["sql"],
         additionalProperties: false,
@@ -179,9 +192,38 @@ export type McpCallOptions = {
   taskId?: string | null;
   /** Only the stdio server may fall back to CLAIX_TENANT_* in the process environment. */
   stdio?: boolean;
+  identity?: IdentityCall;
 };
 
 export const MCP_MAX_BATCH = 20;
+
+function mcpIdentity(options: McpCallOptions, body: Record<string, unknown>): IdentityCall {
+  const envAgent = options.identity?.envAgentId?.trim();
+  const envPrincipal = options.identity?.envPrincipalId?.trim();
+  const toolBody = { ...body };
+  if (envAgent) {
+    delete toolBody.agent_id;
+    if (toolBody.identity && typeof toolBody.identity === "object" && !Array.isArray(toolBody.identity)) {
+      const nested = { ...(toolBody.identity as Record<string, unknown>) };
+      delete nested.agent_id;
+      toolBody.identity = nested;
+    }
+  }
+  if (envPrincipal) {
+    delete toolBody.principal_id;
+    if (toolBody.identity && typeof toolBody.identity === "object" && !Array.isArray(toolBody.identity)) {
+      const nested = { ...(toolBody.identity as Record<string, unknown>) };
+      delete nested.principal_id;
+      toolBody.identity = nested;
+    }
+  }
+  return {
+    ...options.identity,
+    body: toolBody,
+    envAgentId: envAgent || options.identity?.envAgentId,
+    envPrincipalId: envPrincipal || options.identity?.envPrincipalId,
+  };
+}
 
 async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHeaders?: RetrieveTenantInput, options: McpCallOptions = {}) {
   const tenantFor = (): RetrieveTenantInput | undefined => {
@@ -202,7 +244,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
       }
       const agent = findAgent(ctx, input.agent);
       const { agent: _agent, ...body } = input;
-      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenantFor() ?? {});
+      result = await retrieve(ctx, agent, parseRetrieveRequest(body, agent), tenantFor() ?? {}, mcpIdentity(options, body));
     } else if (name === GUARD_TOOL || name === PREVIEW_TOOL) {
       if ("tenant_conf" in input || "tenant_vars" in input) {
         throw new HttpError(
@@ -216,7 +258,7 @@ async function callTool(ctx: CoreContext, name: unknown, args: unknown, tenantHe
       if (request.taskId && options.taskId && request.taskId !== options.taskId) {
         throw new HttpError(400, "task_id_mismatch", "Tool task_id and header x-claix-task-id must match.");
       }
-      result = await checkSql(ctx, request, { tenant: tenantFor(), actorId: options.actorId ?? null, taskId: request.taskId ?? options.taskId ?? null }) as Record<string, unknown>;
+      result = await checkSql(ctx, request, { tenant: tenantFor(), actorId: options.actorId ?? null, taskId: request.taskId ?? options.taskId ?? null, identity: mcpIdentity(options, body) }) as Record<string, unknown>;
     } else if (name === VERIFY_TASK_TOOL || name === APPLY_TASK_TOOL) {
       if (typeof input.task_id !== "string") throw new HttpError(400, "invalid_task_id", "Send \"task_id\".");
       const parsedTask = parseTaskId(input.task_id);
@@ -327,7 +369,15 @@ export function serveMcpStdio(ctx: CoreContext) {
         }
         const actor = parseActorId(process.env.CLAIX_ACTOR_ID);
         const task = parseTaskId(process.env.CLAIX_TASK_ID);
-        const response = await handleMcpBody(ctx, parsed, undefined, { stdio: true, actorId: actor === "invalid" ? null : actor, taskId: task === "invalid" ? null : task });
+        const response = await handleMcpBody(ctx, parsed, undefined, {
+          stdio: true,
+          actorId: actor === "invalid" ? null : actor,
+          taskId: task === "invalid" ? null : task,
+          identity: {
+            envAgentId: process.env.CLAIX_AGENT_ID,
+            envPrincipalId: process.env.CLAIX_PRINCIPAL_ID,
+          },
+        });
         if (response) send(response);
       });
     }

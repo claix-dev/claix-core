@@ -30,6 +30,8 @@ export type ApprovalSnapshot = {
   /** Canonical tenant key (hashed), null when the check carried no tenant. */
   tenantKey: string | null;
   actorId: string | null;
+  principalId?: string | null;
+  agentId?: string | null;
   /** Hash of the active guard rules at the time of the check. A guard edit invalidates the approval. */
   revision: string;
   /** The rules that asked for approval, sorted. */
@@ -65,6 +67,8 @@ export type ApprovalView = {
   rows: number;
   rule_ids: string[];
   actor: string | null;
+  principal: string | null;
+  agent: string | null;
   sql: string;
   params: string;
   changes_preview?: import("./preview.ts").ChangesPreview;
@@ -141,6 +145,12 @@ export class ApprovalStore {
     if (!columns.some((column) => column.name === "task_id")) {
       db.exec("ALTER TABLE approvals ADD COLUMN task_id TEXT");
     }
+    if (!columns.some((column) => column.name === "principal_id")) {
+      db.exec("ALTER TABLE approvals ADD COLUMN principal_id TEXT");
+    }
+    if (!columns.some((column) => column.name === "agent_id")) {
+      db.exec("ALTER TABLE approvals ADD COLUMN agent_id TEXT");
+    }
     this.db = db;
     this.persistent = persistent;
   }
@@ -159,8 +169,8 @@ export class ApprovalStore {
     const pending = Number((this.db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'").get() as Row).n ?? 0);
     if (pending >= MAX_PENDING_APPROVALS) return false;
     this.db.prepare(`INSERT INTO approvals
-      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json, state_witness, witness_json, task_id)
-      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, status, statement_hash, row_count, pks_hash, created_at, tenant_key, actor_id, revision, rule_ids, operation, table_name, reason, sql_text, params_text, preview_json, state_witness, witness_json, task_id, principal_id, agent_id)
+      VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       id,
       snapshot.statementHash,
       snapshot.rowCount,
@@ -179,6 +189,8 @@ export class ApprovalStore {
       snapshot.stateWitness ?? null,
       snapshot.witness ? JSON.stringify(snapshot.witness).slice(0, 64_000) : null,
       snapshot.taskId ?? null,
+      snapshot.principalId ?? null,
+      snapshot.agentId ?? null,
     );
     return true;
   }
@@ -278,6 +290,8 @@ function toRecord(row: Row): ApprovalRecord {
     createdAt: Number(row.created_at),
     tenantKey: row.tenant_key === null || row.tenant_key === undefined ? null : String(row.tenant_key),
     actorId: row.actor_id === null || row.actor_id === undefined ? null : String(row.actor_id),
+    principalId: row.principal_id === null || row.principal_id === undefined ? null : String(row.principal_id),
+    agentId: row.agent_id === null || row.agent_id === undefined ? null : String(row.agent_id),
     revision: String(row.revision),
     ruleIds,
     operation: String(row.operation),
@@ -307,6 +321,8 @@ export function approvalView(record: ApprovalRecord): ApprovalView {
     rows: record.rowCount,
     rule_ids: record.ruleIds,
     actor: record.actorId,
+    principal: record.principalId ?? null,
+    agent: record.agentId ?? null,
     sql: record.sql,
     params: record.params,
     ...(record.preview ? { changes_preview: record.preview } : {}),

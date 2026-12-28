@@ -1,5 +1,6 @@
 import { type Cell, failRollback, MAX_SQL_BYTES, type RollbackArtifact, type RollbackCapture } from "./types.ts";
-import { pgTableSignature, plainPgTable, safePgTable } from "./pg-catalog.ts";
+import { pgPlainTable, pgSafeTable, pgTableSignature } from "./pg-catalog.ts";
+import { currentRequestScope } from "../../request-scope.ts";
 
 export const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const val = (cell: Cell) => cell === null
@@ -101,7 +102,7 @@ export function emitRollbackSql(c: RollbackCapture, decisionId: string, captured
       `IF NOT EXISTS (
   SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = ${val(hex(c.schema))} AND c.relname = ${val(hex(c.table))}
-    AND ${c.rowsOnly ? plainPgTable : safePgTable} AND ${pgTableSignature} = '${c.pgTableSignature}'
+    AND ${c.rowsOnly ? pgPlainTable(Boolean(currentRequestScope()?.rlsBridge)) : pgSafeTable(Boolean(currentRequestScope()?.rlsBridge))} AND ${pgTableSignature} = '${c.pgTableSignature}'
 ) THEN RAISE EXCEPTION 'Claix rollback: target table or schema changed'; END IF;`,
     );
     if (truncate) lines.push(

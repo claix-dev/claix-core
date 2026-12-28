@@ -24,6 +24,7 @@ export type CompileCtx = {
   now: string;
   /** recent_actions counts, keyed `${window_seconds}:${same_table}`. */
   recent: Map<string, number>;
+  identity?: { principalId: string | null; agentId: string | null; claims: Record<string, string | number | boolean> };
 };
 
 type Out = { sql: string; unk: string[] };
@@ -206,6 +207,8 @@ class Compiler {
 
   isText(e: Expr, scope: Scope): boolean {
     switch (e.op) {
+      case "identity":
+        return true;
       case "lit":
         return e.type === "text";
       case "col":
@@ -245,6 +248,17 @@ class Compiler {
     const d = this.d;
     const rows = this.ctx.rows;
     switch (e.op) {
+      case "identity": {
+        const identity = this.ctx.identity;
+        let value: string | number | boolean | null | undefined;
+        if (e.field === "principal_id") value = identity?.principalId;
+        else if (e.field === "agent_id") value = identity?.agentId;
+        else if (e.field.startsWith("claims.")) value = identity?.claims[e.field.slice(7)];
+        if (value === undefined || value === null) return { sql: "NULL", unk: ["TRUE"] };
+        if (typeof value === "boolean") return { sql: flag(d, value), unk: [] };
+        if (typeof value === "number") return { sql: numberLit(d, String(value)), unk: [] };
+        return { sql: textLit(d, value), unk: [] };
+      }
       case "lit":
         return { sql: literal(d, e), unk: [] };
       case "col": {

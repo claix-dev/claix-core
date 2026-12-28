@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { Target } from "../db/target.ts";
 import type { Session, SideEffects } from "../guard/session.ts";
 import type { LiveTable, TableName } from "../guard/types.ts";
+import { currentRequestScope } from "../request-scope.ts";
 
 export const DEFAULT_CATALOG_CACHE_TTL_MS = 15_000;
 export const DEFAULT_CATALOG_CACHE_MAX_ENTRIES = 256;
@@ -71,7 +72,8 @@ export function catalogIdentity(target: Target): string {
   const material = settings.engine === "sqlite"
     ? `sqlite|${settings.path}|${settings.schema}|${settings.database}`
     : `${settings.engine}|${settings.host}|${settings.port}|${settings.database}|${settings.user}|${settings.schema}`;
-  return createHash("sha256").update(material).digest("hex");
+  const rls = currentRequestScope()?.rlsBridge ? "|rls" : "";
+  return createHash("sha256").update(material + rls).digest("hex");
 }
 
 function tableKey(identity: string, dialect: string, schema: string, table: string) {

@@ -28,6 +28,8 @@ import { RollbackApplyRefused, type RollbackVerifyPlan } from "./types.ts";
 import { isExpired } from "./age.ts";
 import { probeInvariants } from "./invariants.ts";
 import { sessionSettingsFor } from "../../db/session-settings.ts";
+import { currentRlsSetupSql } from "../../request-scope.ts";
+import { ensureRollbackIdentity } from "../../identity-bind.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
@@ -117,10 +119,13 @@ async function runApplyScript(ctx: CoreContext, record: RollbackRecord, sql: str
   const dialect = record.dialect || dialectOf(target.settings.engine);
   const hasInvariants = !!record.invariants?.length;
   if (dialect === "postgres") {
-    const script = postgresApplyScript(sql, sessionSettingsFor("postgres", {
-      schema: record.probes?.schema || target.settings.schema,
-      scope: "local",
-    }));
+    const script = postgresApplyScript(sql, [
+      ...sessionSettingsFor("postgres", {
+        schema: record.probes?.schema || target.settings.schema,
+        scope: "local",
+      }),
+      ...currentRlsSetupSql(),
+    ]);
     await withPostgresApply(target, async (client) => {
       const rows = await client.unsafe("SELECT pg_catalog.pg_backend_pid() AS pid") as Record<string, unknown>[];
       const pid = Number(rows?.[0]?.pid);
@@ -307,6 +312,15 @@ export async function applyRollback(
     return { ok: false, status: 404, code: "rollback_not_found", message: `No rollback matches "${id}".` };
   }
   const record = found;
+  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent }, () => applyRollbackBound(ctx, record, options));
+}
+
+async function applyRollbackBound(
+  ctx: CoreContext,
+  record: RollbackRecord,
+  options: ApplyOptions,
+): Promise<ApplyOk | ApplyFail> {
+  const root = resolveRollbackRoot(ctx.env.dataDir, ctx.config.rollback.dir);
   if (record.integrity !== "ok") {
     return {
       ok: false,

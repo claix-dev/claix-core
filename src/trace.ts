@@ -19,6 +19,8 @@ export type TraceEvent =
     tenant?: string | null;
     actor?: string | null;
     task?: string | null;
+    principal?: string | null;
+    agent?: string | null;
     sums?: Record<string, number>;
     executed?: boolean;
     affected_row_count?: number;
@@ -37,6 +39,8 @@ export type TraceEvent =
   | {
     kind: "retrieve";
     agent: string;
+    principal?: string | null;
+    agent_id?: string | null;
     status: "success" | "error";
     questions: number;
     /** Questions that got an answer; call limits count these. */
@@ -137,6 +141,8 @@ export class Tracer {
         tenant: event.tenant ?? null,
         actor: event.actor ?? null,
         task: event.task ?? null,
+        principal: event.principal ?? null,
+        agent: event.agent ?? null,
       });
     }
     if (event.kind === "retrieve" && event.answered > 0) this.answered.push({ at, agent: event.agent, count: event.answered });

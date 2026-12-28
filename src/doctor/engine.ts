@@ -72,6 +72,58 @@ export async function runDoctor(input: DoctorInput): Promise<DoctorReport> {
 
   const server: ServerFacts = await driver.server(input.query, input);
   findings.push(...server.notes);
+  if (input.rlsBridge && input.dialect === "postgres") {
+    try {
+      const role = (await input.query(
+        "select rolsuper, rolbypassrls from pg_roles where rolname = current_user",
+      )).rows[0] ?? {};
+      const bypass = role.rolsuper === true || role.rolsuper === "t" || role.rolbypassrls === true || role.rolbypassrls === "t";
+      if (bypass) {
+        add({
+          code: "rls_bridge_bypassed_by_role",
+          severity: "error",
+          category: "connection",
+          message: "rls_bridge is configured, but the connection role is SUPERUSER or BYPASSRLS, so PostgreSQL will ignore row-level security.",
+        });
+      }
+      if (input.rlsBridge.localRole) {
+        const local = (await input.query(
+          "select rolsuper, rolbypassrls from pg_roles where rolname = $1",
+          [input.rlsBridge.localRole],
+        )).rows[0];
+        const member = (await input.query(
+          "select pg_has_role(current_user, $1, 'MEMBER') as m",
+          [input.rlsBridge.localRole],
+        )).rows[0];
+        const localBypass = !local || local.rolsuper === true || local.rolsuper === "t" || local.rolbypassrls === true || local.rolbypassrls === "t";
+        const canSet = member?.m === true || member?.m === "t";
+        if (localBypass || !canSet) {
+          add({
+            code: "rls_bridge_bypassed_by_role",
+            severity: "error",
+            category: "connection",
+            message: !canSet
+              ? `rls_bridge.local_role ${input.rlsBridge.localRole} cannot be assumed by the connection role.`
+              : `rls_bridge.local_role ${input.rlsBridge.localRole} is SUPERUSER or BYPASSRLS, so PostgreSQL will ignore row-level security.`,
+          });
+        }
+      }
+    } catch {
+      add({
+        code: "rls_bridge_bypassed_by_role",
+        severity: "error",
+        category: "connection",
+        message: "rls_bridge is configured, but doctor could not verify that the connection role respects row-level security.",
+      });
+    }
+  } else if (input.rlsBridge && input.dialect !== "postgres") {
+    add({
+      code: "rls_bridge_unsupported_engine",
+      severity: "error",
+      category: "connection",
+      message: "rls_bridge is supported on PostgreSQL only.",
+    });
+  }
   const who: Grantee = { dialect: server.connection.dialect, user: server.connection.current_user, grantee: server.connection.grantee };
   const grants: string[] = [];
   const hardening: string[] = [];

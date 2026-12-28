@@ -84,6 +84,7 @@ test("doctor --audit E2E postgres emit-sql remediation drops secret criticals", 
   const emitted = cli(["doctor", "--audit", "--dsn", ownerDsn, "--out-sql", sqlFile]);
   assert.equal(emitted.status, 0, emitted.stdout + emitted.stderr);
   const sql = readFileSync(sqlFile, "utf8");
+  assert.match(sql, /GRANT USAGE ON SCHEMA "public" TO claix_agent;/);
   sh("claix-e2e-pg", ["psql", "-U", "shop_owner", "-d", "claix_audit_remedy", "-v", "ON_ERROR_STOP=1", "-q"], `
     ${sql}
     GRANT CONNECT ON DATABASE claix_audit_remedy TO claix_agent;
@@ -94,6 +95,9 @@ test("doctor --audit E2E postgres emit-sql remediation drops secret criticals", 
   const report = JSON.parse(reaudit.stdout);
   assert.equal(report.summary.critical, 0, JSON.stringify(report.findings, null, 2));
   assert.equal(report.findings.some((item: { code: string; target?: { column?: string } }) => item.code === "exposed_secret_column"), false);
+  const select = spawnSync("docker", ["exec", "-e", "PGPASSWORD=claix_agent_dev", "claix-e2e-pg", "psql", "-U", "claix_agent", "-d", "claix_audit_remedy", "-v", "ON_ERROR_STOP=1", "-c", "SELECT id, email FROM users"], { encoding: "utf8" });
+  assert.equal(select.status, 0, select.stdout + select.stderr);
+  assert.equal(/permission denied for schema/i.test(select.stdout + select.stderr), false);
 });
 
 test("doctor --audit E2E mysql and mariadb", { skip: !enabled }, () => {

@@ -3,6 +3,7 @@
 import { lookup } from "node:dns/promises";
 import type { DbSettings, ServerSettings } from "../env.ts";
 import { sessionSettingsFor } from "./session-settings.ts";
+import { currentRlsSetupSql } from "../request-scope.ts";
 import type { MysqlConnection } from "./mysql.ts";
 import type { SqliteConnection } from "./sqlite.ts";
 import type { SqlServerConnection } from "./sqlserver.ts";
@@ -109,6 +110,7 @@ async function pgReadWork<T>(
       `set local statement_timeout = ${Math.trunc(options.statementTimeoutMs)}`,
       `set local application_name = '${pgAppName(options.application)}'`,
       ...options.setup,
+      ...currentRlsSetupSql(),
     ].join("; "));
     return await work((sql, params = []) => tx.unsafe(sql, params as never[]) as unknown as Promise<Record<string, unknown>[]>);
   }) as Promise<T>, options.budgetMs);
@@ -615,8 +617,10 @@ export function pgWriteSetup(target: Target, statementMs: number): string[] {
     `set local lock_timeout = ${WRITE_LOCK_TIMEOUT_MS}`,
     `set local idle_in_transaction_session_timeout = ${WRITE_IDLE_IN_TX_MS}`,
     ...sessionSettingsFor("postgres", { schema: target.settings.schema, scope: "local" }),
+    ...currentRlsSetupSql(),
   ];
 }
+
 
 /**
  * One dedicated PostgreSQL connection, pinned with reserve() so every statement of

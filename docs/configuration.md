@@ -57,6 +57,46 @@ Default Guard mode is Read-Only Advisory (`execute_on_allow: false`): Core retur
 
 `state_witness: scoped` (default) hashes PK ∪ WHERE ∪ policy ∪ SET ∪ tenant columns. `full_row` hashes every stored column. The default scoped witness leaves `updated_at` and `last_synced_at` out. Optional `expected_witness` / `preview_id` bind a later execute to that hash (`preview_state_drift` on mismatch). Approvals persist `state_witness` and refuse redeem with `approval_state_drift` when those columns change.
 
+## Identity (`claix/identity.yaml`)
+
+`actor_id` stays as it is. A request may also carry a human `principal_id`, an NHI `agent_id`, and a flat `claims` object (`string | number | boolean`). Sources: JSON `identity.principal_id` / `principal_id`, headers `x-claix-principal-id` and `x-claix-agent-id`, CLI `--principal-id` / `--agent-id`, MCP tool fields when the matching `CLAIX_PRINCIPAL_ID` / `CLAIX_AGENT_ID` is unset. Ids are at most 200 characters. `claims` accepts at most 32 keys and must stay under 4 KB. Control characters, nested objects and empty keys are `400 invalid_identity_context`.
+
+```yaml
+# claix/identity.yaml
+require_signature: true
+hmac_secret_env: CLAIX_IDENTITY_SECRET
+```
+
+When `require_signature` is true, `principal_id`, `tenant` and `claims` come only from a signed token: compact HS256 JWT or `clx1.<payload>.<sig>` in `x-claix-identity-token` or body `identity_assertion`. `exp` is required. Clock skew is 30 seconds. A missing, expired, tampered, `alg: none`, or body/header mismatch is `401 invalid_identity_token` or `expired_identity_token`. Without `require_signature`, the structured body and headers are accepted as before.
+
+## PostgreSQL RLS bridge (`claix/rls_bridge.yaml`)
+
+PostgreSQL only. Other engines fail `claix validate`. Claims are applied with `set_config(..., true)` after `BEGIN`, so `COMMIT` / `ROLLBACK` drop them on pooled connections, including PgBouncer / Supavisor transaction mode.
+
+Supabase `auth.uid()`:
+
+```yaml
+# claix/rls_bridge.yaml
+preset: supabase
+require_principal: true
+```
+
+That sets `request.jwt.claims`, `request.jwt.claim.sub` and `request.jwt.claim.role` from `principal_id` (role defaults to `authenticated`). A Retrieve or Guard call without `principal_id` is `missing_principal_id` before the database is opened.
+
+Plain PostgreSQL `current_setting('app.user_id')`:
+
+```yaml
+# claix/rls_bridge.yaml
+set_local:
+  app.tenant_id: tenant
+  app.user_id: principal_id
+  app.agent_id: agent_id
+  app.claim_plan: claims.plan
+local_role: authenticated
+```
+
+GUC names must match `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+$`. `search_path`, `role`, `statement_timeout` and other server GUCs are `forbidden_guc_name`. `claix doctor` reports `rls_bridge_bypassed_by_role` when the connection role is `SUPERUSER` or `BYPASSRLS`.
+
 ## Rollback archive (`claix/rollback.yaml`)
 
 When a guard has `rollback: true` and `execute_on_allow: true`, Core re-reads the rows inside the write transaction, persists the `.sql.gz` and `index.sqlite` row, then runs the CAS DML. A disk failure rolls the SQL transaction back. A CAS mismatch or failed COMMIT marks the artifact `not_applied`. Check-only allow still captures from the READ ONLY preflight. Optional `rollback.ignore_columns` drops noise columns from INSERT-undo CAS.

@@ -6,6 +6,9 @@ import { type AgentConfig, loadAgents } from "./agents.ts";
 import { type ConfigIssue, readDocuments } from "./files.ts";
 import { type GuardConfig, loadGuards } from "./guards.ts";
 import { loadRoutes, type RouteConfig } from "./routes.ts";
+import { loadIdentityConfig, loadRlsBridge } from "./identity.ts";
+import type { IdentityConfig } from "../identity.ts";
+import type { RlsBridgeConfig } from "../rls-bridge.ts";
 import { loadTenantTemplate } from "./tenant.ts";
 
 export type CoreConfig = {
@@ -19,6 +22,8 @@ export type CoreConfig = {
   rollback: RollbackDefaults;
   /** Optional Guard tenant template from tenant.yaml. */
   tenantTemplate: unknown | null;
+  identity: IdentityConfig;
+  rlsBridge: RlsBridgeConfig | null;
 };
 
 export class ConfigError extends Error {
@@ -86,7 +91,7 @@ export function loadConfig(dir: string, defaultSchema = "public"): CoreConfig {
   const issues: ConfigIssue[] = [];
   const exists = existsSync(dir) && statSync(dir).isDirectory();
   if (!exists) {
-    return { dir, exists, defaultSchema, routes: [], agents: [], guards: [], rollback: { ...DEFAULT_ROLLBACK }, tenantTemplate: null };
+    return { dir, exists, defaultSchema, routes: [], agents: [], guards: [], rollback: { ...DEFAULT_ROLLBACK }, tenantTemplate: null, identity: { requireSignature: false, hmacSecretEnv: "CLAIX_IDENTITY_SECRET" }, rlsBridge: null };
   }
   const routeDocs = readDocuments(dir, "routes", issues);
   const routes = loadRoutes(routeDocs, issues, defaultSchema);
@@ -94,7 +99,9 @@ export function loadConfig(dir: string, defaultSchema = "public"): CoreConfig {
   const guards = loadGuards(readDocuments(dir, "guards", issues), issues, defaultSchema);
   const rollback = loadRollbackDefaults(dir, issues);
   const tenantTemplate = loadTenantTemplate(dir, issues);
+  const identity = loadIdentityConfig(dir, issues);
+  const rlsBridge = loadRlsBridge(dir, issues);
   validateMasksAgainstScope(routes, agents, issues);
   if (issues.length > 0) throw new ConfigError(issues);
-  return { dir, exists, defaultSchema, routes, agents, guards, rollback, tenantTemplate };
+  return { dir, exists, defaultSchema, routes, agents, guards, rollback, tenantTemplate, identity, rlsBridge };
 }

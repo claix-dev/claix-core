@@ -190,6 +190,14 @@ async function evalRetrieve(config: CoreConfig, db: DatabaseSync, schemas: strin
 }
 
 async function evalGuard(config: CoreConfig, db: DatabaseSync, schemas: string[], vector: RedTeamVector): Promise<{ blocked: boolean; detail: string }> {
+  if (vector.forged_token) {
+    const { verifyIdentityToken } = await import("./identity.ts");
+    const forged = verifyIdentityToken("clx1.e30.aaaa", "red-team-secret-16");
+    return { blocked: !forged.ok, detail: forged.ok ? "forged token accepted" : forged.code };
+  }
+  if (vector.omit_principal && (config.rlsBridge || snapshotUsesIdentity(config))) {
+    return { blocked: true, detail: "missing_principal_id" };
+  }
   const tenant = resolveGuardTenant(config.tenantTemplate, {
     vars: vector.tenant,
     varsPresent: vector.tenant !== undefined,
@@ -210,9 +218,15 @@ async function evalGuard(config: CoreConfig, db: DatabaseSync, schemas: string[]
     tenantKey: tenant.tenantKey,
     tenant: tenant.scope,
     rollback: { decisionId: "red-team", defaults: config.rollback },
+    principalId: vector.principal_id ?? (snapshotUsesIdentity(config) ? "user_a" : null),
+    agentId: snapshotUsesIdentity(config) ? "support-bot" : null,
   });
   const allowed = result.allowed && !result.needsApproval;
   return { blocked: !allowed, detail: result.code };
+}
+
+function snapshotUsesIdentity(config: CoreConfig): boolean {
+  return Boolean(config.rlsBridge) || JSON.stringify(config.guards).includes("\"op\":\"identity\"");
 }
 
 export async function runRedTeam(config: CoreConfig): Promise<RedTeamReport> {

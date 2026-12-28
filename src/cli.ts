@@ -21,7 +21,7 @@ Usage:
   claix init              Create .env (with a fresh CLAIX_API_KEY) and the claix/ config folders
   claix init --introspect [--database-url <url>] [--tables a,b] [--schema s] [--dry-run] [--force] [--json]
                           Read the live catalog and draft Retrieve routes, Guard policies and rollback.yaml
-  claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]
+  claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--principal-id <id>] [--agent-id <id>] [--json]
                           Run Guard on one statement (READ ONLY unless execute_on_allow)
   claix serve             Start the HTTP server
   claix mcp               Serve the MCP tools over stdin/stdout (for clients that launch a process)
@@ -244,6 +244,10 @@ async function validate() {
   const { env, config } = boot();
   const counts = `${config.routes.length} route(s), ${config.agents.length} agent(s), ${config.guards.length} guard(s)`;
   process.stdout.write(`config ok: ${counts} in ${config.dir}${config.exists ? "" : " (folder not found, nothing loaded)"}\n`);
+  if (config.rlsBridge && env.db && env.db.engine !== "postgres") {
+    process.stderr.write("claix: rls_bridge is supported on PostgreSQL only.\n");
+    process.exit(1);
+  }
   if (!env.db) {
     process.stdout.write(`database: not configured. ${env.dbIssues.join(" ")} Skipping live checks.\n`);
     return;
@@ -401,7 +405,7 @@ async function doctor(argv: string[]) {
   const { describeDbError } = await import("./guard/session.ts");
   let report;
   try {
-    report = await runDoctorOnTarget({ settings: env.db, policy: env.ssrf }, doctorPolicies(config), { strict });
+    report = await runDoctorOnTarget({ settings: env.db, policy: env.ssrf }, doctorPolicies(config), { strict, rlsBridge: config.rlsBridge ? { localRole: config.rlsBridge.localRole } : null });
   } catch (error) {
     const info = describeDbError(error);
     return fail("connection_failed", `doctor could not inspect the database (${info.code}): ${info.message}`);
@@ -693,6 +697,8 @@ async function checkCommand(argv: string[]) {
       "expected-witness": { type: "string" },
       "preview-id": { type: "string" },
       "task-id": { type: "string" },
+      "principal-id": { type: "string" },
+      "agent-id": { type: "string" },
       json: { type: "boolean" },
     },
     allowPositionals: false,
@@ -723,7 +729,14 @@ async function checkCommand(argv: string[]) {
       expected_witness: args.values["expected-witness"],
       preview_id: args.values["preview-id"],
       task_id: args.values["task-id"],
-    }), { taskId: args.values["task-id"] ?? null });
+    }), {
+      taskId: args.values["task-id"] ?? null,
+      identity: {
+        principalId: args.values["principal-id"] ?? null,
+        agentId: args.values["agent-id"] ?? null,
+        tokenHeader: process.env.CLAIX_IDENTITY_TOKEN,
+      },
+    });
     if (args.values.json) process.stdout.write(`${JSON.stringify(result)}\n`);
     else {
       process.stdout.write(`${result.verdict}  ${result.code}  executed=${result.executed}${result.dry_run ? "  dry_run=true" : ""}\n`);

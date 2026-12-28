@@ -102,6 +102,9 @@ export type CheckInput = {
   actorId?: string | null;
   tenantKey?: string | null;
   taskId?: string | null;
+  principalId?: string | null;
+  agentId?: string | null;
+  identityClaims?: Record<string, string | number | boolean>;
   /** When set, allowed writes capture reverse SQL under the given decision id. */
   rollback?: { decisionId: string; defaults: RollbackDefaults };
   /**
@@ -233,6 +236,19 @@ function targetColumns(expr: Expr, out: Set<string>) {
   });
 }
 
+function ruleUsesIdentity(rule: StoredRule): boolean {
+  let found = false;
+  visit(rule.rule.deny_when, (node) => {
+    if (node.op === "identity") found = true;
+  });
+  if (rule.rule.needs_approval_when) {
+    visit(rule.rule.needs_approval_when, (node) => {
+      if (node.op === "identity") found = true;
+    });
+  }
+  return found;
+}
+
 function orAll(exprs: Expr[]): Expr {
   if (exprs.length === 1) return exprs[0];
   if (exprs.length <= 20) return { op: "or", args: exprs };
@@ -252,7 +268,7 @@ function recentKeys(expr: Expr): RecentKey[] {
   const keys: RecentKey[] = [];
   visit(expr, (node) => {
     if (node.op !== "recent_actions") return;
-    const scope = node.scope === "tenant" || node.scope === "actor" || node.scope === "task" ? node.scope : "global";
+    const scope = node.scope === "tenant" || node.scope === "actor" || node.scope === "task" || node.scope === "principal" || node.scope === "agent" ? node.scope : "global";
     const maxSum = node.max_sum && typeof node.max_sum === "object"
       ? node.max_sum as RecentKey["maxSum"]
       : undefined;
@@ -306,6 +322,14 @@ async function openWindow(
       const reason = "A rule scopes recent_actions to the task, but task_id is missing. Guard denies the write.";
       return decision(false, "missing_task_id", reason, { operation, table, violations: [statementViolation("missing_task_id", reason)] });
     }
+    if (key.scope === "principal" && !input.principalId) {
+      const reason = "A rule scopes recent_actions to the principal, but principal_id is missing. Guard denies the write.";
+      return decision(false, "missing_principal_id", reason, { operation, table, violations: [statementViolation("missing_principal_id", reason)] });
+    }
+    if (key.scope === "agent" && !input.agentId) {
+      const reason = "A rule scopes recent_actions to the agent, but agent_id is missing. Guard denies the write.";
+      return decision(false, "missing_agent_id", reason, { operation, table, violations: [statementViolation("missing_agent_id", reason)] });
+    }
   }
   const recent = new Map<string, number>();
   if (input.frozenRecent) return { recent: input.frozenRecent, reservation: null };
@@ -323,6 +347,8 @@ async function openWindow(
         tenant: input.tenantKey,
         actor: input.actorId,
         task: input.taskId,
+        principal: input.principalId,
+        agent: input.agentId,
       }, input.windowHeld ? reserveKey : undefined));
     }
     if (input.windowHeld) return { recent, reservation: null };
@@ -338,6 +364,8 @@ async function openWindow(
         tenant: input.tenantKey ?? null,
         actor: input.actorId ?? null,
         task: input.taskId ?? null,
+        principal: input.principalId ?? null,
+        agent: input.agentId ?? null,
       })
       : null;
     return { recent, reservation };
@@ -400,6 +428,8 @@ async function enforceCaps(
       tenant: input.tenantKey,
       actor: input.actorId,
       task: input.taskId,
+      principal: input.principalId,
+      agent: input.agentId,
     };
     if (key.maxRows !== undefined) {
       const used = input.actions ? input.actions.sumRows(query, input.windowHeld ? input.decisionId ?? input.rollback?.decisionId : undefined) : 0;
@@ -568,6 +598,11 @@ async function evaluate(
           ? "A column a permission needs is missing, so Guard cannot prove the write is allowed and denies it."
           : NOT_PERMITTED;
         violations.push(statementViolation("not_permitted", reason));
+      } else if (total === 0 && allowRules.some(ruleUsesIdentity)) {
+        violations.push(statementViolation(
+          "not_permitted",
+          "Guard cannot prove an identity permission when no matching rows are visible.",
+        ));
       }
       return;
     }
@@ -988,7 +1023,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
     if (!("recent" in mainWindow)) return mainWindow;
     const mainOutcome = await evaluate(
       session,
-      { dialect, operation, rows, tables, now: input.now, recent: mainWindow.recent },
+      { dialect, operation, rows, tables, now: input.now, recent: mainWindow.recent, identity: { principalId: input.principalId ?? null, agentId: input.agentId ?? null, claims: input.identityClaims ?? {} } },
       liveTarget,
       main.usable,
       allowlist,
@@ -1027,7 +1062,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
       if (!("recent" in window)) return window;
       const outcome = await evaluate(
         session,
-        { dialect, operation: branchOperation, rows: branchRows, tables, now: input.now, recent: window.recent },
+        { dialect, operation: branchOperation, rows: branchRows, tables, now: input.now, recent: window.recent, identity: { principalId: input.principalId ?? null, agentId: input.agentId ?? null, claims: input.identityClaims ?? {} } },
         liveTarget,
         fit.usable,
         allowlist,

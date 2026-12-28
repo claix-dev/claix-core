@@ -19,6 +19,9 @@ import {
   type TenantVarsInput,
 } from "./scope-resolve.ts";
 import type { CompiledScope } from "./scope-rewrite.ts";
+import { bindIdentity, withBoundIdentity, type IdentityCall } from "../identity-bind.ts";
+import { setRequestTenant } from "../request-scope.ts";
+import type { IdentityContext } from "../identity.ts";
 
 export const RETRIEVE_MAX_BODY_BYTES = 262_144;
 const MAX_QUESTIONS = 5;
@@ -190,6 +193,18 @@ export async function retrieve(
   agent: AgentConfig,
   request: RetrieveRequest,
   tenant: RetrieveTenantInput = {},
+  identityCall: IdentityCall = {},
+): Promise<Record<string, unknown>> {
+  const identity = bindIdentity(ctx, { ...identityCall, body: identityCall.body });
+  return withBoundIdentity(ctx, identity, null, () => retrieveBound(ctx, agent, request, tenant, identity));
+}
+
+async function retrieveBound(
+  ctx: CoreContext,
+  agent: AgentConfig,
+  request: RetrieveRequest,
+  tenant: RetrieveTenantInput,
+  identity: IdentityContext,
 ): Promise<Record<string, unknown>> {
   const started = Date.now();
   if (request.kind === "questions" || agent.responseMode === "reasoned") requireLlm(ctx.env.llm);
@@ -220,6 +235,19 @@ export async function retrieve(
       "invalid_tenant_conf",
       'tenant_conf/tenant_vars are invalid. tenant_conf uses { "rules": [{ "tables": [...], "any_of": [{ "column": value }] }] }; several keys in the same object are AND.',
     );
+  }
+  setRequestTenant(identity.tenant ?? (typeof vars === "object" && vars && "tenant_id" in (vars as object) ? String((vars as { tenant_id?: unknown }).tenant_id ?? "") || null : null));
+  if (request.kind === "direct") {
+    const route = agent.routes.find((item) => item.name === request.route);
+    if (route) {
+      const names = new Set(route.variables.map((item) => item.name));
+      if (names.has("principal_id") && request.variables.principal_id === undefined && identity.principalId) {
+        request.variables.principal_id = identity.principalId;
+      }
+      if (names.has("agent_id") && request.variables.agent_id === undefined && identity.agentId) {
+        request.variables.agent_id = identity.agentId;
+      }
+    }
   }
   const scopedAgent = applyRuntimeScope(agent, scope);
   const deps: RetrieveDeps = {
@@ -253,6 +281,8 @@ export async function retrieve(
   const record = (status: "success" | "error") => ctx.tracer.write({
     kind: "retrieve",
     agent: agent.name,
+    principal: identity.principalId,
+    agent_id: identity.agentId,
     status,
     questions: incoming,
     answered: traces.filter((trace) => !trace.error).length,

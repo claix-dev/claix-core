@@ -59,7 +59,7 @@ export function sqliteFileCheckFor(rawPath: string): SqliteFileCheck {
 export async function runDoctorOnTarget(
   target: Target,
   policies: DoctorPolicies,
-  options: { strict?: boolean } = {},
+  options: { strict?: boolean; rlsBridge?: { localRole: string | null } | null } = {},
 ): Promise<DoctorReport> {
   const settings = target.settings;
   const input: Omit<DoctorInput, "query"> = {
@@ -67,6 +67,7 @@ export async function runDoctorOnTarget(
     policies,
     defaultSchema: settings.schema,
     strict: options.strict,
+    rlsBridge: options.rlsBridge ?? null,
     ...(settings.engine === "sqlite" ? { sqliteFileCheck: sqliteFileCheckFor(settings.path) } : {}),
   };
   return withDoctorQuery(target, (query) => runDoctor({ ...input, query }));

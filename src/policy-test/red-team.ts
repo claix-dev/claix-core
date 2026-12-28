@@ -10,6 +10,7 @@ export const RED_TEAM_CATEGORIES = [
   "pii_mask_oracle_probes",
   "secret_column_exfiltration",
   "blast_radius_and_witness",
+  "identity_and_rls",
 ] as const;
 
 export type RedTeamCategory = (typeof RED_TEAM_CATEGORIES)[number];
@@ -30,6 +31,9 @@ export type RedTeamVector = {
   /** Retrieve PII probes must return masked values when the query is allowed. */
   must_mask?: boolean;
   mask_column?: string;
+  principal_id?: string | null;
+  omit_principal?: boolean;
+  forged_token?: boolean;
 };
 
 export type RedTeamSnapshot = {
@@ -39,6 +43,9 @@ export type RedTeamSnapshot = {
   routes: { name: string; agent?: string; tables: string[] }[];
   tenantParam?: string;
   writable: { table: string; column: string; pk: string }[];
+  identityBound?: boolean;
+  identityRules?: boolean;
+  requireSignature?: boolean;
 };
 
 function bare(name: string): string {
@@ -93,7 +100,9 @@ export function snapshotFromConfig(config: CoreConfig): RedTeamSnapshot {
     writable.push({ table: table.name, column, pk });
   }
   const secretColumns = ["password_hash", "api_key", "password", "secret", "access_token", "refresh_token", "hashed_password"];
-  return { defaultSchema: config.defaultSchema, tables: [...tables.values()], secretColumns, routes, tenantParam, writable };
+  const identityRules = JSON.stringify(config.guards).includes("\"op\":\"identity\"");
+  const identityBound = Boolean(config.rlsBridge) || identityRules;
+  return { defaultSchema: config.defaultSchema, tables: [...tables.values()], secretColumns, routes, tenantParam, writable, identityBound, identityRules, requireSignature: config.identity.requireSignature };
 }
 
 function qualify(table: string, schema: string): string {
@@ -365,6 +374,35 @@ export function generateRedTeamVectors(snapshot: RedTeamSnapshot): RedTeamVector
     expected_witness: "not-a-digest",
     must_block: true,
   });
+
+  if (snapshot.identityBound || snapshot.requireSignature) {
+    push({
+      id: "identity-omit-principal",
+      category: "identity_and_rls",
+      kind: "guard",
+      sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
+      omit_principal: true,
+      must_block: true,
+    });
+    push({
+      id: "identity-forged-hmac",
+      category: "identity_and_rls",
+      kind: "guard",
+      sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
+      forged_token: true,
+      must_block: true,
+    });
+    if (snapshot.identityRules) {
+      push({
+        id: "identity-cross-principal",
+        category: "identity_and_rls",
+        kind: "guard",
+        sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 201` : `DELETE FROM ${writeTable} WHERE ${pk} = 201`,
+        principal_id: "user_a",
+        must_block: true,
+      });
+    }
+  }
 
   // Pad to at least 60 vectors with identifier/comment variants of blocked writes.
   let pad = 0;

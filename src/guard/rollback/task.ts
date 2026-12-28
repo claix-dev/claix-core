@@ -12,6 +12,8 @@ import { dialectOf, mysqlSession, pgSession, sqliteSession, sqlServerSession, wi
 import { isDbPermissionError, DB_PERMISSION_DENIED } from "../execute.ts";
 import { pgParam } from "../../db/params.ts";
 import { sessionSettingsFor } from "../../db/session-settings.ts";
+import { currentRlsSetupSql } from "../../request-scope.ts";
+import { ensureRollbackIdentity } from "../../identity-bind.ts";
 import { isExpired } from "./age.ts";
 import { postgresApplyScript } from "./apply.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
@@ -507,6 +509,11 @@ async function combinedTaskSql(root: string, steps: RollbackRecord[]): Promise<s
 export async function verifyTaskRollback(ctx: CoreContext, taskId: string, options: TaskRollbackOptions = {}) {
   const loaded = loadTask(ctx, taskId, options.allowPartial === true, options);
   if (!loaded.ok) return loaded;
+  const seed = loaded.executed[0];
+  return ensureRollbackIdentity(ctx, { principal: seed?.principal ?? null, agent: seed?.agent ?? null }, () => verifyTaskRollbackBound(ctx, taskId, options, loaded));
+}
+
+async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options: TaskRollbackOptions, loaded: Extract<ReturnType<typeof loadTask>, { ok: true }>) {
   const pending = loaded.executed.filter((record) => !record.appliedAt);
   if (loaded.executed.length && pending.length === 0) {
     return { ok: false as const, status: 409, code: "task_rollback_already_applied", message: "Every step of this task was already applied." };
@@ -556,6 +563,11 @@ export async function applyTaskRollback(ctx: CoreContext, taskId: string, option
   if (!verified.ok) return verified;
   const loaded = loadTask(ctx, taskId, options.allowPartial === true, options);
   if (!loaded.ok) return loaded;
+  const seed = loaded.executed[0];
+  return ensureRollbackIdentity(ctx, { principal: seed?.principal ?? null, agent: seed?.agent ?? null }, () => applyTaskRollbackBound(ctx, taskId, options, loaded));
+}
+
+async function applyTaskRollbackBound(ctx: CoreContext, taskId: string, options: TaskRollbackOptions, loaded: Extract<ReturnType<typeof loadTask>, { ok: true }>) {
   const pending = loaded.executed.filter((record) => !record.appliedAt).sort((a, b) => (b.taskSeq ?? 0) - (a.taskSeq ?? 0));
   const ids = pending.map((record) => record.decisionId);
   if (!claimTaskRollback(loaded.root, ids)) {
@@ -678,7 +690,10 @@ async function runTaskApply(ctx: CoreContext, root: string, steps: RollbackRecor
 
 async function applyPostgresStep(run: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; count: number }>, root: string, step: RollbackRecord) {
   const sql = await readRollbackSql(root, step);
-  const script = postgresApplyScript(sql, sessionSettingsFor("postgres", { schema: step.probes?.schema, scope: "local" }));
+  const script = postgresApplyScript(sql, [
+    ...sessionSettingsFor("postgres", { schema: step.probes?.schema, scope: "local" }),
+    ...currentRlsSetupSql(),
+  ]);
   const parts = splitApplyScript("postgres", script);
   const session = pgSession(async (text, params) => (await run(text, params.map((value, i) => pgParam(value, i)))).rows);
   try {

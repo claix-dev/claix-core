@@ -4,7 +4,7 @@
 // Limits are only as strong as the store is atomic. A check reads the window and
 // reserves its own slot in one synchronous step (reserve), so a concurrent check
 // already sees it. The slot is kept or dropped once the decision is final (settle).
-export type ActionScope = "global" | "tenant" | "actor" | "task";
+export type ActionScope = "global" | "tenant" | "actor" | "task" | "principal" | "agent";
 
 export type ActionEvent = {
   at: number;
@@ -15,6 +15,8 @@ export type ActionEvent = {
   tenant: string | null;
   actor: string | null;
   task?: string | null;
+  principal?: string | null;
+  agent?: string | null;
   /** Events merged into this one when old events are compacted. Absent means 1. */
   count?: number;
 };
@@ -28,6 +30,8 @@ export type ActionQuery = {
   tenant?: string | null;
   actor?: string | null;
   task?: string | null;
+  principal?: string | null;
+  agent?: string | null;
 };
 
 /** A pending event that already counts. set() fills in rows and sums once they are known. */
@@ -63,6 +67,8 @@ function matches(event: ActionEvent, query: ActionQuery, since: number): boolean
   if (query.scope === "tenant") return event.tenant === query.tenant;
   if (query.scope === "actor") return event.actor === query.actor;
   if (query.scope === "task") return (event.task ?? null) === (query.task ?? null);
+  if (query.scope === "principal") return (event.principal ?? null) === (query.principal ?? null);
+  if (query.scope === "agent") return (event.agent ?? null) === (query.agent ?? null);
   return true;
 }
 

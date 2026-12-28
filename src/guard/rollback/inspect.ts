@@ -1,6 +1,7 @@
 // Safe rollback metadata and READ ONLY verify, shared by HTTP and the CLI.
 import type { CoreContext } from "../../context.ts";
 import { withGuardSession } from "../session.ts";
+import { ensureRollbackIdentity } from "../../identity-bind.ts";
 import { isDbPermissionError, DB_PERMISSION_DENIED } from "../execute.ts";
 import {
   AmbiguousRollbackId,
@@ -130,6 +131,10 @@ export async function verifyStoredRollback(ctx: CoreContext, rawId: string): Pro
   const found = lookup(ctx, rawId);
   if ("ok" in found) return found;
   const { record } = found;
+  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent }, () => verifyStoredRollbackBound(ctx, record));
+}
+
+async function verifyStoredRollbackBound(ctx: CoreContext, record: import("./store.ts").RollbackRecord): Promise<RollbackVerifyOk | RollbackInspectFail> {
   if (record.appliedAt) {
     return {
       ok: true,

@@ -75,6 +75,8 @@ export type RollbackRecord = {
   pksHash: string | null;
   tenant: string | null;
   actor: string | null;
+  principal: string | null;
+  agent: string | null;
   probes: RollbackVerifyPlan | null;
   appliedAt: string | null;
   executionStatus: string | null;
@@ -127,6 +129,8 @@ create table if not exists rollbacks (
   pks_hash text,
   tenant text,
   actor text,
+  principal_id text,
+  agent_id text,
   probes_json text,
   applied_at text,
   execution_status text,
@@ -287,7 +291,7 @@ function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
 function ensureApplyColumns(db: DatabaseSync) {
   const names = new Set(tableColumns(db).map((column) => column.name));
   if (names.size === 0) return;
-  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key"]) {
+  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key", "principal_id", "agent_id"]) {
     if (!names.has(name)) db.exec(`alter table rollbacks add column ${name} text`);
   }
   if (!names.has("task_seq")) db.exec("alter table rollbacks add column task_seq integer");
@@ -535,6 +539,8 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
     pksHash: raw.pks_hash == null ? null : String(raw.pks_hash),
     tenant: raw.tenant == null ? null : String(raw.tenant),
     actor: raw.actor == null ? null : String(raw.actor),
+    principal: raw.principal_id == null ? null : String(raw.principal_id),
+    agent: raw.agent_id == null ? null : String(raw.agent_id),
     probes: integrity === "invalid" ? null : parseProbes(raw.probes_json),
     appliedAt: raw.applied_at == null ? null : String(raw.applied_at),
     executionStatus: raw.execution_status == null ? null : String(raw.execution_status),
@@ -578,6 +584,8 @@ export async function saveRollback(input: {
   tenant?: string | null;
   tenantId?: string | null;
   actor?: string | null;
+  principal?: string | null;
+  agent?: string | null;
   expiresAt?: string | null;
 }): Promise<RollbackRecord> {
   const root = input.root;
@@ -615,6 +623,8 @@ export async function saveRollback(input: {
     pksHash: input.pksHash ?? null,
     tenant: input.tenant ?? null,
     actor: input.actor ?? null,
+    principal: input.principal ?? null,
+    agent: input.agent ?? null,
     probes: input.artifact.probes ?? null,
     appliedAt: null,
     executionStatus: null,
@@ -718,6 +728,7 @@ export async function saveRollback(input: {
       record.taskSeq,
       record.targetKey,
     );
+    db.prepare("update rollbacks set principal_id = ?, agent_id = ? where decision_id = ?").run(record.principal, record.agent, record.decisionId);
   } catch (error) {
     try {
       unlinkSync(absolute);

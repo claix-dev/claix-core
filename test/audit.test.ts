@@ -180,6 +180,36 @@ test("emit-sql quotes a hostile identifier", () => {
   assert.match(sql, /"users""; drop table users;--"/);
 });
 
+test("emit-sql grants USAGE on every referenced PostgreSQL schema", () => {
+  const sql = emitAuditSql({
+    ok: true,
+    connection: { dialect: "postgres", server_version: "x", database: "db", current_user: "u" },
+    summary: { critical: 0, high: 0, medium: 0, info: 0, tables: 2 },
+    findings: [],
+    default_schema: "public",
+    tables: [
+      {
+        schema: "public",
+        name: "users",
+        kind: "table",
+        columns: [{ name: "id", data_type: "int", nullable: false, is_primary_key: true, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" }],
+        primary_key: ["id"],
+        foreign_keys: [],
+      },
+      {
+        schema: "shop",
+        name: "orders",
+        kind: "table",
+        columns: [{ name: "id", data_type: "int", nullable: false, is_primary_key: true, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" }],
+        primary_key: ["id"],
+        foreign_keys: [],
+      },
+    ],
+  });
+  assert.match(sql, /GRANT USAGE ON SCHEMA "public" TO claix_agent;/);
+  assert.match(sql, /GRANT USAGE ON SCHEMA "shop" TO claix_agent;/);
+});
+
 test("doctor --audit --fail-on exits 1 at the requested severity and 0 otherwise", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "claix-audit-fail-"));
   const dbFile = path.join(dir, "trap.db");

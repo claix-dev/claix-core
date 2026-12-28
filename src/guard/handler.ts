@@ -28,6 +28,9 @@ import { previewTraceMeta, retrieveMasksFor } from "./preview.ts";
 import { lookupPreview, rememberPreview } from "./preview-bind.ts";
 import { diffWitness, formatWitnessDrift } from "./witness.ts";
 import type { MaskPreset } from "../retrieve/mask.ts";
+import { bindIdentity, withBoundIdentity, type IdentityCall } from "../identity-bind.ts";
+import { setRequestTenant } from "../request-scope.ts";
+import type { IdentityContext } from "../identity.ts";
 
 const MAX_SQL_CHARS = 200_000;
 const MAX_PARAMS = 5_000;
@@ -47,6 +50,7 @@ export type GuardCallContext = {
   tenant?: GuardTenantInput;
   actorId?: string | null;
   taskId?: string | null;
+  identity?: IdentityCall;
 };
 
 export function parseCheckRequest(raw: Record<string, unknown>): CheckRequest {
@@ -181,6 +185,11 @@ function denyRollback(result: Decision, code: string, reason: string): Decision 
 }
 
 export async function checkSql(ctx: CoreContext, request: CheckRequest, call: GuardCallContext = {}): Promise<CheckResponse> {
+  const identity = bindIdentity(ctx, call.identity);
+  return withBoundIdentity(ctx, identity, null, () => checkSqlBound(ctx, request, call, identity));
+}
+
+async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: GuardCallContext, identity: IdentityContext): Promise<CheckResponse> {
   const started = Date.now();
   const decisionId = randomUUID();
   const dryRun = request.dryRun === true;
@@ -205,6 +214,7 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       latency_ms: Date.now() - started,
     };
   }
+  setRequestTenant(identity.tenant ?? tenant.tenantKey);
   const rollbackCfg = ctx.config.rollback;
   const rollbackRoot = resolveRollbackRoot(ctx.env.dataDir, rollbackCfg.dir);
   maybeAutoPrune(rollbackRoot, rollbackCfg);
@@ -238,6 +248,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     const record = found.record;
     if (record.tenantKey !== tenant.tenantKey) return earlyDeny("approval_tenant_mismatch", "That approval was granted to a different tenant.");
     if ((record.actorId ?? null) !== (call.actorId ?? null)) return earlyDeny("approval_actor_mismatch", "That approval was granted to a different actor.");
+    if (record.principalId && record.principalId !== (identity.principalId ?? null)) {
+      return earlyDeny("approval_principal_mismatch", "That approval was granted to a different principal.");
+    }
     if (record.taskId) {
       const { resolveRollbackRoot, taskHasApplied } = await import("./rollback/store.ts");
       const root = resolveRollbackRoot(ctx.env.dataDir, ctx.config.rollback.dir);
@@ -274,6 +287,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       actorId: call.actorId ?? null,
       tenantKey: tenant.tenantKey,
       taskId: call.taskId ?? request.taskId ?? null,
+      principalId: identity.principalId,
+      agentId: identity.agentId,
+      identityClaims: identity.claims,
       targetKey: target ? targetKeyOf(target.settings) : undefined,
       retrieveMasks: retrieveMaskMap(ctx),
       skipRollbackCapture: !dryRun && !!target && rules.some((rule) => rule.executeOnAllow === true),
@@ -337,6 +353,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
       createdAt: Date.now(),
       tenantKey: tenant.tenantKey,
       actorId: call.actorId ?? null,
+      principalId: identity.principalId,
+      agentId: identity.agentId,
       revision,
       ruleIds: ruleIdsOf(result),
       operation: result.operation,
@@ -379,6 +397,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
         actorId: call.actorId ?? null,
         tenantKey: tenant.tenantKey,
         taskId: call.taskId ?? request.taskId ?? null,
+        principalId: identity.principalId,
+        agentId: identity.agentId,
+        identityClaims: identity.claims,
       }, result);
     } catch (error) {
       const detail = error instanceof HttpError ? error.message : describeDbError(error).detail;
@@ -474,6 +495,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           tenant: tenant.tenantKey,
           tenantId: prepared.artifact.tenantId ?? null,
           actor: call.actorId ?? null,
+          principal: identity.principalId,
+          agent: identity.agentId,
         });
         rollbackMeta = {
           status: "ready",
@@ -575,6 +598,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
               tenant: tenant.tenantKey,
               tenantId: prepared.artifact.tenantId ?? null,
               actor: call.actorId ?? null,
+              principal: identity.principalId,
+              agent: identity.agentId,
             });
           } catch (error) {
             const detail = error instanceof Error ? error.message : "unknown";
@@ -621,6 +646,9 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
           actorId: call.actorId ?? null,
           tenantKey: tenant.tenantKey,
           taskId: call.taskId ?? request.taskId ?? null,
+          principalId: identity.principalId,
+          agentId: identity.agentId,
+          identityClaims: identity.claims,
         },
         decision: result,
         approvedRuleIds: claimed ? claimed.ruleIds : null,
@@ -654,6 +682,8 @@ export async function checkSql(ctx: CoreContext, request: CheckRequest, call: Gu
     tenant: tenant.tenantKey,
     actor: call.actorId ?? null,
     task: call.taskId ?? request.taskId ?? null,
+    principal: identity.principalId,
+    agent: identity.agentId,
     sums: result.actionSums,
     executed,
     ...(affectedRowCount !== undefined ? { affected_row_count: affectedRowCount } : {}),
