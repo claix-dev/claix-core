@@ -116,7 +116,7 @@ function tools(ctx: CoreContext, role: ApiKeyRole = "runtime") {
     {
       name: GUARD_TOOL,
       title: "Check a write before running it",
-      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. When a covering guard sets execute_on_allow, an allow verdict also runs the approved DML and returns executed: true. Otherwise run the statement only when allowed is true. When needs_approval is true a person must approve the decision_id (you cannot): tell them, then call this tool again with the same sql, params and decision_id.",
+      description: "Ask Claix Guard whether a SQL statement is allowed by the operator's rules, before running it. Works the same on PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite: INSERT, UPDATE, DELETE, and also TRUNCATE, ALTER, DROP, CREATE, RLS policies, GRANT/REVOKE and roles, MERGE/REPLACE, and functions, procedures, triggers or DO blocks. Unqualified tables use the schema in CLAIX_DB_SCHEMA. When a covering guard sets execute_on_allow, an allow verdict also runs the approved DML or managed DDL and returns executed: true. Otherwise run the statement only when allowed is true. When needs_approval is true a person must approve the decision_id (you cannot): tell them, then call this tool again with the same sql, params and decision_id.",
       inputSchema: {
         type: "object",
         properties: {

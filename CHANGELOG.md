@@ -2,6 +2,7 @@
 
 ## 0.4.3
 
+- Managed DDL execution. Schema guards (`create`, `alter`, `drop`, `truncate`, `rls_policy`, `routine`, `grant_revoke`) may set `execute_on_allow: true`. Core preflights READ ONLY, then runs the statement on `resolveDdlTarget()` (`CLAIX_DDL_DSN` when set) with `lock_timeout_ms`. `merge_replace` still rejects the flag (`execute_on_allow_unsupported_operation`). Default remains check-only.
 - One-click schema rollback for managed DDL: `CatalogWitness`, inverse SQL, `rollback_fidelity` `full` or `schema_only`. SQLite `DROP COLUMN` rebuilds the table and keeps child `CASCADE` rows, indexes and triggers.
 - Mixed DDL+DML task undo `N → 1`. PostgreSQL FORCE RLS GUCs are injected without `SET LOCAL ROLE`. `allow_partial` blocks an earlier schema undo when a later coverage gap is on the same object. Combined `?sql=1` scripts carry `schema_only` / `compensating_saga` headers.
 - Runtime vs admin API keys. Legacy `CLAIX_API_KEY` is runtime only. `CLAIX_ADMIN_API_KEY` (alias `CLAIX_ADMIN_KEY`) authors routes and guards, manages approvals, and may operate runtime. Runtime sessions never list MCP authoring tools; a direct `claix_guards_upsert` is `admin_key_required`. `claix mcp` defaults to runtime; `claix mcp --admin` enables authoring. `claix keygen --role runtime|admin` prints `claix_rt_…` / `claix_adm_…`. `claix doctor` warns when the runtime and admin secrets are the same value.

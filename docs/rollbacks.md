@@ -51,7 +51,7 @@ claix rollback task job-42 --apply --allow-partial
 
 When `rls_bridge` is on, verify and apply restore the `principal_id` and `claims` stored on the artifact if the operator omits `--principal-id`. A different `--principal-id` is `rollback_principal_mismatch`. User B cannot apply User A's artifact or task.
 
-MCP: `claix_verify_task_rollback` `{ "task_id": "job-42" }` and `claix_apply_task_rollback` `{ "task_id": "job-42", "allow_partial": true, "allow_lossy": false }`. HTTP task apply stays operator-only and requires `rollback.allow_apply: true`.
+MCP: `claix_verify_task_rollback` `{ "task_id": "job-42" }` and `claix_apply_task_rollback` `{ "task_id": "job-42", "allow_partial": true, "allow_lossy": false }`. HTTP and MCP task apply accept a runtime or admin key and require `rollback.allow_apply: true`.
 
 ## Managed schema rollback
 

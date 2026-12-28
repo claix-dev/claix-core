@@ -27,6 +27,19 @@
       ],
       "environmentVariables": [
         {
+          "name": "CLAIX_API_KEY",
+          "description": "Runtime API key for HTTP /check-sql, /retrieve, /mcp and rollback. At least 16 characters. A legacy key is always runtime, never admin.",
+          "format": "string",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "CLAIX_ADMIN_API_KEY",
+          "description": "Optional admin API key for authoring, approvals and data-map. Must differ from CLAIX_API_KEY. CLAIX_ADMIN_KEY is a legacy alias.",
+          "format": "string",
+          "isSecret": true
+        },
+        {
           "name": "CLAIX_CONFIG_DIR",
           "description": "Folder with guards, routes, and agents YAML. Default ./claix.",
           "format": "string"
@@ -128,6 +141,19 @@
         }
       ],
       "environmentVariables": [
+        {
+          "name": "CLAIX_API_KEY",
+          "description": "Runtime API key for HTTP /check-sql, /retrieve, /mcp and rollback. At least 16 characters. A legacy key is always runtime, never admin.",
+          "format": "string",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "CLAIX_ADMIN_API_KEY",
+          "description": "Optional admin API key for authoring, approvals and data-map. Must differ from CLAIX_API_KEY. CLAIX_ADMIN_KEY is a legacy alias.",
+          "format": "string",
+          "isSecret": true
+        },
         {
           "name": "CLAIX_CONFIG_DIR",
           "description": "Folder with guards, routes, and agents YAML. The image default is /claix.",
