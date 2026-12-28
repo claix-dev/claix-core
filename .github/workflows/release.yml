@@ -23,7 +23,7 @@ jobs:
           test "$TAG" = "$PKG" || { echo "tag $TAG != package.json $PKG"; exit 1; }
           test "$TAG" = "$SRC" || { echo "tag $TAG != src/version.ts $SRC"; exit 1; }
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -88,7 +88,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
