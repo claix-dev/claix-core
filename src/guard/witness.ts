@@ -216,7 +216,7 @@ export function hashWitness(
   operation: string,
   columns: string[],
   rows: WitnessRow[],
-  bind: { statement?: string | null; tenant?: string | null } = {},
+  bind: { statement?: string | null; tenant?: string | null; principal?: string | null } = {},
 ): string {
   const ordered = [...rows].sort((a, b) => pkKey(a.pk).localeCompare(pkKey(b.pk)));
   const body = JSON.stringify({
@@ -225,6 +225,7 @@ export function hashWitness(
     operation,
     statement: bind.statement ?? null,
     tenant: bind.tenant ?? null,
+    principal: bind.principal ?? null,
     columns,
     rows: ordered.map((row) => ({ pk: row.pk, cols: columns.map((name) => row.cols[name] ?? null) })),
   });
@@ -275,6 +276,7 @@ export function witnessFromRows(input: {
   mode?: WitnessMode;
   statement?: string | null;
   tenant?: string | null;
+  principal?: string | null;
 }): StateWitness | null {
   const mode = input.mode ?? "scoped";
   const columns = scopedWitnessColumns(input.rules, input.live, input.analysis, input.dialect, input.tenantColumns ?? [], mode);
@@ -311,7 +313,7 @@ export function witnessFromRows(input: {
   });
   const table = `${input.live.schema}.${input.live.name}`;
   return {
-    hash: hashWitness(mode, table, input.analysis.operation, columns, rows, { statement: input.statement, tenant: input.tenant }),
+    hash: hashWitness(mode, table, input.analysis.operation, columns, rows, { statement: input.statement, tenant: input.tenant, principal: input.principal }),
     mode,
     columns,
     rows,

@@ -20,6 +20,7 @@ import {
 } from "./scope-resolve.ts";
 import type { CompiledScope } from "./scope-rewrite.ts";
 import { bindIdentity, withBoundIdentity, type IdentityCall } from "../identity-bind.ts";
+import { emitOtlpSpan } from "../telemetry/otlp.ts";
 import { setRequestTenant } from "../request-scope.ts";
 import type { IdentityContext } from "../identity.ts";
 
@@ -296,6 +297,19 @@ async function retrieveBound(
       const trace = await retriever.direct(request.route, request.variables, request.question);
       traces.push(trace);
       const traceId = record(trace.error ? "error" : "success");
+      emitOtlpSpan({
+        name: "claix.retrieve",
+        startMs: started,
+        endMs: Date.now(),
+        ok: !trace.error,
+        attributes: {
+          "db.system": target.settings.engine,
+          "claix.operation": "retrieve",
+          "claix.verdict": trace.error ? "error" : "success",
+          "claix.principal_id": identity.principalId,
+          "claix.agent_id": identity.agentId,
+        },
+      });
       ctx.log.info("retrieve.answered", { agent: scopedAgent.name, route: trace.route, mode: "direct", ok: !trace.error, ms: Date.now() - started });
       if (trace.error) throw new HttpError(502, "query_failed", trace.error, { trace_id: traceId, ...(request.explain ? { explain: explainOf(trace) } : {}) });
       const value = scopedAgent.responseMode === "raw" ? trace.value as Record<string, unknown> : { value: trace.value };
@@ -310,6 +324,19 @@ async function retrieveBound(
   }
   const failed = traces.some((trace) => trace.error);
   const traceId = record(failed ? "error" : "success");
+  emitOtlpSpan({
+    name: "claix.retrieve",
+    startMs: started,
+    endMs: Date.now(),
+    ok: !failed,
+    attributes: {
+      "db.system": target.settings.engine,
+      "claix.operation": "retrieve",
+      "claix.verdict": failed ? "error" : "success",
+      "claix.principal_id": identity.principalId,
+      "claix.agent_id": identity.agentId,
+    },
+  });
   ctx.log.info("retrieve.answered", { agent: scopedAgent.name, questions: traces.length, failed: traces.filter((trace) => trace.error).length, ms: Date.now() - started });
   const masked = [...new Set(traces.flatMap((trace) => trace.masked_columns))].sort((left, right) => left.localeCompare(right));
   return {

@@ -31,6 +31,7 @@ import type { MaskPreset } from "../retrieve/mask.ts";
 import { bindIdentity, withBoundIdentity, type IdentityCall } from "../identity-bind.ts";
 import { setRequestTenant } from "../request-scope.ts";
 import type { IdentityContext } from "../identity.ts";
+import { emitOtlpSpan } from "../telemetry/otlp.ts";
 
 const MAX_SQL_CHARS = 200_000;
 const MAX_PARAMS = 5_000;
@@ -497,6 +498,7 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
           actor: call.actorId ?? null,
           principal: identity.principalId,
           agent: identity.agentId,
+          claims: identity.claims,
         });
         rollbackMeta = {
           status: "ready",
@@ -600,6 +602,7 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
               actor: call.actorId ?? null,
               principal: identity.principalId,
               agent: identity.agentId,
+              claims: identity.claims,
             });
           } catch (error) {
             const detail = error instanceof Error ? error.message : "unknown";
@@ -690,6 +693,25 @@ async function checkSqlBound(ctx: CoreContext, request: CheckRequest, call: Guar
     ...(dryRun ? { dry_run: true } : {}),
     ...previewTraceMeta(result.changesPreview),
   }, decisionId);
+  emitOtlpSpan({
+    name: executed ? "claix.guard.execute" : "claix.guard.check",
+    startMs: started,
+    endMs: Date.now(),
+    ok: result.allowed || result.needsApproval,
+    attributes: {
+      "db.system": target?.settings.engine ?? dialect,
+      "claix.operation": result.operation,
+      "claix.verdict": result.allowed ? "allow" : result.needsApproval ? "needs_approval" : "deny",
+      "claix.code": result.code,
+      "claix.task_id": call.taskId ?? request.taskId ?? null,
+      "claix.tenant": tenant.tenantKey,
+      "claix.principal_id": identity.principalId,
+      "claix.agent_id": identity.agentId,
+      "claix.expected_rows": result.rowCount,
+      "claix.executed": executed,
+      "claix.rollback_id": rollbackMeta?.id ?? null,
+    },
+  });
   traced = true;
   ctx.log.info("guard.decided", {
     allowed: result.allowed,

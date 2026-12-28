@@ -17,6 +17,8 @@ import {
 } from "../src/identity.ts";
 import { forbiddenGucName, rlsBridgeSetupSql } from "../src/rls-bridge.ts";
 import { currentRlsSetupSql } from "../src/request-scope.ts";
+import { generateRedTeamVectors, snapshotFromConfig } from "../src/policy-test/red-team.ts";
+import { runRedTeam } from "../src/red-team-run.ts";
 
 const SECRET = "identity-secret-16";
 
@@ -226,4 +228,35 @@ test("recent_actions scope principal and agent fail closed and count separately"
     deny_when: { op: "lt", left: { op: "recent_actions", window_seconds: 3600, same_table: true, scope: "agent" }, right: { op: "lit", type: "number", value: "5" } },
   })]);
   assert.equal(agentMissing.code, "missing_agent_id");
+});
+
+test("red-team emits and blocks identity spoofing vectors", async () => {
+  const dir = configWith({
+    "identity.yaml": "require_signature: true\nhmac_secret_env: CLAIX_IDENTITY_SECRET\n",
+    "rls_bridge.yaml": "preset: supabase\n",
+    "routes/orders.yaml": "kind: open\ntables:\n  - name: customer_orders\n    columns: [id, user_id, status]\n",
+    "agents/shop.yaml": "status: active\nroutes: [orders]\n",
+    "guards/orders.yaml": `
+operation: update
+rules:
+  - id: own
+    title: own
+    applies_to: customer_orders
+    effect: allow
+    allow_when:
+      op: eq
+      left: { op: col, row: old, column: user_id }
+      right: { op: identity, field: principal_id }
+    deny_message: no
+`,
+  });
+  const loaded = loadConfig(dir, "public");
+  const vectors = generateRedTeamVectors(snapshotFromConfig(loaded));
+  for (const id of ["identity-omit-principal", "identity-forged-hmac", "identity-expired-hmac", "identity-tampered-hmac", "identity-mismatch-header", "identity-alg-none", "identity-cross-principal"]) {
+    assert.equal(vectors.some((vector) => vector.id === id), true, id);
+  }
+  const report = await runRedTeam(loaded);
+  const identity = report.cases.filter((item) => item.category === "identity_and_rls");
+  assert.equal(identity.length >= 6, true);
+  assert.equal(identity.every((item) => item.ok), true, JSON.stringify(identity, null, 2));
 });

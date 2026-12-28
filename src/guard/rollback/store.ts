@@ -77,6 +77,7 @@ export type RollbackRecord = {
   actor: string | null;
   principal: string | null;
   agent: string | null;
+  claims: Record<string, string | number | boolean>;
   probes: RollbackVerifyPlan | null;
   appliedAt: string | null;
   executionStatus: string | null;
@@ -131,6 +132,7 @@ create table if not exists rollbacks (
   actor text,
   principal_id text,
   agent_id text,
+  claims_json text,
   probes_json text,
   applied_at text,
   execution_status text,
@@ -266,11 +268,12 @@ const MAC_FIELDS = [
 
 const MAC_FIELDS_V2 = [...MAC_FIELDS, "invariants_json", "tenant_id"] as const;
 const MAC_FIELDS_V3 = [...MAC_FIELDS_V2, "task_id", "task_seq", "target_key"] as const;
+const MAC_FIELDS_V4 = [...MAC_FIELDS_V3, "principal_id", "agent_id", "claims_json"] as const;
 
-function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 | 3 = 1): string {
-  const names = version === 3 ? MAC_FIELDS_V3 : version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
+function macOf(key: Buffer, raw: Record<string, unknown>, version: 1 | 2 | 3 | 4 = 1): string {
+  const names = version === 4 ? MAC_FIELDS_V4 : version === 3 ? MAC_FIELDS_V3 : version === 2 ? MAC_FIELDS_V2 : MAC_FIELDS;
   const fields = names.map((name) => raw[name] == null ? null : String(raw[name]));
-  const label = version === 3 ? "claix-rollback-v3" : version === 2 ? "claix-rollback-v2" : "claix-rollback-v1";
+  const label = version === 4 ? "claix-rollback-v4" : version === 3 ? "claix-rollback-v3" : version === 2 ? "claix-rollback-v2" : "claix-rollback-v1";
   return createHmac("sha256", key).update(JSON.stringify([label, ...fields])).digest("hex");
 }
 
@@ -291,7 +294,7 @@ function tableColumns(db: DatabaseSync): { name: string; pk: number }[] {
 function ensureApplyColumns(db: DatabaseSync) {
   const names = new Set(tableColumns(db).map((column) => column.name));
   if (names.size === 0) return;
-  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key", "principal_id", "agent_id"]) {
+  for (const name of ["applied_at", "execution_status", "applying_at", "expires_at", "preimage_verified", "mac", "invariants_json", "tenant_id", "task_id", "target_key", "principal_id", "agent_id", "claims_json"]) {
     if (!names.has(name)) db.exec(`alter table rollbacks add column ${name} text`);
   }
   if (!names.has("task_seq")) db.exec("alter table rollbacks add column task_seq integer");
@@ -502,6 +505,21 @@ function parseProbes(raw: unknown): RollbackVerifyPlan | null {
   }
 }
 
+function parseClaimsJson(raw: unknown): Record<string, string | number | boolean> {
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string | number | boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") out[key] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 function parseInvariants(raw: unknown): import("./invariants.ts").RollbackInvariant[] | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
@@ -515,9 +533,10 @@ function parseInvariants(raw: unknown): import("./invariants.ts").RollbackInvari
 function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
   const decisionId = String(raw.decision_id);
   const mac = typeof raw.mac === "string" ? raw.mac : null;
+  const macRawRow = { ...raw, claims_json: raw.claims_json == null || raw.claims_json === "" ? "{}" : raw.claims_json };
   const integrity = mac === null
     ? "missing"
-    : sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
+    : sameHex(mac, macOf(key, macRawRow, 4)) || sameHex(mac, macOf(key, raw, 3)) || sameHex(mac, macOf(key, raw, 2)) || sameHex(mac, macOf(key, raw, 1))
       ? "ok"
       : "invalid";
   const verified = typeof raw.preimage_verified === "string" &&
@@ -541,6 +560,7 @@ function rowOf(raw: Record<string, unknown>, key: Buffer): RollbackRecord {
     actor: raw.actor == null ? null : String(raw.actor),
     principal: raw.principal_id == null ? null : String(raw.principal_id),
     agent: raw.agent_id == null ? null : String(raw.agent_id),
+    claims: parseClaimsJson(raw.claims_json),
     probes: integrity === "invalid" ? null : parseProbes(raw.probes_json),
     appliedAt: raw.applied_at == null ? null : String(raw.applied_at),
     executionStatus: raw.execution_status == null ? null : String(raw.execution_status),
@@ -586,6 +606,7 @@ export async function saveRollback(input: {
   actor?: string | null;
   principal?: string | null;
   agent?: string | null;
+  claims?: Record<string, string | number | boolean> | null;
   expiresAt?: string | null;
 }): Promise<RollbackRecord> {
   const root = input.root;
@@ -625,6 +646,7 @@ export async function saveRollback(input: {
     actor: input.actor ?? null,
     principal: input.principal ?? null,
     agent: input.agent ?? null,
+    claims: input.claims ?? {},
     probes: input.artifact.probes ?? null,
     appliedAt: null,
     executionStatus: null,
@@ -663,7 +685,10 @@ export async function saveRollback(input: {
     task_id: record.taskId,
     task_seq: record.taskSeq,
     target_key: record.targetKey,
-  }, 3);
+    principal_id: record.principal,
+    agent_id: record.agent,
+    claims_json: JSON.stringify(record.claims ?? {}),
+  }, 4);
 
   try {
     const db = openIndex(root);
@@ -728,7 +753,7 @@ export async function saveRollback(input: {
       record.taskSeq,
       record.targetKey,
     );
-    db.prepare("update rollbacks set principal_id = ?, agent_id = ? where decision_id = ?").run(record.principal, record.agent, record.decisionId);
+    db.prepare("update rollbacks set principal_id = ?, agent_id = ?, claims_json = ? where decision_id = ?").run(record.principal, record.agent, JSON.stringify(record.claims ?? {}), record.decisionId);
   } catch (error) {
     try {
       unlinkSync(absolute);
@@ -994,6 +1019,9 @@ function macRaw(record: RollbackRecord, probesJson: string | null, invariantsJso
     task_id: record.taskId,
     task_seq: record.taskSeq,
     target_key: record.targetKey,
+    principal_id: record.principal,
+    agent_id: record.agent,
+    claims_json: JSON.stringify(record.claims ?? {}),
   };
 }
 
@@ -1099,7 +1127,7 @@ export function recordTaskWrite(root: string, input: {
         const probesJson = record.probes ? JSON.stringify(record.probes) : (raw.probes_json == null ? null : String(raw.probes_json));
         const invariantsJson = record.invariants ? JSON.stringify(record.invariants) : (raw.invariants_json == null ? null : String(raw.invariants_json));
         db.prepare("update rollbacks set task_id = ?, task_seq = ?, target_key = ?, mac = ? where decision_id = ?")
-          .run(input.taskId, taskSeq, input.targetKey, macOf(key, macRaw(record, probesJson, invariantsJson), 3), input.decisionId);
+          .run(input.taskId, taskSeq, input.targetKey, macOf(key, macRaw(record, probesJson, invariantsJson), 4), input.decisionId);
       }
     }
     db.exec("commit");

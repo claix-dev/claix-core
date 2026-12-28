@@ -40,8 +40,8 @@ Usage:
   claix rollback list     List saved rollback scripts (.claix/rollbacks)
   claix rollback show <id>
   claix rollback verify <id>
-  claix rollback apply <id> --yes
-  claix rollback task <task_id>
+  claix rollback apply <id> --yes [--principal-id <id>] [--agent-id <id>]
+  claix rollback task <task_id> [--principal-id <id>] [--agent-id <id>]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -410,7 +410,16 @@ async function doctor(argv: string[]) {
     const info = describeDbError(error);
     return fail("connection_failed", `doctor could not inspect the database (${info.code}): ${info.message}`);
   }
-  process.stdout.write(json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorReport(report));
+  const { redactOtlpHeaders } = await import("./telemetry/otlp.ts");
+  const telemetry = config.telemetry.endpoint
+    ? { otlp_endpoint: config.telemetry.endpoint, headers: redactOtlpHeaders(config.telemetry.headers), include_sql: config.telemetry.includeSql }
+    : null;
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ ...report, telemetry }, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatDoctorReport(report));
+    if (telemetry) process.stdout.write(`telemetry otlp ${telemetry.otlp_endpoint} headers=${JSON.stringify(telemetry.headers)}\n`);
+  }
   process.exitCode = doctorExitCode(report, strict);
 }
 
@@ -429,8 +438,8 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   claix rollback list [--table <name>] [--last <n>]
   claix rollback show <id>
   claix rollback verify <id> [--json]
-  claix rollback apply <id> --yes [--json]
-  claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json]
+  claix rollback apply <id> --yes [--json] [--principal-id <id>] [--agent-id <id>]
+  claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--json] [--principal-id <id>] [--agent-id <id>]
   claix rollback rm <id>
   claix rollback prune --older-than <duration>
   claix rollback clear
@@ -520,6 +529,8 @@ async function rollbackCommand(cwd: string, argv: string[]) {
         apply: { type: "boolean" },
         "allow-partial": { type: "boolean" },
         json: { type: "boolean" },
+        "principal-id": { type: "string" },
+        "agent-id": { type: "string" },
       },
       allowPositionals: true,
     });
@@ -535,8 +546,13 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
     const ctx = createContext(env, config, tracer, log);
     const task = await import("./guard/rollback/task.ts");
+    const { bindIdentity, withBoundIdentity } = await import("./identity-bind.ts");
+    const cliIdentity = args.values["principal-id"] || args.values["agent-id"]
+      ? bindIdentity(ctx, { principalId: args.values["principal-id"] ?? null, agentId: args.values["agent-id"] ?? null }, { requirePrincipal: false })
+      : null;
+    const withCliIdentity = <T>(work: () => T) => cliIdentity ? withBoundIdentity(ctx, cliIdentity, cliIdentity.tenant, work) : work();
     if (args.values.apply) {
-      const result = await task.applyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true, requireAllowApply: false });
+      const result = await withCliIdentity(() => task.applyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true, requireAllowApply: false }));
       await tracer.close();
       if (!result.ok) {
         if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
@@ -555,7 +571,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
       process.stdout.write(shown.sql ?? "");
       return;
     }
-    const verified = await task.verifyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true });
+    const verified = await withCliIdentity(() => task.verifyTaskRollback(ctx, taskId, { allowPartial: args.values["allow-partial"] === true }));
     await tracer.close();
     if (args.values.json) {
       process.stdout.write(JSON.stringify({ ...shown, verify: verified }) + "\n");
@@ -568,7 +584,7 @@ async function rollbackCommand(cwd: string, argv: string[]) {
   if (action === "apply") {
     const args = parseArgs({
       args: argv.slice(1),
-      options: { json: { type: "boolean" }, yes: { type: "boolean" } },
+      options: { json: { type: "boolean" }, yes: { type: "boolean" }, "principal-id": { type: "string" }, "agent-id": { type: "string" } },
       allowPositionals: true,
     });
     const id = args.positionals[0];
@@ -580,7 +596,13 @@ async function rollbackCommand(cwd: string, argv: string[]) {
     const tracer = new Tracer(env.dataDir, env.traces, (message) => log.warn("trace", { message }));
     const ctx = createContext(env, config, tracer, log);
     const { applyRollback } = await import("./guard/rollback/apply.ts");
-    const result = await applyRollback(ctx, id, { requireAllowApply: false });
+    const { bindIdentity, withBoundIdentity } = await import("./identity-bind.ts");
+    const cliIdentity = args.values["principal-id"] || args.values["agent-id"]
+      ? bindIdentity(ctx, { principalId: args.values["principal-id"] ?? null, agentId: args.values["agent-id"] ?? null }, { requirePrincipal: false })
+      : null;
+    const result = await (cliIdentity
+      ? withBoundIdentity(ctx, cliIdentity, cliIdentity.tenant, () => applyRollback(ctx, id, { requireAllowApply: false }))
+      : applyRollback(ctx, id, { requireAllowApply: false }));
     if (!result.ok) {
       if (args.values.json) process.stdout.write(JSON.stringify(result) + "\n");
       fatal(result.code, [result.message, ...(result.drifted ? [JSON.stringify(result.drifted)] : [])]);
@@ -675,6 +697,8 @@ async function start() {
         ctx.approvals.close();
         const { closeRollbackStores } = await import("./guard/rollback/store.ts");
         closeRollbackStores();
+        const { flushOtlp } = await import("./telemetry/otlp.ts");
+        await flushOtlp();
         await tracer.close();
         process.exit(0);
       })();

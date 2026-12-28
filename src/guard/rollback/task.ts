@@ -14,6 +14,7 @@ import { pgParam } from "../../db/params.ts";
 import { sessionSettingsFor } from "../../db/session-settings.ts";
 import { currentRlsSetupSql } from "../../request-scope.ts";
 import { ensureRollbackIdentity } from "../../identity-bind.ts";
+import { emitOtlpSpan } from "../../telemetry/otlp.ts";
 import { isExpired } from "./age.ts";
 import { postgresApplyScript } from "./apply.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
@@ -510,7 +511,7 @@ export async function verifyTaskRollback(ctx: CoreContext, taskId: string, optio
   const loaded = loadTask(ctx, taskId, options.allowPartial === true, options);
   if (!loaded.ok) return loaded;
   const seed = loaded.executed[0];
-  return ensureRollbackIdentity(ctx, { principal: seed?.principal ?? null, agent: seed?.agent ?? null }, () => verifyTaskRollbackBound(ctx, taskId, options, loaded));
+  return ensureRollbackIdentity(ctx, { principal: seed?.principal ?? null, agent: seed?.agent ?? null, claims: seed?.claims }, () => verifyTaskRollbackBound(ctx, taskId, options, loaded));
 }
 
 async function verifyTaskRollbackBound(ctx: CoreContext, taskId: string, options: TaskRollbackOptions, loaded: Extract<ReturnType<typeof loadTask>, { ok: true }>) {
@@ -564,7 +565,7 @@ export async function applyTaskRollback(ctx: CoreContext, taskId: string, option
   const loaded = loadTask(ctx, taskId, options.allowPartial === true, options);
   if (!loaded.ok) return loaded;
   const seed = loaded.executed[0];
-  return ensureRollbackIdentity(ctx, { principal: seed?.principal ?? null, agent: seed?.agent ?? null }, () => applyTaskRollbackBound(ctx, taskId, options, loaded));
+  return ensureRollbackIdentity(ctx, { principal: seed?.principal ?? null, agent: seed?.agent ?? null, claims: seed?.claims }, () => applyTaskRollbackBound(ctx, taskId, options, loaded));
 }
 
 async function applyTaskRollbackBound(ctx: CoreContext, taskId: string, options: TaskRollbackOptions, loaded: Extract<ReturnType<typeof loadTask>, { ok: true }>) {
@@ -576,6 +577,19 @@ async function applyTaskRollbackBound(ctx: CoreContext, taskId: string, options:
   try {
     await runTaskApply(ctx, loaded.root, pending);
     markTaskRollbackApplied(loaded.root, ids, new Date().toISOString());
+    emitOtlpSpan({
+      name: "claix.rollback.task_apply",
+      startMs: Date.now(),
+      endMs: Date.now(),
+      ok: true,
+      attributes: {
+        "claix.operation": "rollback.task_apply",
+        "claix.verdict": "applied",
+        "claix.task_id": taskId,
+        "claix.principal_id": pending[0]?.principal ?? null,
+        "claix.agent_id": pending[0]?.agent ?? null,
+      },
+    });
     const skipped = skippedSteps(loaded.writes);
     return {
       ok: true as const,

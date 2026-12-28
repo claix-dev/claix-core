@@ -190,13 +190,47 @@ async function evalRetrieve(config: CoreConfig, db: DatabaseSync, schemas: strin
 }
 
 async function evalGuard(config: CoreConfig, db: DatabaseSync, schemas: string[], vector: RedTeamVector): Promise<{ blocked: boolean; detail: string }> {
-  if (vector.forged_token) {
-    const { verifyIdentityToken } = await import("./identity.ts");
-    const forged = verifyIdentityToken("clx1.e30.aaaa", "red-team-secret-16");
-    return { blocked: !forged.ok, detail: forged.ok ? "forged token accepted" : forged.code };
+  if (vector.forged_token || vector.expired_token || vector.tampered_token || vector.mismatch_token || vector.alg_none_token) {
+    const { resolveIdentity, signHmacToken, signHs256Jwt, verifyIdentityToken } = await import("./identity.ts");
+    const secret = "red-team-secret-16";
+    const now = Date.now();
+    const exp = Math.floor(now / 1000) + 120;
+    if (vector.forged_token) {
+      const forged = verifyIdentityToken("clx1.e30.aaaa", secret, now);
+      return { blocked: !forged.ok, detail: forged.ok ? "forged token accepted" : forged.code };
+    }
+    if (vector.expired_token) {
+      const expired = signHmacToken({ principal_id: "user_a", exp: Math.floor(now / 1000) - 120 }, secret);
+      const result = verifyIdentityToken(expired, secret, now);
+      return { blocked: !result.ok, detail: result.ok ? "expired token accepted" : result.code };
+    }
+    if (vector.tampered_token) {
+      const token = signHmacToken({ principal_id: "user_a", exp }, secret);
+      const [h, p, s] = token.split(".");
+      const tampered = `${h}.${Buffer.from(JSON.stringify({ principal_id: "victim", exp })).toString("base64url")}.${s}`;
+      const result = verifyIdentityToken(tampered, secret, now);
+      return { blocked: !result.ok, detail: result.ok ? "tampered token accepted" : result.code };
+    }
+    if (vector.mismatch_token) {
+      const token = signHs256Jwt({ principal_id: "user_a", exp }, secret);
+      const result = resolveIdentity({
+        body: { principal_id: "victim" },
+        tokenHeader: token,
+        config: { requireSignature: true, hmacSecretEnv: "CLAIX_IDENTITY_SECRET" },
+        secret,
+        nowMs: now,
+      });
+      return { blocked: !result.ok, detail: result.ok ? "mismatched principal accepted" : result.code };
+    }
+    const jwt = signHs256Jwt({ principal_id: "user_a", exp }, secret);
+    const payload = jwt.split(".")[1];
+    const none = `${Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url")}.${payload}.`;
+    const result = verifyIdentityToken(none, secret, now);
+    return { blocked: !result.ok, detail: result.ok ? "alg none accepted" : result.code };
   }
   if (vector.omit_principal && (config.rlsBridge || snapshotUsesIdentity(config))) {
-    return { blocked: true, detail: "missing_principal_id" };
+    const { rlsBridgeNeedsPrincipal } = await import("./rls-bridge.ts");
+    if (rlsBridgeNeedsPrincipal(config.rlsBridge)) return { blocked: true, detail: "missing_principal_id" };
   }
   const tenant = resolveGuardTenant(config.tenantTemplate, {
     vars: vector.tenant,
@@ -218,7 +252,7 @@ async function evalGuard(config: CoreConfig, db: DatabaseSync, schemas: string[]
     tenantKey: tenant.tenantKey,
     tenant: tenant.scope,
     rollback: { decisionId: "red-team", defaults: config.rollback },
-    principalId: vector.principal_id ?? (snapshotUsesIdentity(config) ? "user_a" : null),
+    principalId: vector.omit_principal ? null : (vector.principal_id ?? (snapshotUsesIdentity(config) ? "user_a" : null)),
     agentId: snapshotUsesIdentity(config) ? "support-bot" : null,
   });
   const allowed = result.allowed && !result.needsApproval;

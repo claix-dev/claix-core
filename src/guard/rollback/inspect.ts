@@ -131,7 +131,7 @@ export async function verifyStoredRollback(ctx: CoreContext, rawId: string): Pro
   const found = lookup(ctx, rawId);
   if ("ok" in found) return found;
   const { record } = found;
-  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent }, () => verifyStoredRollbackBound(ctx, record));
+  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent, claims: record.claims }, () => verifyStoredRollbackBound(ctx, record));
 }
 
 async function verifyStoredRollbackBound(ctx: CoreContext, record: import("./store.ts").RollbackRecord): Promise<RollbackVerifyOk | RollbackInspectFail> {

@@ -30,6 +30,7 @@ import { probeInvariants } from "./invariants.ts";
 import { sessionSettingsFor } from "../../db/session-settings.ts";
 import { currentRlsSetupSql } from "../../request-scope.ts";
 import { ensureRollbackIdentity } from "../../identity-bind.ts";
+import { emitOtlpSpan } from "../../telemetry/otlp.ts";
 import { verifyRollbackPlan } from "./verify.ts";
 import { isStructural } from "../statements.ts";
 import { splitApplyScript, splitInvariants } from "./apply-txn.ts";
@@ -312,7 +313,7 @@ export async function applyRollback(
     return { ok: false, status: 404, code: "rollback_not_found", message: `No rollback matches "${id}".` };
   }
   const record = found;
-  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent }, () => applyRollbackBound(ctx, record, options));
+  return ensureRollbackIdentity(ctx, { principal: record.principal, agent: record.agent, claims: record.claims }, () => applyRollbackBound(ctx, record, options));
 }
 
 async function applyRollbackBound(
@@ -557,6 +558,23 @@ async function applyRollbackBound(
       table: record.tableName,
       rows: record.rowCount,
       status: "applied",
+    });
+    emitOtlpSpan({
+      name: "claix.rollback.apply",
+      startMs: Date.now(),
+      endMs: Date.now(),
+      ok: true,
+      attributes: {
+        "db.system": record.dialect,
+        "claix.operation": "rollback.apply",
+        "claix.verdict": "applied",
+        "claix.principal_id": record.principal,
+        "claix.agent_id": record.agent,
+        "claix.expected_rows": record.rowCount,
+        "claix.rollback_id": record.id,
+        "claix.task_id": record.taskId,
+        "claix.tenant": record.tenant,
+      },
     });
     return { ok: true, decision_id: record.decisionId, id: record.id, status: "applied", rows: record.rowCount };
   };

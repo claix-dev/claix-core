@@ -77,6 +77,9 @@ export function emitAuditSql(report: AuditReport): string {
       "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
       "",
     );
+    if (report.rls_bridge?.local_role === "authenticated") {
+      lines.push('GRANT "authenticated" TO "claix_agent";', "");
+    }
   } else if (dialect === "mysql" || dialect === "mariadb") {
     lines.push(
       "CREATE USER IF NOT EXISTS 'claix_agent'@'%' IDENTIFIED BY 'change-me';",
@@ -89,11 +92,6 @@ export function emitAuditSql(report: AuditReport): string {
       "  CREATE USER [claix_agent] WITHOUT LOGIN;",
       "",
     );
-    for (const name of schemas) {
-      if (name.toLowerCase() === "dbo") continue;
-      lines.push(`GRANT SELECT ON SCHEMA::${auditQuote(dialect, name)} TO [claix_agent];`);
-    }
-    if (schemas.some((name) => name.toLowerCase() !== "dbo")) lines.push("");
   } else {
     lines.push("-- SQLite has no roles. Restrict the process to a read-only file or a dedicated copy.", "");
   }
@@ -103,7 +101,13 @@ export function emitAuditSql(report: AuditReport): string {
     if (!cols.length) continue;
     const target = auditQualify(dialect, table.schema ?? schema, table.name, schema);
     const quoted = cols.map((column) => auditQuote(dialect, column)).join(", ");
-    if (dialect === "postgres") lines.push(`GRANT SELECT (${quoted}) ON ${target} TO claix_agent;`);
+    if (dialect === "postgres") {
+      lines.push(`GRANT SELECT (${quoted}) ON ${target} TO claix_agent;`);
+      if (report.rls_bridge?.local_role === "authenticated") {
+        lines.push(`GRANT USAGE ON SCHEMA ${auditQuote(dialect, table.schema ?? schema)} TO authenticated;`);
+        lines.push(`GRANT SELECT (${quoted}) ON ${target} TO authenticated;`);
+      }
+    }
     else if (dialect === "mysql" || dialect === "mariadb") lines.push(`GRANT SELECT (${quoted}) ON ${target} TO 'claix_agent'@'%';`);
     else if (dialect === "sqlserver") lines.push(`GRANT SELECT ON ${target} (${quoted}) TO [claix_agent];`);
     else lines.push(`-- SELECT ${quoted} ON ${target}`);
@@ -160,6 +164,21 @@ export function emitAuditConfig(report: AuditReport): EmittedFile[] {
       rollback: { enabled: true, dir: ".claix/rollbacks", max_rows: 500, max_capture_bytes: 33554432, retention_days: 7, max_storage_mb: 100, allow_apply: false },
     }),
   });
+  if (report.rls_bridge?.preset === "supabase") {
+    files.push({
+      path: "rls_bridge.yaml",
+      content: yamlDump({
+        preset: "supabase",
+        ...(report.rls_bridge.local_role ? { local_role: report.rls_bridge.local_role } : {}),
+        require_principal: true,
+      }),
+    });
+  } else if (report.rls_bridge && Object.keys(report.rls_bridge.set_local).length) {
+    files.push({
+      path: "rls_bridge.yaml",
+      content: yamlDump({ set_local: report.rls_bridge.set_local, require_principal: true }),
+    });
+  }
 
   for (const table of tables) {
     const ref = tableRef(table, schema);

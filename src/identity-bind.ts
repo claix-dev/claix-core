@@ -57,7 +57,7 @@ export function withBoundIdentity<T>(
 
 export function ensureRollbackIdentity<T>(
   ctx: CoreContext,
-  stored: { principal: string | null; agent: string | null },
+  stored: { principal: string | null; agent: string | null; claims?: Record<string, string | number | boolean> },
   work: () => T,
 ): T {
   const current = currentRequestScope();
@@ -66,18 +66,27 @@ export function ensureRollbackIdentity<T>(
       throw new HttpError(403, "rollback_principal_mismatch", "That rollback belongs to a different principal.");
     }
     if (ctx.config.rlsBridge && ctx.config.rlsBridge.requirePrincipal && !current.identity.principalId && !stored.principal) {
-      throw new HttpError(403, "missing_principal_id", "rls_bridge requires principal_id before Claix opens the database.");
+      throw new HttpError(403, "missing_principal_id", "rls_bridge requires principal_id. Pass --principal-id or x-claix-principal-id, or apply an artifact that recorded the original principal.");
     }
     if (!current.identity.principalId && stored.principal) {
       return runWithRequestScope({
-        identity: { ...current.identity, principalId: stored.principal, agentId: current.identity.agentId ?? stored.agent },
+        identity: {
+          ...current.identity,
+          principalId: stored.principal,
+          agentId: current.identity.agentId ?? stored.agent,
+          claims: Object.keys(current.identity.claims).length ? current.identity.claims : (stored.claims ?? {}),
+        },
         tenant: current.tenant,
         rlsBridge: current.rlsBridge,
       }, work);
     }
     return work();
   }
-  const identity = bindIdentity(ctx, { principalId: stored.principal, agentId: stored.agent }, { requirePrincipal: Boolean(ctx.config.rlsBridge?.requirePrincipal) });
+  const identity = bindIdentity(ctx, {
+    principalId: stored.principal,
+    agentId: stored.agent,
+    body: stored.claims && Object.keys(stored.claims).length ? { claims: stored.claims } : undefined,
+  }, { requirePrincipal: Boolean(ctx.config.rlsBridge?.requirePrincipal) });
   return withBoundIdentity(ctx, identity, identity.tenant, work);
 }
 

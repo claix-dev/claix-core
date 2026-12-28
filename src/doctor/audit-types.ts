@@ -18,6 +18,15 @@ export type AuditConnection = {
   current_user: string;
 };
 
+export type AuditRlsBridge = {
+  supabase: boolean;
+  preset: "supabase" | null;
+  set_local: Record<string, string>;
+  local_role: string | null;
+  protected_tables: string[];
+  unprotected_public: string[];
+};
+
 export type AuditReport = {
   ok: boolean;
   connection: AuditConnection;
@@ -25,6 +34,7 @@ export type AuditReport = {
   findings: AuditFinding[];
   tables: IntrospectedTable[];
   default_schema: string;
+  rls_bridge?: AuditRlsBridge | null;
 };
 
 export type AuditInput = {

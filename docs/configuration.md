@@ -23,6 +23,7 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks cloud metadata addresses: `169.254.0.0/16` (also as `::169.254...` and NAT64), Alibaba `100.100.100.200`, Azure `168.63.129.16`, `192.0.0.192`. |
 | `USER_LLM_KEY` / `_FILE` | Optional. Required only for questions, reasoned answers, `/guards/author`, and `/data-map`. |
 | `USER_LLM_MODEL`, `USER_LLM_BASE_URL`, `USER_LLM_PROVIDER` | Override the detected provider. `sk-ant-` is Anthropic, `AIza` is Gemini, `sk-` is OpenAI. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | Optional OTLP/HTTP JSON traces. Headers (API keys) are redacted in logs and `claix doctor`. YAML `telemetry.otlp_endpoint` is the file equivalent. |
 
 `CLAIX_GUARD_UNMATCHED` is accepted so older env files still boot. It does not change a decision. A statement is allowed only when a permission covers it, which is the same rule Claix Cloud uses.
 
@@ -96,6 +97,14 @@ local_role: authenticated
 ```
 
 GUC names must match `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+$`. `search_path`, `role`, `statement_timeout` and other server GUCs are `forbidden_guc_name`. `claix doctor` reports `rls_bridge_bypassed_by_role` when the connection role is `SUPERUSER` or `BYPASSRLS`.
+
+Zero-config Supabase: `claix doctor --audit --dsn "$DATABASE_URL" --out-sql ./claix_agent.sql --out-config ./claix`. The scan notes tables already protected by `auth.uid()` and public tables that still have RLS off. `--emit-config` writes `rls_bridge.yaml` (`preset: supabase`, `local_role: authenticated` when that role exists). `--emit-sql` adds `GRANT "authenticated" TO "claix_agent"` so `SET LOCAL ROLE` succeeds. A standard Postgres policy that reads `current_setting('app.user_id')` emits the matching `set_local` map instead.
+
+Rollback artifacts store `principal_id`, `agent_id` and `claims`. `User B` cannot apply `User A`'s artifact or task (`rollback_principal_mismatch`). The local operator may run `claix rollback apply <id> --yes` or `claix rollback task <task_id> --apply` with no `--principal-id`: Core restores the identity recorded on the artifact. Passing a different `--principal-id` is refused. `state_witness` includes `principal_id` when it is present, so another principal cannot reuse `expected_witness`. Approvals already refuse a redeem whose `principal_id` changed.
+
+## OpenTelemetry (`OTLP/HTTP JSON`)
+
+Optional. No `@opentelemetry/*` packages. Set `telemetry.otlp_endpoint` in `claix/telemetry.yaml`, or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`. `OTEL_EXPORTER_OTLP_HEADERS` carries collector API keys and is redacted in logs. Spans: `claix.retrieve`, `claix.guard.check`, `claix.guard.execute`, `claix.rollback.apply`, `claix.rollback.task_apply`. An inbound W3C `traceparent` (`00-<traceId>-<spanId>-<flags>`) becomes the parent. Attributes include `db.system`, `claix.operation`, `claix.verdict`, `claix.code`, `claix.task_id`, `claix.tenant`, `claix.principal_id`, `claix.agent_id`, `claix.expected_rows`, `claix.executed`, `claix.rollback_id`. SQL text, parameters, DSNs and row payloads stay out unless `include_sql: true`. Export is fire-and-forget with a bounded queue; a collector `500` or timeout never fails the request.
 
 ## Rollback archive (`claix/rollback.yaml`)
 

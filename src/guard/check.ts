@@ -1168,6 +1168,7 @@ async function decide(input: CheckInput, reserveKey: string): Promise<Decision> 
           mode: witnessModeOf(main.usable),
           statement: hashStatement(input.sql, input.params),
           tenant: input.tenantKey ?? null,
+          principal: input.principalId ?? null,
         });
       } else {
         pksHash = await cappedPksHash(session, dialect, liveTarget, rows, operation);

@@ -4,6 +4,7 @@ import type { CoreConfig } from "./config/index.ts";
 import type { Target } from "./db/target.ts";
 import type { CoreEnv, LogLevel } from "./env.ts";
 import { configureCatalogCache } from "./catalog/cache.ts";
+import { configureOtlp } from "./telemetry/otlp.ts";
 import { ApprovalStore } from "./guard/approval.ts";
 import type { Tracer } from "./trace.ts";
 
@@ -35,6 +36,7 @@ export function createLogger(level: LogLevel, write: (line: string) => void = (l
 
 export function createContext(env: CoreEnv, config: CoreConfig, tracer: Tracer, log: Logger): CoreContext {
   configureCatalogCache({ ttlMs: env.catalogCacheTtlMs });
+  configureOtlp(config.telemetry);
   const approvals = new ApprovalStore(path.join(env.dataDir, "approvals.sqlite"));
   if (!approvals.persistent) log.warn("approvals.not_persistent", { detail: "CLAIX_DATA_DIR is not writable: pending approvals live in memory and are lost on restart." });
   return { env, config, tracer, log, target: env.db ? { settings: env.db, policy: env.ssrf } : null, approvals };

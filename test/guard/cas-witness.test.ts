@@ -122,8 +122,11 @@ test("canonical witness cells do not collide and bind statement plus tenant", ()
   const a = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "aaa", tenant: "t1" });
   const b = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "bbb", tenant: "t1" });
   const c = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "aaa", tenant: "t2" });
+  const d = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "aaa", tenant: "t1", principal: "user_a" });
+  const e = hashWitness("scoped", "public.orders", "update", ["id", "status"], rows, { statement: "aaa", tenant: "t1", principal: "user_b" });
   assert.notEqual(a, b);
   assert.notEqual(a, c);
+  assert.notEqual(d, e);
 });
 
 test("appendCasPredicate keeps RETURNING after the tuple predicate", () => {

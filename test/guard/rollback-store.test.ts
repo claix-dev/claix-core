@@ -206,6 +206,23 @@ test("index rows are MAC-protected; tampered rows are flagged and their paths ne
     editIndex(root, "update rollbacks set mac = null where decision_id = ?", legacy);
     assert.equal(findRollback(root, legacy)?.integrity, "missing");
     assert.ok(saved.relativePath);
+
+    const claimed = "aaaa3333-0000-4000-8000-000000000003";
+    await saveRollback({
+      root,
+      decisionId: claimed,
+      capturedAt: "2020-01-01T12:00:00.000Z",
+      operation: "update",
+      table: "public.orders",
+      dialect: "postgres",
+      artifact: { sql: "UPDATE public.orders SET amount = 1 WHERE id = 2;", scope: "rows", rowCount: 1 },
+      principal: "user_a",
+      agent: "support-bot",
+      claims: { plan: "pro" },
+    });
+    assert.equal(findRollback(root, claimed)?.integrity, "ok");
+    editIndex(root, "update rollbacks set claims_json = ? where decision_id = ?", JSON.stringify({ plan: "admin" }), claimed);
+    assert.equal(findRollback(root, claimed)?.integrity, "invalid");
   } finally {
     closeRollbackStore(root);
     rmSync(root, { recursive: true, force: true });

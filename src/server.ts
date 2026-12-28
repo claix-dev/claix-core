@@ -16,6 +16,7 @@ import { errorBody, HttpError, readBodyLimited, readJsonObject } from "./http.ts
 import { resolveLlm } from "./llm.ts";
 import { findAgent, parseRetrieveRequest, retrieve, RETRIEVE_MAX_BODY_BYTES, tenantFromBody, type RetrieveTenantInput } from "./retrieve/handler.ts";
 import { VERSION } from "./version.ts";
+import { runWithTraceparent } from "./telemetry/otlp.ts";
 
 function readTenantHeader(name: string, header: (name: string) => string | undefined): RetrieveTenantInput {
   const text = header(name)?.trim();
@@ -105,6 +106,8 @@ export function createApp(ctx: CoreContext) {
   const agentDigest = digest(ctx.env.apiKey);
   const adminDigest = ctx.env.adminKey ? digest(ctx.env.adminKey) : null;
   const app = new Hono();
+
+  app.use(async (c, next) => runWithTraceparent(c.req.header("traceparent"), () => next()));
 
   app.onError((error, c) => {
     if (error instanceof HttpError) return c.json(errorBody(error), error.status as 400);

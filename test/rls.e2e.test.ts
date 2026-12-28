@@ -144,7 +144,9 @@ test("postgres RLS bridge isolates principals on a reused pool", { skip: !enable
     const rollbackId = updated.body.rollback?.id ?? updated.body.decision_id;
     const verified = await callAdmin("POST", `/rollback/${rollbackId}/verify`, {}, asUser(USER_A));
     assert.equal(verified.status, 200, JSON.stringify(verified.body));
-    const applied = await callAdmin("POST", `/rollback/${rollbackId}/apply`, { confirm: true }, asUser(USER_A));
+    const stealBeforeApply = await callAdmin("POST", `/rollback/${rollbackId}/apply`, { confirm: true }, asUser(USER_B));
+    assert.equal(stealBeforeApply.status, 403, JSON.stringify(stealBeforeApply.body));
+    const applied = await callAdmin("POST", `/rollback/${rollbackId}/apply`, { confirm: true });
     assert.equal(applied.status, 200, JSON.stringify(applied.body));
 
     const stealRollback = await callAdmin("POST", `/rollback/${rollbackId}/apply`, { confirm: true }, asUser(USER_B));
@@ -155,6 +157,30 @@ test("postgres RLS bridge isolates principals on a reused pool", { skip: !enable
     assert.equal(bUpdated.body.executed, true);
     const stealB = await callAdmin("POST", `/rollback/${bUpdated.body.rollback?.id ?? bUpdated.body.decision_id}/apply`, { confirm: true }, asUser(USER_A));
     assert.notEqual(stealB.status, 200);
+
+    const preview = await call("POST", "/check-sql", { sql: "update customer_orders set status = 'hold' where id = 1", dry_run: true }, undefined, asUser(USER_A));
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    assert.equal(typeof preview.body.state_witness, "string");
+    const hijack = await call("POST", "/check-sql", {
+      sql: "update customer_orders set status = 'hold' where id = 1",
+      expected_witness: preview.body.state_witness,
+    }, undefined, asUser(USER_B));
+    assert.equal(hijack.body.allowed, false, JSON.stringify(hijack.body));
+
+    const taskHeaders = { ...asUser(USER_A), "x-claix-task-id": "rls-task-1" };
+    const step1 = await call("POST", "/check-sql", { sql: "update customer_orders set status = 'paid' where id = 1" }, undefined, taskHeaders);
+    assert.equal(step1.body.executed, true, JSON.stringify(step1.body));
+    const step2 = await call("POST", "/check-sql", { sql: "update customer_orders set status = 'hold' where id = 1" }, undefined, taskHeaders);
+    assert.equal(step2.body.executed, true, JSON.stringify(step2.body));
+    const stealTask = await callAdmin("POST", "/rollback/task/rls-task-1/apply", { confirm: true }, asUser(USER_B));
+    assert.equal(stealTask.status, 403, JSON.stringify(stealTask.body));
+    const taskVerify = await callAdmin("POST", "/rollback/task/rls-task-1/verify", {});
+    assert.equal(taskVerify.status, 200, JSON.stringify(taskVerify.body));
+    const taskApply = await callAdmin("POST", "/rollback/task/rls-task-1/apply", { confirm: true });
+    assert.equal(taskApply.status, 200, JSON.stringify(taskApply.body));
+    const restored = await call("POST", "/retrieve/shop", { route: "orders" }, undefined, asUser(USER_A));
+    assert.equal(restored.status, 200, JSON.stringify(restored.body));
+    assert.equal(restored.body.rows[0]?.status, "open");
 
     const boom = await call("POST", "/check-sql", { sql: "update customer_orders set status = 'paid' where id = 999" }, undefined, asUser(USER_A));
     assert.equal(boom.body.executed, false);

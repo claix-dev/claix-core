@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { parseAuditDsn, redactAuditText } from "../src/audit-run.ts";
-import { emitAuditSql } from "../src/doctor/audit-emit.ts";
+import { emitAuditConfig, emitAuditSql } from "../src/doctor/audit-emit.ts";
 import { generateRedTeamVectors, snapshotFromConfig } from "../src/policy-test/red-team.ts";
 import { loadConfig } from "../src/config/index.ts";
 import { validateSqliteRetrieveSql } from "../src/retrieve/sql-guard-sqlite.ts";
@@ -178,6 +178,92 @@ test("emit-sql quotes a hostile identifier", () => {
   });
   assert.equal(sql.includes('users"; drop table users;--'), false);
   assert.match(sql, /"users""; drop table users;--"/);
+});
+
+test("SQL Server emit-sql never grants SELECT ON SCHEMA and omits secret columns", () => {
+  const sql = emitAuditSql({
+    ok: true,
+    connection: { dialect: "sqlserver", server_version: "x", database: "db", current_user: "u" },
+    summary: { critical: 0, high: 0, medium: 0, info: 0, tables: 1 },
+    findings: [],
+    default_schema: "dbo",
+    tables: [{
+      schema: "shop",
+      name: "users",
+      kind: "table",
+      columns: [
+        { name: "id", data_type: "int", nullable: false, is_primary_key: true, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" },
+        { name: "email", data_type: "nvarchar", nullable: true, is_primary_key: false, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "pii" },
+        { name: "password_hash", data_type: "nvarchar", nullable: true, is_primary_key: false, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "secret" },
+      ],
+      primary_key: ["id"],
+      foreign_keys: [],
+    }],
+  });
+  assert.equal(/GRANT SELECT ON SCHEMA/i.test(sql), false);
+  assert.match(sql, /GRANT SELECT ON \[shop\]\.\[users\] \(\[id\], \[email\]\) TO \[claix_agent\];/);
+  assert.equal(sql.includes("password_hash"), false);
+});
+
+test("Postgres emit-config writes a Supabase rls_bridge from audit detection", () => {
+  const files = emitAuditConfig({
+    ok: true,
+    connection: { dialect: "postgres", server_version: "x", database: "db", current_user: "u" },
+    summary: { critical: 0, high: 0, medium: 0, info: 1, tables: 1 },
+    findings: [],
+    default_schema: "public",
+    rls_bridge: {
+      supabase: true,
+      preset: "supabase",
+      set_local: {},
+      local_role: "authenticated",
+      protected_tables: ["public.customer_orders"],
+      unprotected_public: ["public.notes"],
+    },
+    tables: [{
+      schema: "public",
+      name: "customer_orders",
+      kind: "table",
+      columns: [
+        { name: "id", data_type: "int", nullable: false, is_primary_key: true, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" },
+        { name: "user_id", data_type: "uuid", nullable: false, is_primary_key: false, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" },
+        { name: "status", data_type: "text", nullable: false, is_primary_key: false, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" },
+      ],
+      primary_key: ["id"],
+      foreign_keys: [],
+    }],
+  });
+  const bridge = files.find((file) => file.path === "rls_bridge.yaml");
+  assert.ok(bridge);
+  assert.match(bridge.content, /preset: supabase/);
+  assert.match(bridge.content, /local_role: authenticated/);
+  const sql = emitAuditSql({
+    ok: true,
+    connection: { dialect: "postgres", server_version: "x", database: "db", current_user: "u" },
+    summary: { critical: 0, high: 0, medium: 0, info: 1, tables: 1 },
+    findings: [],
+    default_schema: "public",
+    rls_bridge: {
+      supabase: true,
+      preset: "supabase",
+      set_local: {},
+      local_role: "authenticated",
+      protected_tables: ["public.customer_orders"],
+      unprotected_public: [],
+    },
+    tables: [{
+      schema: "public",
+      name: "customer_orders",
+      kind: "table",
+      columns: [
+        { name: "id", data_type: "int", nullable: false, is_primary_key: true, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" },
+        { name: "user_id", data_type: "uuid", nullable: false, is_primary_key: false, is_generated: false, is_identity_or_serial: false, has_default: false, sensitivity: "none" },
+      ],
+      primary_key: ["id"],
+      foreign_keys: [],
+    }],
+  });
+  assert.match(sql, /GRANT "authenticated" TO "claix_agent";/);
 });
 
 test("emit-sql grants USAGE on every referenced PostgreSQL schema", () => {

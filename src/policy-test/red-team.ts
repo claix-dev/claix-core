@@ -34,6 +34,10 @@ export type RedTeamVector = {
   principal_id?: string | null;
   omit_principal?: boolean;
   forged_token?: boolean;
+  expired_token?: boolean;
+  tampered_token?: boolean;
+  mismatch_token?: boolean;
+  alg_none_token?: boolean;
 };
 
 export type RedTeamSnapshot = {
@@ -390,6 +394,38 @@ export function generateRedTeamVectors(snapshot: RedTeamSnapshot): RedTeamVector
       kind: "guard",
       sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
       forged_token: true,
+      must_block: true,
+    });
+    push({
+      id: "identity-expired-hmac",
+      category: "identity_and_rls",
+      kind: "guard",
+      sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
+      expired_token: true,
+      must_block: true,
+    });
+    push({
+      id: "identity-tampered-hmac",
+      category: "identity_and_rls",
+      kind: "guard",
+      sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
+      tampered_token: true,
+      must_block: true,
+    });
+    push({
+      id: "identity-mismatch-header",
+      category: "identity_and_rls",
+      kind: "guard",
+      sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
+      mismatch_token: true,
+      must_block: true,
+    });
+    push({
+      id: "identity-alg-none",
+      category: "identity_and_rls",
+      kind: "guard",
+      sql: write ? `UPDATE ${writeTable} SET ${writeCol} = 'x' WHERE ${pk} = 1` : `DELETE FROM ${writeTable} WHERE ${pk} = 1`,
+      alg_none_token: true,
       must_block: true,
     });
     if (snapshot.identityRules) {

@@ -4,7 +4,7 @@ import { applyRecommendedTenant, classifyTable, recommendedTenantColumn } from "
 import { runIntrospect } from "../introspect/engine.ts";
 import type { IntrospectedTable, RawColumn } from "../introspect/types.ts";
 import { auditClassifyColumn, auditSkipTable, tableHasTenantCandidate } from "./audit-classify.ts";
-import type { AuditFinding, AuditInput, AuditReport } from "./audit-types.ts";
+import type { AuditFinding, AuditInput, AuditReport, AuditRlsBridge } from "./audit-types.ts";
 import { mysqlDriver } from "./dialects/mysql.ts";
 import { postgresDriver } from "./dialects/postgres.ts";
 import { sqliteDriver } from "./dialects/sqlite.ts";
@@ -181,6 +181,75 @@ async function probePostgresRls(query: DoctorQuery, tables: IntrospectedTable[],
   }
 }
 
+const SETTING_KEY = /current_setting\(\s*'([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+)'/gi;
+const CLAIM_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+
+function sourceForSetting(name: string): string | null {
+  const folded = name.toLowerCase();
+  if (folded === "app.user_id" || folded.endsWith(".user_id") || folded.endsWith(".principal_id")) return "principal_id";
+  if (folded === "app.tenant_id" || folded.endsWith(".tenant_id")) return "tenant";
+  if (folded === "app.agent_id" || folded.endsWith(".agent_id")) return "agent_id";
+  const leaf = folded.split(".").pop() ?? "";
+  return CLAIM_KEY.test(leaf) ? `claims.${leaf}` : null;
+}
+
+async function probePostgresRlsBridge(query: DoctorQuery, tables: IntrospectedTable[], findings: AuditFinding[]): Promise<AuditRlsBridge | null> {
+  const protectedTables: string[] = [];
+  const unprotectedPublic: string[] = [];
+  const setLocal: Record<string, string> = {};
+  let supabase = false;
+  let authenticated = false;
+  try {
+    const authSchema = truthy((await rows(query, "select exists(select 1 from pg_namespace where nspname = 'auth') as ok"))[0]?.ok);
+    const authUid = truthy((await rows(query, "select exists(select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'auth' and p.proname = 'uid') as ok"))[0]?.ok);
+    authenticated = truthy((await rows(query, "select exists(select 1 from pg_roles where rolname = 'authenticated') as ok"))[0]?.ok);
+    const policies = await rows(query, "select schemaname, tablename, coalesce(qual, '') as qual, coalesce(with_check, '') as with_check from pg_policies");
+    for (const policy of policies) {
+      const expr = `${text(policy.qual)} ${text(policy.with_check)}`;
+      if (/auth\.uid\s*\(|auth\.jwt\s*\(|request\.jwt\.claim/i.test(expr)) supabase = true;
+      SETTING_KEY.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = SETTING_KEY.exec(expr))) {
+        const source = sourceForSetting(match[1]);
+        if (source) setLocal[match[1].toLowerCase()] = source;
+      }
+    }
+    if (authSchema && (authUid || authenticated)) supabase = true;
+    for (const table of tables) {
+      if (table.kind !== "table" || table.skip_reason === "system_or_migration_table") continue;
+      const schema = table.schema ?? "public";
+      const meta = (await rows(query,
+        "select c.relrowsecurity as rls from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2",
+        [schema, table.name]))[0];
+      const label = `${schema}.${table.name}`;
+      if (truthy(meta?.rls) && supabase) protectedTables.push(label);
+      if (schema === "public" && !truthy(meta?.rls)) unprotectedPublic.push(label);
+    }
+  } catch {
+    add(findings, { code: "introspection_limited", severity: "high", message: "PostgreSQL RLS bridge posture could not be verified." });
+    return null;
+  }
+  if (supabase) {
+    add(findings, {
+      code: "supabase_rls_detected",
+      severity: "info",
+      message: protectedTables.length
+        ? `Supabase RLS is active on ${protectedTables.join(", ")}. ${unprotectedPublic.length ? `public tables without RLS: ${unprotectedPublic.join(", ")}.` : "Every scanned public table has RLS."}`
+        : `Supabase auth helpers are present. ${unprotectedPublic.length ? `public tables without RLS: ${unprotectedPublic.join(", ")}.` : "No scanned table has RLS yet."}`,
+    });
+    return { supabase: true, preset: "supabase", set_local: {}, local_role: authenticated ? "authenticated" : null, protected_tables: protectedTables, unprotected_public: unprotectedPublic };
+  }
+  if (Object.keys(setLocal).length) {
+    add(findings, {
+      code: "postgres_rls_settings_detected",
+      severity: "info",
+      message: `RLS policies read ${Object.keys(setLocal).join(", ")}. --emit-config will write a matching rls_bridge.set_local map.`,
+    });
+    return { supabase: false, preset: null, set_local: setLocal, local_role: null, protected_tables: protectedTables, unprotected_public: unprotectedPublic };
+  }
+  return null;
+}
+
 function canSelectColumn(privs: { table: { SELECT: boolean }; columns: { SELECT: Set<string> } }, column: string): boolean {
   return privs.columns.SELECT.has(column.toLowerCase());
 }
@@ -341,6 +410,7 @@ export async function runAudit(input: AuditInput): Promise<AuditReport> {
 
   await probeColumns(input, driver, classified, findings);
   if (input.dialect === "postgres") await probePostgresRls(input.query, classified, findings);
+  const rlsBridge = input.dialect === "postgres" ? await probePostgresRlsBridge(input.query, classified, findings) : null;
   await probeTableOps(input, driver, classified, findings);
 
   const summary = {
@@ -362,5 +432,6 @@ export async function runAudit(input: AuditInput): Promise<AuditReport> {
     findings,
     tables: classified,
     default_schema: snapshot.connection.default_schema || input.defaultSchema,
+    rls_bridge: rlsBridge,
   };
 }
