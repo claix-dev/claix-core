@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4
+
+- Publish the current GitHub README and `why-claix.md` on npm. Runtime, Guard, Rollback and Retrieve are unchanged from 0.4.3.
+
 ## 0.4.3
 
 - Managed DDL execution. Schema guards (`create`, `alter`, `drop`, `truncate`, `rls_policy`, `routine`, `grant_revoke`) may set `execute_on_allow: true`. Core preflights READ ONLY, then runs the statement on `resolveDdlTarget()` (`CLAIX_DDL_DSN` when set) with `lock_timeout_ms`. `merge_replace` still rejects the flag (`execute_on_allow_unsupported_operation`). Default remains check-only.

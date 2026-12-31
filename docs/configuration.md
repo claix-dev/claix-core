@@ -266,7 +266,7 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 
 A runtime key on an admin route gets `403 admin_key_required`. Without an admin key those routes answer `403 admin_disabled`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`). `claix mcp` is runtime unless started with `--admin`. HTTP keys arrive as `x-api-key` or `Authorization: Bearer`. `GET /health` needs no key. `GET /status` accepts either key and never prints secrets.
 
-Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.3` (`npx @claix-dev/core@0.4.3`, `ghcr.io/claix-dev/claix-core:0.4.3`).
+Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.4` (`npx @claix-dev/core@0.4.4`, `ghcr.io/claix-dev/claix-core:0.4.4`).
 
 ## `claix init --introspect`
 

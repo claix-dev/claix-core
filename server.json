@@ -2,19 +2,19 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.claix-dev/claix-core",
   "title": "Claix Core",
-  "description": "Guard first, Rollback second, Retrieve third — SQL firewall and scoped reads for agents. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite.",
+  "description": "Self-hosted SQL firewall for AI agents with 1-click row, schema, and task undo. PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite.",
   "websiteUrl": "https://www.claix.dev",
   "repository": {
     "url": "https://github.com/claix-dev/claix-core",
     "source": "github"
   },
-  "version": "0.4.3",
+  "version": "0.4.4",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@claix-dev/core",
-      "version": "0.4.3",
+      "version": "0.4.4",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -130,7 +130,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/claix-dev/claix-core:0.4.3",
+      "identifier": "ghcr.io/claix-dev/claix-core:0.4.4",
       "transport": {
         "type": "stdio"
       },

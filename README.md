@@ -158,7 +158,7 @@ Generate separated keys first with `npx @claix-dev/core keygen --role runtime` (
   "mcpServers": {
     "claix": {
       "command": "npx",
-      "args": ["-y", "@claix-dev/core@0.4.3", "mcp"],
+      "args": ["-y", "@claix-dev/core@0.4.4", "mcp"],
       "env": {
         "CLAIX_API_KEY": "claix_rt_replace_with_runtime_key",
         "CLAIX_CONFIG_DIR": "/absolute/path/to/claix",
@@ -328,7 +328,7 @@ Mount your YAML policies read-only (`:ro`) and mount a writable volume on `/data
 ```yaml
 services:
   claix:
-    image: ghcr.io/claix-dev/claix-core:0.4.3
+    image: ghcr.io/claix-dev/claix-core:0.4.4
     command: ["serve"]
     environment:
       CLAIX_API_KEY: ${CLAIX_API_KEY}
