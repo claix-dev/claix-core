@@ -2,7 +2,38 @@
 
 Retrieve answers reads. An agent is one file, `claix/agents/<name>.yaml`, and callers use `POST /retrieve/<name>`. Request shape, PII masks and MCP `UNTRUSTED_DATA` are in [retrieve.md](retrieve.md). `claix init --introspect` can draft those files from the live catalog: safe columns only, and a dynamic `scope` when a tenant column is shared. Review the draft before a caller uses it. See [cli.md](cli.md#claix-init---introspect).
 
-`response_mode` is `raw` (return rows) or `reasoned` (type the answer with your model). Legacy YAML values `bruto` / `razonada` still load as aliases.
+`response_mode` is `raw` (return rows) or `reasoned` (type the answer with your model). Legacy YAML values `bruto` / `rows` load as `raw`; `razonada` loads as `reasoned`.
+
+## Agent file fields
+
+| Field | Purpose |
+| --- | --- |
+| `display_name` | Human label. Defaults to the file name. |
+| `description` | Short text shown in MCP `tools/list`. |
+| `business_prompt` | Optional business context for the model. Aliases: `bussines_prompt`, `prompt`. |
+| `routes` | 1–50 route names. Each name must have `routes/<name>.yaml`. |
+| `response_mode` | `raw` or `reasoned`. |
+| `call_limit` | `{ period: day\|week\|month\|unlimited, limit }` or a number plus `call_limit_period`. |
+| `status` / `enabled` | `paused` or `enabled: false` takes the agent out of service. |
+| `scope_mode` | `static`, `dynamic`, or omitted (inferred from `scope`). |
+| `scope` | Row filter. Static needs concrete values. Dynamic may use `$placeholders`. |
+
+A scope rule lists `tables` and `any_of`. Keys in one `any_of` object are AND; objects in the list are OR. Each object names 1–5 columns. At most 20 rules and 64 values of up to 200 characters.
+
+## Route file fields
+
+| Field | Purpose |
+| --- | --- |
+| `kind` | `open` or `fixed`. Inferred from `fixed_sql` when omitted. |
+| `description` | Shown to the model and in MCP. |
+| `rules` | Optional extra instructions for open routes. |
+| `tables` | Up to 30 tables. Each table lists `columns` (names or objects with `type`, `mask`, …). |
+| `masks` | Table-level or route-level PII presets. |
+| `fixed_sql` | One `SELECT` with `:name` placeholders. |
+| `fixed_variables` | Names (and optional descriptions) for those placeholders. |
+| `trigger_questions` | Optional sample questions. |
+
+Unqualified table names resolve to `CLAIX_DB_SCHEMA`.
 
 ## Multi-tenant scope
 
@@ -109,7 +140,8 @@ When a raw response used a mask, `POST /retrieve/:agent` adds `masked_columns`: 
 | Body | Model key | What comes back |
 | --- | --- | --- |
 | `{ "route", "variables" }` on a raw agent | Not used | `{ route, rows, truncated, trace_id }` |
-| `{ "question" }`, an open route, or reasoned | `USER_LLM_KEY` required | One answer per question, up to 5 |
+| `{ "question", "format"? }` | `USER_LLM_KEY` required | One answer |
+| `{ "questions": [ … ] }` | `USER_LLM_KEY` required | One answer per question, up to 5 |
 | `tenant_vars` / `tenant_conf` | — | Only when `scope_mode` is `dynamic` |
 
-`"explain": true` adds the SQL. `call_limit` caps calls per period. `status: paused` takes the agent out of service. Guard stays one policy for the whole deployment: every `claix/guards/*.yaml` applies to every `POST /check-sql`.
+`"explain": true` adds how the answer was produced. Identity fields match `/check-sql`. `call_limit` caps calls per period. `status: paused` takes the agent out of service. Guard stays one policy for the whole deployment: every `claix/guards/*.yaml` applies to every `POST /check-sql`. Full request notes: [retrieve.md](retrieve.md).

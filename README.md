@@ -45,14 +45,14 @@ Your agent talks to **Claix** over **MCP, HTTP, or CLI**. Claix enforces your ru
 
 ### 1. Retrieve — Typed, Multi-Tenant Reads With SQL-Level PII Masking
 Give agents live customer context without exposing `SELECT *` or your full database schema.
-* **Out-of-band multi-tenant isolation:** Tenant variables arrive from your backend headers or env—never from untrusted LLM tool arguments—and are baked into derived-table subqueries on every visible table. Even `WHERE 1=1` stays locked to that tenant.
+* **Out-of-band multi-tenant isolation:** MCP keeps tenant filters out of tool arguments. HTTP Retrieve may also send `tenant_vars` / `tenant_conf` in the JSON body. Those values are baked into derived-table subqueries on every visible table, so `WHERE 1=1` stays locked to that tenant.
 * **Predictable, structured outputs & column allowlists:** Fixed routes bind `:name` parameters safely as literals; open routes allow only a single `sql-guard`-validated `SELECT` over explicit projections—returning structured rows tagged with `UNTRUSTED_DATA` over MCP so stored text is treated strictly as data, not prompt instructions.
 * **Probe-proof PII masking:** Built-in column masks (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite sensitive fields *inside* the derived subquery projection, so outer `WHERE` / `LIKE` filters cannot probe raw values via side-channels.
 
 ### 2. Guard — Live Blast-Radius, Query-Plan & Lock Preflights
 Inspect what a write or migration actually touches *before* it commits—with zero LLM calls.
 * **AST + live-row simulation (`POST /check-sql` / `claix_preview_write`):** Parses the dialect AST, simulates affected rows in a `READ ONLY` preflight, checks query plans (`plan_guard` blocks full-table scans, excessive plan cost, unindexed FKs, and volatile functions like `random()` in `WHERE`), and returns a redacted `before → after` `changes_preview` (up to 10 rows) plus a SHA-256 `state_witness`.
-* **Sliding-window loop & budget caps (`recent_actions`):** Cap cumulative rows mutated or numeric column sums (`max_rows`, `max_sum`) across a `task`, `actor`, `tenant`, or `global` window so a stuck retry loop cannot drain 500 rows one by one.
+* **Sliding-window loop & budget caps (`recent_actions`):** Cap cumulative rows mutated or numeric column sums (`max_rows`, `max_sum`) across a `task`, `actor`, `tenant`, `principal`, `agent`, or `global` window so a stuck retry loop cannot drain 500 rows one by one. `scope: task` needs `task_id`; `scope: principal` needs `principal_id`; `scope: agent` needs `agent_id`.
 * **Three execution modes:**
   1. **Read-Only Advisory (`execute_on_allow: false`, default):** Claix connects in `READ ONLY` mode and returns the verdict, `expected_row_count`, and `state_witness`; your app executes the write.
   2. **Managed CAS Execution (`execute_on_allow: true` on DML):** Claix re-verifies inside a `READ COMMITTED` transaction, persists the rollback preimage, and pins `UPDATE`/`DELETE` to `(primary key + scoped witness)` so concurrent row swaps fail closed (`state_changed`).
@@ -61,9 +61,9 @@ Inspect what a write or migration actually touches *before* it commits—with ze
 
 ### 3. Rollback — 1-Click `Ctrl+Z` for Rows, Schema Migrations & Multi-Step Tasks
 Undo the 5 rows or schema migration an agent broke without rewinding newer customer orders.
-* **Compare-And-Swap Row Undo:** Captures compressed `.sql.gz` reverse SQL (locally, via HMAC-signed HTTPS webhook, or both) inside the write boundary. Before reverting, `verify` re-reads live rows in `READ ONLY` mode—if a human edited a row ten minutes later, Claix flags `drifted` and refuses to overwrite newer work.
+* **Compare-And-Swap Row Undo:** Check-only allow captures compressed `.sql.gz` reverse SQL from the `READ ONLY` preflight. Managed `execute_on_allow` captures inside the write transaction and persists the artifact before `COMMIT`. Capture can stay local, POST an HMAC-signed HTTPS webhook, or do both. Before reverting, `verify` re-reads live rows in `READ ONLY` mode—if a human edited a row ten minutes later, Claix flags `drifted` and refuses to overwrite newer work.
 * **Deterministic Schema Undo (all 5 engines):** Seals a live `CatalogWitness` before Managed DDL runs—even on MySQL and MariaDB where DDL triggers an implicit commit. Tracks `full` vs. `schema_only` fidelity and requires explicit `allow_lossy` if rows were inserted after the migration.
-* **Session-Level Task Undo (`task_id`):** Bind multi-step agent runs (DML, DDL, or mixed) under one `task_id` and verify or unwind the whole chain backwards (`N → 1`) in one command (`claix rollback task <task_id>`) or MCP tool call.
+* **Session-Level Task Undo (`task_id`):** Bind multi-step agent runs (DML, DDL, or mixed) under one `task_id` and verify or unwind the whole chain backwards (`N → 1`) in one command (`claix rollback task <task_id>`) or MCP tool call. DML-only tasks stay on the primary DSN in one transaction. A task with any schema step runs on `resolveDdlTarget()`. PostgreSQL, SQL Server and SQLite keep one `BEGIN` / `COMMIT`. MySQL and MariaDB mixed tasks use `execution_model: compensating_saga`.
 * **Cascade, trigger & invariant safety:** Blocks rollback-enabled writes on tables with inbound `CASCADE` FKs or user triggers unless explicitly configured (`rollback_scope: rows_only`), enforces `max_age` and `max_capture_bytes`, and re-verifies cross-table `invariants` (such as `refunds` or `outbox`) inside the rollback transaction.
 
 ---
@@ -176,8 +176,9 @@ Generate separated keys first with `npx @claix-dev/core keygen --role runtime` (
 ### MCP Runtime Workflow & Context Propagation
 * **Reads:** `claix_retrieve_ask` executes scoped routes and wraps results with `UNTRUSTED_DATA` (`untrusted_data: true`).
 * **Previews & Writes:** `claix_preview_write` (or `claix_guard_check` with `dry_run: true`) simulates mutations with zero side effects. Call `claix_guard_check` before any non-`SELECT` statement; if `executed: true`, Core already ran the write. On `needs_approval`, a human approves via `claix approvals approve <id>` (agents cannot self-approve).
-* **Undo:** `claix_apply_rollback` reverts a single statement; `claix_verify_task_rollback` and `claix_apply_task_rollback` verify and unwind an entire `task_id` chain.
-* **Tenants, Lineage & RLS Bridge:** Pass tenant/session context via `CLAIX_TENANT_CONF` / `CLAIX_TENANT_VARS`, `CLAIX_ACTOR_ID`, and `CLAIX_TASK_ID` on stdio (or `x-claix-tenant-vars`, `x-claix-actor-id`, `x-claix-task-id` over HTTP). Human-to-agent lineage supports `principal_id`, `agent_id`, and signed `x-claix-identity-token`, bridging directly into PostgreSQL / Supabase RLS via `claix/rls_bridge.yaml` (`preset: supabase` or `set_local`). Supports `OTEL_EXPORTER_OTLP_ENDPOINT` and W3C `traceparent`. See [docs/configuration.md](docs/configuration.md#identity-claixidentityyaml).
+* **Undo:** `claix_verify_rollback` and `claix_apply_rollback` verify or revert one artifact. `claix_verify_task_rollback` and `claix_apply_task_rollback` verify and unwind an entire `task_id` chain. HTTP and MCP apply require `rollback.allow_apply: true`.
+* **Admin tools:** `claix_routes_list/upsert/delete` and `claix_guards_list/upsert/delete` appear only on an admin HTTP session or `claix mcp --admin`. A runtime `tools/call` of those tools is `403 admin_key_required`.
+* **Tenants, Lineage & RLS Bridge:** Pass tenant/session context via `CLAIX_TENANT_CONF` / `CLAIX_TENANT_VARS`, `CLAIX_ACTOR_ID`, and `CLAIX_TASK_ID` on stdio (or `x-claix-tenant-vars`, `x-claix-actor-id`, `x-claix-task-id` over HTTP). Human-to-agent lineage supports `principal_id`, `agent_id`, and signed `x-claix-identity-token`. On stdio, `CLAIX_PRINCIPAL_ID` / `CLAIX_AGENT_ID` override tool fields. PostgreSQL / Supabase RLS uses `claix/rls_bridge.yaml` (`preset: supabase` or `set_local`). When `require_principal` is on (the default), a missing `principal_id` is `missing_principal_id`. Supports `OTEL_EXPORTER_OTLP_ENDPOINT` and W3C `traceparent`. Full tool list: [docs/mcp.md](docs/mcp.md). Identity: [docs/configuration.md](docs/configuration.md#identity-claixidentityyaml).
 
 ---
 
@@ -240,15 +241,17 @@ Every `DROP`, `ALTER`, `GRANT`, `TRUNCATE`, or DML write is denied unless an exp
 | **Locked (Hard-Denied)** | `SET ROLE`, `search_path` tricks, `row_security = off`, `COPY` to file, `ATTACH`, `CREATE EXTENSION`, … |
 
 ### Guard Request, Response & Approval Lifecycle
-`POST /check-sql` accepts `{ "sql", "params", "decision_id", "dry_run", "expected_witness", "preview_id", "task_id" }` (`task_id` can also be sent via `x-claix-task-id`).
+`POST /check-sql` accepts `{ "sql", "params?", "decision_id?", "dry_run?", "expected_witness?", "preview_id?", "task_id?" }`. Identity may arrive as body `principal_id` / `agent_id` / `identity` / `identity_assertion`, or headers `x-claix-principal-id`, `x-claix-agent-id`, `x-claix-identity-token`. `task_id` can also be sent via `x-claix-task-id`. Tenant and actor use `x-claix-tenant-vars` / `x-claix-tenant-conf` and `x-claix-actor-id`.
 
 | Response Field | Purpose |
 | --- | --- |
+| `verdict` | `allow`, `deny`, or `needs_approval`. |
 | `allowed` / `executed` | Execute the SQL yourself only when `allowed: true` and `executed` is not already `true`. |
+| `expected_row_count` | On `allow`, the row count the write must affect. |
 | `affected_row_count` | Exact rows mutated by Core when `executed: true`. |
-| `needs_approval` / `decision_id` | Pauses execution (stored in `approvals.sqlite` for 1 hour, bound to tenant, actor, guard revision, `task_id`, and `state_witness`). Only an admin (`POST /approvals/:id/approve` with `CLAIX_ADMIN_API_KEY` or `claix approvals approve <id>`) can approve. Re-submitting before approval returns `approval_pending`; single-use redemption detects row drift (`approval_state_drift`) or already-reverted tasks (`approval_task_reverted`). |
+| `needs_approval` / `decision_id` | Pauses execution (stored in `approvals.sqlite` for 1 hour, bound to tenant, actor, guard revision, `task_id`, and `state_witness`). Only an admin (`POST /approvals/:id/approve` with `CLAIX_ADMIN_API_KEY` or `claix approvals approve <id>`) can approve. Re-submitting before approval returns `approval_pending`; single-use redemption detects row drift (`approval_state_drift`) or already-reverted tasks (`approval_task_reverted`). A dry-run `needs_approval` returns `decision_id: null`. |
 | `changes_preview` & `state_witness` | Up to 10 redacted `before → after` sample rows (changed columns only) + `sha256:…` witness. Chain `dry_run: true` previews via `preview_id` or `expected_witness` (mismatch returns `preview_state_drift`; combining `dry_run` with `decision_id` returns `400`). |
-| `rollback` | `ready` or `plan_disabled`, archive path, captured row count, and `stored` / `pushed` flags. |
+| `rollback` | `ready` or `plan_disabled`, archive path, captured row count, and `stored` / `pushed` flags. Schema artifacts also carry `scope` and `rollback_fidelity` (`full` or `schema_only`). |
 | `code` / `reason` | Deterministic machine code and human-readable explanation. |
 
 ### Runtime vs. Admin Keys
@@ -290,9 +293,9 @@ rollback:
     secret_env: CLAIX_ROLLBACK_WEBHOOK_SECRET
 ```
 
-* **CLI & Atomic Claims:** `claix rollback list|show|verify|apply|task|rm|prune|clear`. `verify` checks captured tuples or recomputes `CatalogWitness` on the DDL target, returning `ready_to_revert`, `write_not_applied`, or `drifted` (`max_age` like `30s`, `15m`, `2h`, `1d` expires old artifacts with `rollback_expired`). `apply` requires `ready_to_revert` plus `allow_apply: true` (or CLI `--yes`), locks `decision_id` as `applying` to prevent double-restores (auto-recoverable after 60s on crash), and executes pure CAS DML on MySQL/MariaDB without needing `CREATE/ALTER ROUTINE`.
-* **Session Task Undo (`task_id`):** Indexed in `index.sqlite` by `(task_id, tenant_key, task_seq)` up to `max_task_steps` (default 100; `task_rollback_too_many_steps`). Inspect or unwind via `GET /rollback/task/:taskId?sql=1`, `POST .../verify`, `POST .../apply`, or `claix rollback task <id> [--sql] [--apply] [--allow-partial]`. Strict tenant isolation fails closed (`task_rollback_ambiguous_tenant`) if an operator omits tenant headers when two tenants share an ID.
-* **Signed Webhooks & Scope Boundaries:** `guard.rollback.created` webhooks carry `decision_id` / `log_id`, `rollback_sql`, `operation`, `table`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant`, and `actor`, signed via `X-Claix-Signature: sha256=…` (`HMAC-SHA256` over `{timestamp}.{body}`). Rollback covers SQL state and verifies sibling tables via `READ ONLY` `invariants` (`:pk`, `:pk_<col>`, `:tenant_id` → `rollback_invariant_drifted`); external non-SQL HTTP side effects (sent emails, Stripe payouts) remain outside the database layer.
+* **CLI & Atomic Claims:** `claix rollback list|show|verify|apply|task|rm|prune|clear`. `verify` checks captured tuples or recomputes `CatalogWitness` on the DDL target, returning `ready_to_revert`, `write_not_applied`, or `drifted` (`max_age` like `30s`, `15m`, `2h`, `1d` expires old artifacts with `rollback_expired`). HTTP and MCP `apply` require `ready_to_revert` plus `allow_apply: true`. Host CLI apply needs `--yes` for a single artifact and does not require `allow_apply: true`. Apply locks `decision_id` as `applying` to prevent double-restores (auto-recoverable after 60s on crash), and executes pure CAS DML on MySQL/MariaDB without needing `CREATE/ALTER ROUTINE`. Advisory DDL that Core did not execute stays `rollback_preimage_unverified`.
+* **Session Task Undo (`task_id`):** Indexed in `index.sqlite` by `(task_id, tenant_key, task_seq)` up to `max_task_steps` (default 100; `task_rollback_too_many_steps`). Inspect or unwind via `GET /rollback/task/:taskId?sql=1`, `POST .../verify`, `POST .../apply`, or `claix rollback task <id> [--sql] [--apply] [--allow-partial] [--allow-lossy]`. Strict tenant isolation fails closed (`task_rollback_ambiguous_tenant`) if an operator omits tenant headers when two tenants share an ID.
+* **Signed Webhooks & Scope Boundaries:** `guard.rollback.created` webhooks carry `decision_id` / `log_id`, `retention`, `decision_committed`, `captured_at`, `expires_at`, `dialect`, `rollback_sql`, `operation`, `table`, `rollback_scope`, `row_count`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant`, and `actor`, signed via `X-Claix-Signature: sha256=…` (`HMAC-SHA256` over `{timestamp}.{body}`). Rollback covers SQL state and verifies sibling tables via `READ ONLY` `invariants` (`:pk`, `:pk_<col>`, `:tenant_id` → `rollback_invariant_drifted`); external non-SQL HTTP side effects (sent emails, Stripe payouts) remain outside the database layer.
 
 ---
 
@@ -300,8 +303,8 @@ rollback:
 
 Claix Core stores operational metadata on your host—completely separate from your application database:
 * **`CLAIX_DATA_DIR/approvals.sqlite`:** Pending and decided `needs_approval` records (default `./data`, or `/data` in Docker).
-* **`<rollback.dir>/index.sqlite` & `**/*.sql.gz`:** Rollback index, task sequences, lineage claims, and compressed inverse SQL (`.claix/rollbacks` by default, gitignored by `claix init`).
-* **`CLAIX_DATA_DIR/traces.jsonl`:** Append-only verdict metadata (`decision_id`, counts, column names—**no SQL text and no row payloads**; disable with `CLAIX_TRACES=false`).
+* **`<rollback.dir>/index.sqlite`, `index.key` & `**/*.sql.gz`:** Rollback index, task sequences, lineage claims, HMAC signatures, and compressed inverse SQL (`.claix/rollbacks` by default, gitignored by `claix init`). Unsigned records are never auto-applied.
+* **`CLAIX_DATA_DIR/traces.jsonl`:** Append-only verdict metadata (`decision_id`, counts, column names, `api_key_id`, `api_key_role`—**no SQL text, no row payloads, and no API key secret**; disable with `CLAIX_TRACES=false`).
 
 | Code Path | Leaves Your Network? |
 | --- | --- |
@@ -333,6 +336,7 @@ services:
       CLAIX_DB_PASSWORD: ${CLAIX_DB_PASSWORD}
       CLAIX_DB_SSL: require
       CLAIX_DATA_DIR: /data
+      CLAIX_DDL_DSN: ${CLAIX_DDL_DSN:-}
       CLAIX_ROLLBACK_WEBHOOK_SECRET: ${CLAIX_ROLLBACK_WEBHOOK_SECRET:-}
     volumes:
       - ./claix:/claix:ro
@@ -352,7 +356,8 @@ services:
 * [Retrieve](docs/retrieve.md) — Derived-table scoping, PII masks, typed routes, MCP `UNTRUSTED_DATA`
 * [Agents & Scope](docs/agents.md) — Per-agent files, multi-tenant scope binding, route definitions
 * [Configuration](docs/configuration.md) — Env vars, HTTP headers, identity lineage, Supabase/Postgres RLS bridge, OTLP, webhooks
-* [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor --audit`, `test --red-team`, `rollback task`
+* [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor --audit`, `test --red-team`, `mcp`, `keygen`, `rollback`, `approvals`
+* [MCP tools](docs/mcp.md) — runtime tools, admin authoring tools, stdio vs HTTP
 * [Benchmarks](bench/README.md) — PostgreSQL 17 latency breakdown across 1,000 iterations
 
 | Capability | Claix Core (`Apache-2.0`) | [Claix Cloud](https://www.claix.dev) |

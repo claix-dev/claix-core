@@ -20,12 +20,21 @@ Copy `.env.example` or run `claix init`. `NAME_FILE` wins over `NAME`, so a Dock
 | `CLAIX_DB_SCHEMA` | Schema for unqualified table names. Default `public`, `CLAIX_DB_NAME`, `dbo`, or `main`. |
 | `CLAIX_DB_SSL` | `require`, `verify-full`, or `disable` (localhost and compose service names only). SQL Server cannot use `disable`. SQL Server defaults to `verify-full` and checks the certificate. `require` encrypts and accepts a self-signed certificate; use it only with an explicit local opt-in such as `trustServerCertificate=true` or `sslmode=no-verify`. |
 | `CLAIX_DB_SSL_CA` | CA bundle for `verify-full`. |
-| `CLAIX_DDL_DSN` | Optional. Same dialect as the primary database. `${NAME}` expands an environment variable. Retrieve and DML stay on the primary DSN. Managed DDL execute, schema rollback verify/apply, and mixed task undo use this DSN when set. Doctor opens it READ ONLY when set. The password is redacted like the primary DSN. |
+| `CLAIX_DDL_DSN` | Optional. Same dialect as the primary database. `${NAME}` expands an environment variable. Retrieve and DML stay on the primary DSN. Managed DDL execute, schema rollback verify/apply, and mixed task undo use this DSN when set. Doctor opens it READ ONLY when set. The password is redacted like the primary DSN. When unset, `claix/database.yaml` may supply `ddl_dsn`. CLI `--ddl-dsn <url>` sets the same variable for that process. |
+| `CLAIX_CATALOG_CACHE_TTL_MS` | Catalog metadata cache TTL in milliseconds. Default `15000`. `0` disables the cache. Must be an integer `>= 0`. |
 | `CLAIX_ALLOW_PRIVATE_DB` | Default `true`. |
 | `CLAIX_ALLOW_DB_METADATA_IP` | Default `false`. Blocks cloud metadata addresses: `169.254.0.0/16` (also as `::169.254...` and NAT64), Alibaba `100.100.100.200`, Azure `168.63.129.16`, `192.0.0.192`. |
 | `USER_LLM_KEY` / `_FILE` | Optional. Required only for questions, reasoned answers, `/guards/author`, and `/data-map`. |
 | `USER_LLM_MODEL`, `USER_LLM_BASE_URL`, `USER_LLM_PROVIDER` | Override the detected provider. `sk-ant-` is Anthropic, `AIza` is Gemini, `sk-` is OpenAI. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | Optional OTLP/HTTP JSON traces. Headers (API keys) are redacted in logs and `claix doctor`. YAML `telemetry.otlp_endpoint` is the file equivalent. |
+| `CLAIX_PRINCIPAL_ID`, `CLAIX_AGENT_ID` | Stdio MCP only. Override tool `principal_id` / `agent_id`. HTTP uses headers or the JSON body. |
+| `CLAIX_IDENTITY_TOKEN` | CLI `claix check` signed identity token, same role as HTTP `x-claix-identity-token`. |
+| `CLAIX_IDENTITY_SECRET` | Default HMAC secret for `identity.yaml` `hmac_secret_env`. The YAML may name another env var. |
+| `CLAIX_ACTOR_ID`, `CLAIX_TASK_ID` | Stdio MCP actor and task ids. HTTP uses `x-claix-actor-id` and `x-claix-task-id`. |
+| `CLAIX_TENANT_CONF`, `CLAIX_TENANT_VARS` | Stdio MCP tenant JSON. HTTP uses `x-claix-tenant-conf` and `x-claix-tenant-vars`. |
+| `CLAIX_AUDIT_DSN` | Fallback DSN for `claix doctor --audit` when `--dsn` is omitted. |
+| `CLAIX_ROLLBACK_WEBHOOK_SECRET` | Default HMAC secret for the rollback webhook. `rollback.yaml` may name another env var. |
+| `CLAIX_NO_TELEMETRY`, `DO_NOT_TRACK` | Set `1` to skip the anonymous version check on `serve` / `mcp` start. |
 
 `CLAIX_GUARD_UNMATCHED` is accepted so older env files still boot. It does not change a decision. A statement is allowed only when a permission covers it, which is the same rule Claix Cloud uses.
 
@@ -41,30 +50,54 @@ claix mcp [--admin]     MCP on stdin/stdout (runtime by default; --admin for aut
 claix keygen --role runtime|admin
                           Print a new API key (claix_rt_… or claix_adm_…)
 claix validate          config plus the live schema
-claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]
+claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--principal-id <id>] [--agent-id <id>] [--json]
                           Guard preflight; --dry-run returns changes_preview with no write
 claix doctor [--json] [--strict]   audit the database role's real privileges against routes, guards and rollback
 claix test [target_path] [--database-url <url>] [--filter <substring>] [--bail] [--pass-with-no-tests] [--json]
                           run declarative Retrieve and Guard policy tests
-claix rollback list     saved rollback scripts
+claix test --red-team [--json]
+                          deterministic adversarial harness against the loaded claix/ policies
+claix rollback list [--table <name>] [--last <n>]
 claix rollback show <id>
-claix rollback verify <id> [--allow-lossy]
-claix rollback apply <id> --yes [--allow-lossy]
-claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json]
+claix rollback verify <id> [--json] [--allow-lossy]
+claix rollback apply <id> --yes [--json] [--allow-lossy] [--principal-id <id>] [--agent-id <id>]
+claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json] [--principal-id <id>] [--agent-id <id>]
 claix rollback rm|prune|clear
-claix approvals list|show|approve|reject   operator actions on needs_approval writes
+claix approvals list [--status pending|approved|rejected|redeemed]
+claix approvals show|approve|reject <decision_id> [--note <text>]
 claix version
 ```
 
-Operator commands (`demo`, `init --introspect`, `doctor`, `test`) are explained in [cli.md](cli.md).
+`claix` with no command starts `serve`. `--ddl-dsn <url>` may follow the command and sets `CLAIX_DDL_DSN` for that process. Every command is explained in [cli.md](cli.md). MCP tools: [mcp.md](mcp.md).
 
 Default Guard mode is Read-Only Advisory (`execute_on_allow: false`): Core returns the verdict and does not write. Managed CAS Execution (`execute_on_allow: true` on DML) runs at READ COMMITTED (SQLite `BEGIN IMMEDIATE`) and re-runs the check inside the transaction. UPDATE/DELETE then execute as a PK-and-witness CAS pinned to the rows Guard just rechecked (`state_changed` if the scoped witness, verdict or row set moved). The table needs a primary key (`execute_on_allow_requires_pk` otherwise). Managed DDL (`execute_on_allow: true` on `create`, `alter`, `drop`, `truncate`, `rls_policy`, `routine`, `grant_revoke`) preflights the catalog READ ONLY, then executes on `resolveDdlTarget()` with `lock_timeout_ms` (default 3000). A lock wait that expires is `ddl_lock_timeout`. `merge_replace` cannot set the flag. Timeouts: PostgreSQL statement 5 s, lock 2 s, idle in transaction 5 s (rollback apply 12 s per statement). `write_timeout` means nothing was committed; `outcome_unknown` means COMMIT may have happened, so verify before retrying. The SQLite preflight runs in a child process limited to 5 s. SQL Server statements that Claix executes cannot contain comments or `;`. Database error text goes to the server log only.
 
 `state_witness: scoped` (default) hashes PK ∪ WHERE ∪ policy ∪ SET ∪ tenant columns. `full_row` hashes every stored column. The default scoped witness leaves `updated_at` and `last_synced_at` out. Optional `expected_witness` / `preview_id` bind a later execute to that hash (`preview_state_drift` on mismatch). Approvals persist `state_witness` and refuse redeem with `approval_state_drift` when those columns change.
 
+## Config files
+
+Policy lives under `CLAIX_CONFIG_DIR`. Route, agent and guard file names are 3–40 lowercase letters, digits and dashes, and they cannot start or end with a dash. Each file is at most 1 MB.
+
+| File | Loaded as | Notes |
+| --- | --- | --- |
+| `routes/<name>.yaml` | Retrieve route | `tables`, optional `masks`, `fixed_sql` / `fixed_variables`, or open `SELECT`. |
+| `agents/<name>.yaml` | Retrieve agent | `routes`, `response_mode`, optional `scope` / `scope_mode`, `call_limit`. |
+| `guards/<name>.yaml` | Guard policy | `operation` plus `rules`. Full language: [guards.md](guards.md). |
+| `rollback.yaml` | Capture defaults | Optional. Missing file keeps built-in defaults. |
+| `tenant.yaml` | Guard tenant template | Object with a `scope` document, or the scope document itself. Makes tenant mandatory. |
+| `identity.yaml` | Signed identity | `require_signature`, `hmac_secret_env`. May also nest `rls_bridge`. |
+| `rls_bridge.yaml` | PostgreSQL RLS | Wins over a nested `identity.yaml` `rls_bridge`. |
+| `telemetry.yaml` | OTLP | `otlp_endpoint`, optional `include_sql`. |
+| `api-keys.yaml` | Named keys | Also `.yml` or `.json`. Array of `{ id, key, role }` or `{ keys: [...] }`. |
+| `database.yaml` | Optional DDL DSN | `{ ddl_dsn: "…" }` when `CLAIX_DDL_DSN` is unset. |
+| `data-map.yaml` | Authoring hints | Written by `POST /data-map`. Descriptions only; they never grant access. |
+| `tests/*.test.yaml` | Policy tests | Used by `claix test`. |
+
+Root files and folder documents accept `.yaml`, `.yml` or `.json`. Unknown keys fail closed.
+
 ## Local SQLite and traces
 
-Core does not send its operational store to Claix Cloud. Approvals live in SQLite at `CLAIX_DATA_DIR/approvals.sqlite`. The rollback archive keeps gzip SQL plus a SQLite index at `<rollback.dir>/index.sqlite` (task undo, `principal_id`, `agent_id`, `claims`). Verdict metadata is appended to the local file `CLAIX_DATA_DIR/traces.jsonl`: same `decision_id` / `log_id` as the rollback artifact, counts and column names, never SQL text or row payloads. `CLAIX_TRACES=false` disables that file.
+Core does not send its operational store to Claix Cloud. Approvals live in SQLite at `CLAIX_DATA_DIR/approvals.sqlite`. The rollback archive keeps gzip SQL plus a SQLite index at `<rollback.dir>/index.sqlite` (task undo, `principal_id`, `agent_id`, `claims`) and an HMAC key at `<rollback.dir>/index.key`. Verdict metadata is appended to the local file `CLAIX_DATA_DIR/traces.jsonl`: same `decision_id` / `log_id` as the rollback artifact, counts, column names, `api_key_id` and `api_key_role`, never SQL text, row payloads or the API key secret. `CLAIX_TRACES=false` disables that file.
 
 These SQLite files are Core's own indexes. They are not your application database. When `CLAIX_DB_ENGINE=sqlite`, the customer database is a separate file at `CLAIX_DB_PATH`. In Docker, mount a writable volume on `CLAIX_DATA_DIR` (image default `/data`). Optional OTLP export is documented below; the local `traces.jsonl` file stays the on-host audit log.
 
@@ -78,7 +111,9 @@ require_signature: true
 hmac_secret_env: CLAIX_IDENTITY_SECRET
 ```
 
-When `require_signature` is true, `principal_id`, `tenant` and `claims` come only from a signed token: compact HS256 JWT or `clx1.<payload>.<sig>` in `x-claix-identity-token` or body `identity_assertion`. `exp` is required. Clock skew is 30 seconds. A missing, expired, tampered, `alg: none`, or body/header mismatch is `401 invalid_identity_token` or `expired_identity_token`. Without `require_signature`, the structured body and headers are accepted as before.
+When `require_signature` is true, `principal_id`, `tenant` and `claims` come only from a signed token: compact HS256 JWT or `clx1.<payload>.<sig>` in `x-claix-identity-token` or body `identity_assertion`. CLI `claix check` reads `CLAIX_IDENTITY_TOKEN`. `exp` is required. Clock skew is 30 seconds. A missing, expired, tampered, `alg: none`, or body/header mismatch is `401 invalid_identity_token` or `expired_identity_token`. Without `require_signature`, the structured body and headers are accepted as before.
+
+Body fields may sit at the top level (`principal_id`, `agent_id`, `claims`) or inside `identity: { principal_id, agent_id, claims }`. A nested `identity` value wins over the top-level field.
 
 ## PostgreSQL RLS bridge (`claix/rls_bridge.yaml`)
 
@@ -106,7 +141,15 @@ set_local:
 local_role: authenticated
 ```
 
-GUC names must match `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+$`. `search_path`, `role`, `statement_timeout` and other server GUCs are `forbidden_guc_name`. `claix doctor` reports `rls_bridge_bypassed_by_role` when the connection role is `SUPERUSER` or `BYPASSRLS`.
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `preset` | — | `supabase` sets `request.jwt.claims`, `request.jwt.claim.sub` and `request.jwt.claim.role`. |
+| `set_local` | — | Map of GUC name to `tenant`, `principal_id`, `agent_id` or `claims.<key>`. |
+| `local_role` | — | `SET LOCAL ROLE` after the GUCs. Simple identifier. |
+| `rls_role` | `authenticated` | Role written into the Supabase JWT claims. |
+| `require_principal` | `true` | Missing `principal_id` is `missing_principal_id` before the database opens. |
+
+The bridge needs `preset`, `set_local` or `local_role`. GUC names must match `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+$`. `search_path`, `role`, `statement_timeout` and other server GUCs are `forbidden_guc_name`. `claix doctor` reports `rls_bridge_bypassed_by_role` when the connection role is `SUPERUSER` or `BYPASSRLS`.
 
 Zero-config Supabase: `claix doctor --audit --dsn "$DATABASE_URL" --out-sql ./claix_agent.sql --out-config ./claix`. The scan notes tables already protected by `auth.uid()` and public tables that still have RLS off. `--emit-config` writes `rls_bridge.yaml` (`preset: supabase`, `local_role: authenticated` when that role exists). `--emit-sql` adds `GRANT "authenticated" TO "claix_agent"` so `SET LOCAL ROLE` succeeds. A standard Postgres policy that reads `current_setting('app.user_id')` emits the matching `set_local` map instead.
 
@@ -114,29 +157,67 @@ Rollback artifacts store `principal_id`, `agent_id` and `claims`. `User B` canno
 
 ## OpenTelemetry (`OTLP/HTTP JSON`)
 
-Optional. No `@opentelemetry/*` packages. Set `telemetry.otlp_endpoint` in `claix/telemetry.yaml`, or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`. `OTEL_EXPORTER_OTLP_HEADERS` carries collector API keys and is redacted in logs. Spans: `claix.retrieve`, `claix.guard.check`, `claix.guard.execute`, `claix.rollback.apply`, `claix.rollback.task_apply`. An inbound W3C `traceparent` (`00-<traceId>-<spanId>-<flags>`) becomes the parent. Attributes include `db.system`, `claix.operation`, `claix.verdict`, `claix.code`, `claix.task_id`, `claix.tenant`, `claix.principal_id`, `claix.agent_id`, `claix.expected_rows`, `claix.executed`, `claix.rollback_id`. SQL text, parameters, DSNs and row payloads stay out unless `include_sql: true`. Export is fire-and-forget with a bounded queue; a collector `500` or timeout never fails the request.
+Optional. No `@opentelemetry/*` packages. Set `telemetry.otlp_endpoint` in `claix/telemetry.yaml`, or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`. Env endpoints win over the YAML. `OTEL_EXPORTER_OTLP_HEADERS` is a comma-separated `key=value` list and is redacted in logs.
+
+```yaml
+# claix/telemetry.yaml
+otlp_endpoint: https://otel.example.com/v1/traces
+include_sql: false
+```
+
+The file may also nest those fields under `telemetry:`. Spans: `claix.retrieve`, `claix.guard.check`, `claix.guard.execute`, `claix.rollback.apply`, `claix.rollback.task_apply`. An inbound W3C `traceparent` (`00-<traceId>-<spanId>-<flags>`) becomes the parent. Attributes include `db.system`, `claix.operation`, `claix.verdict`, `claix.code`, `claix.task_id`, `claix.tenant`, `claix.principal_id`, `claix.agent_id`, `claix.expected_rows`, `claix.executed`, `claix.rollback_id`. SQL text, parameters, DSNs and row payloads stay out unless `include_sql: true`. Export is fire-and-forget with a bounded queue; a collector `500` or timeout never fails the request.
+
+## Tenant template (`claix/tenant.yaml`)
+
+Optional. When the file exists, every Guard check must carry `x-claix-tenant-vars` (or stdio `CLAIX_TENANT_VARS`). A missing tenant is `missing_tenant`. A caller-written `x-claix-tenant-conf` is `tenant_conf_not_allowed`. The document is a Retrieve-style `scope` with `$placeholders`, or `{ scope: … }`.
+
+```yaml
+scope:
+  rules:
+    - tables: [orders]
+      any_of:
+        - tenant_id: $tenant_id
+```
+
+## Named API keys (`claix/api-keys.yaml`)
+
+```yaml
+keys:
+  - id: cursor
+    key: replace-with-at-least-16-chars
+    role: runtime
+  - id: ops
+    key: replace-with-a-different-admin-key
+    role: admin
+```
+
+`id` is 1–63 letters, digits, dots, underscores or dashes. `key` is at least 16 characters. `role` is `runtime` or `admin`. Duplicate ids fail closed. The same list may be a JSON array in `CLAIX_API_KEYS`.
 
 ## Rollback archive (`claix/rollback.yaml`)
 
 When a DML guard has `rollback: true` and `execute_on_allow: true`, Core re-reads the rows inside the write transaction, persists the `.sql.gz` and `index.sqlite` row, then runs the CAS DML. A disk failure rolls the SQL transaction back. A CAS mismatch or failed COMMIT marks the artifact `not_applied`. Managed DDL with the same flags synthesizes the inverse, seals `CatalogWitness`, persists the artifact, then runs the statement on `resolveDdlTarget()`. Check-only allow still captures from the READ ONLY preflight. Optional `rollback.ignore_columns` drops noise columns from INSERT-undo CAS.
 
+The file may be a top-level `rollback:` object or the fields themselves.
+
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `enabled` | `true` | Global kill switch for capture. |
-| `dir` | `.claix/rollbacks` | Gzip SQL + `index.sqlite`. Relative paths resolve under `CLAIX_DATA_DIR`; absolute paths are kept. |
-| `max_rows` | `500` | Hard cap per statement. |
+| `dir` | `.claix/rollbacks` | Gzip SQL + `index.sqlite` + `index.key`. Relative paths resolve under `CLAIX_DATA_DIR`; absolute paths are kept. |
+| `max_rows` | `500` | Hard cap per statement. Range 1–25000. A guard may lower this with `rollback_max_rows`. |
 | `max_capture_bytes` | `33554432` | Hard cap on captured row/SQL bytes (32 MiB). A larger capture is denied with `rollback_payload_too_large`. |
-| `retention_days` | `7` | Auto-prune age. |
+| `retention_days` | `7` | Auto-prune age. Range 1–365. |
 | `max_storage_mb` | `100` | Auto-prune size (FIFO). |
 | `webhook.mode` | `local` | `local`, `local_and_push`, or `push_only`. |
 | `webhook.url` | — | HTTPS endpoint (or `http://localhost…`). |
+| `webhook.secret` | — | Inline HMAC secret, 8–200 characters. Prefer `secret_env` so the secret stays out of Git. |
 | `webhook.secret_env` | `CLAIX_ROLLBACK_WEBHOOK_SECRET` | HMAC signing secret from the environment. |
-| `allow_apply` | `false` | Enables `POST /rollback/:id/apply` and `POST /rollback/task/:taskId/apply` (runtime or admin key). MCP `claix_apply_rollback` and `claix_apply_task_rollback` also require this flag. CLI task apply does not need `--yes`. Schema apply accepts `allow_lossy`. |
-| `max_task_steps` | `100` | Hard cap on writes of one `task_id`. Above the cap, task show/verify/apply answer `409 task_rollback_too_many_steps` before reading `.sql.gz` files. |
+| `allow_apply` | `false` | Enables HTTP and MCP apply (`POST /rollback/:id/apply`, `POST /rollback/task/:taskId/apply`, `claix_apply_rollback`, `claix_apply_task_rollback`). Runtime or admin key. Host CLI apply does not require this flag: single apply needs `--yes`, task apply uses `--apply`. Schema apply accepts `allow_lossy`. |
+| `ignore_columns` | `[]` | Up to 50 column names dropped from INSERT-undo CAS. |
+| `max_task_steps` | `100` | Hard cap on writes of one `task_id`. Range 1–1000. Above the cap, task show/verify/apply answer `409 task_rollback_too_many_steps` before reading `.sql.gz` files. |
 
 `push_only` does not keep a local copy: if the webhook does not return 2xx, Guard denies the write and does not open the write transaction. `local_and_push` stores locally and still POSTs; a webhook failure is logged and the check stays allowed.
 
-Apply first verifies in a READ ONLY session. It runs only when verify reports `ready_to_revert`. `write_not_applied` and `drifted` refuse the restore. Two concurrent applies on the same `decision_id` cannot both run: the index claims `execution_status = applying`. A crash leaves that claim recoverable after 60 seconds. A failed apply does not set `applied_at`, so the restore can be retried after the missing privilege is granted. A successful apply sets `applied_at`; a second apply returns `rollback_already_applied`.
+HTTP and MCP apply require `allow_apply: true`. Host CLI apply does not. Apply first verifies in a READ ONLY session. It runs only when verify reports `ready_to_revert`. `write_not_applied` and `drifted` refuse the restore. Two concurrent applies on the same `decision_id` cannot both run: the index claims `execution_status = applying`. A crash leaves that claim recoverable after 60 seconds. A failed apply does not set `applied_at`, so the restore can be retried after the missing privilege is granted. A successful apply sets `applied_at`; a second apply returns `rollback_already_applied`.
 
 Apply needs a verified pre-image: it answers 409 `rollback_preimage_unverified` unless Core itself ran the write (`execute_on_allow`) and stored the proof. Other answers: `rollback_expired` (past `max_age` or `retention_days`), `rollback_invariant_drifted` (a sibling-table invariant no longer holds), `rollback_integrity_failed` (the index row or the file was tampered with), `rollback_target_changed` (triggers, foreign keys or columns changed since capture), `rollback_restore_mismatch`, `rollback_apply_busy` (503, the table is locked), `rollback_apply_outcome_unknown` (the result could not be confirmed; the claim is kept) and `invalid_rollback_id` (REST and MCP take exact ids; the CLI also takes a unique prefix). A rollback that captured zero rows applies as a no-op. Each index row is signed with a key in `index.key` under the rollback directory; records written without a signature are never auto-applied. Opening an older `index.sqlite` adds missing columns in place. MySQL and MariaDB capture needs the session time zone `+00:00` and `ON UPDATE CURRENT_TIMESTAMP` columns assigned in the statement.
 
@@ -144,7 +225,7 @@ If `execute_on_allow` captured a rollback and the write then failed, the `.sql.g
 
 Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
 
-The POST body includes `decision_id` / `log_id` (same UUID as `traces.jsonl`), `rollback_sql`, `operation`, `table`, `sha256`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`. Headers: `X-Claix-Event`, `X-Claix-Timestamp`, `X-Claix-Signature: sha256=…`.
+The POST body includes `event: "guard.rollback.created"`, `decision_id` / `log_id` (same UUID as `traces.jsonl`), `retention`, `decision_committed`, `captured_at`, `expires_at`, `dialect`, `operation`, `table`, `rollback_scope`, `row_count`, `sha256`, `rollback_sql`, `statement_hash`, `expected_row_count`, `pks_hash`, `tenant` and `actor`. Headers: `X-Claix-Event`, `X-Claix-Timestamp`, `X-Claix-Signature: sha256=…`. Redirects are not followed. The webhook secret must be present; a missing secret fails the push.
 
 A guard with `rollback: true` uses `rollback_scope: strict` by default: combining it with `allow_cascade` or `allow_triggers` is a config error (`rollback_incompatible_with_side_effects`). Set `rollback_scope: rows_only` to capture only the parent rows and mark that scope in the SQL header, `index.sqlite` and the webhook.
 
@@ -156,7 +237,7 @@ A `needs_approval` verdict opens a pending approval (at most 500 pending; then `
 
 | Action | HTTP (admin key) | CLI on the host |
 | --- | --- | --- |
-| List | `GET /approvals?status=pending` | `claix approvals list` |
+| List | `GET /approvals?status=pending` (at most 100; `status` may be `pending`, `approved`, `rejected` or `redeemed`) | `claix approvals list [--status …]` |
 | Review the SQL, rows, `changes_preview` and rules | `GET /approvals/:id` | `claix approvals show <id>` |
 | Approve | `POST /approvals/:id/approve` `{ "note"? }`, optional header `x-claix-approver` | `claix approvals approve <id>` |
 | Reject | `POST /approvals/:id/reject` | `claix approvals reject <id>` |
@@ -167,21 +248,23 @@ After approval the agent repeats the same SQL, params and `decision_id` on `/che
 | --- | --- | --- |
 | `GET` | `/health` | No key |
 | `GET` | `/status` | Either key. What is configured. No secrets. |
-| `POST` | `/check-sql` | Runtime or admin key. `{ sql, params?, decision_id?, dry_run?, expected_witness?, preview_id?, task_id? }`. Returns `executed`, `state_witness`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-actor-id`, `x-claix-task-id`. |
-| `POST` | `/retrieve/<agent>` | Runtime or admin key. A route, questions, or both |
-| `POST` | `/mcp` | Runtime or admin key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. Runtime sessions do not list `claix_routes_*` / `claix_guards_*`. |
-| `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Admin key. Approvals are audited with `api_key_role: admin`. |
+| `POST` | `/check-sql` | Runtime or admin key. `{ sql, params?, decision_id?, dry_run?, expected_witness?, preview_id?, task_id? }`. Identity: body `principal_id` / `agent_id` / `identity` / `identity_assertion`, or headers `x-claix-principal-id`, `x-claix-agent-id`, `x-claix-identity-token`. Returns `executed`, `state_witness`, and on DML allow / `needs_approval` a redacted `changes_preview`. `dry_run: true` never writes. Headers `x-claix-tenant-vars`, `x-claix-tenant-conf`, `x-claix-actor-id`, `x-claix-task-id`. SQL at most 200000 characters; at most 5000 params. |
+| `POST` | `/retrieve/<agent>` | Runtime or admin key. `{ route, variables }`, `{ question, format? }`, or `{ questions }`. Optional `explain`, `tenant_vars` / `tenant_conf`, and the same identity fields as `/check-sql`. |
+| `POST` | `/mcp` | Runtime or admin key. JSON-RPC, at most 20 messages per batch. Headers as `/check-sql`. Runtime sessions do not list `claix_routes_*` / `claix_guards_*`. `GET` and `DELETE` answer `405`. Tools: [mcp.md](mcp.md). |
+| `GET` `POST` | `/approvals`, `/approvals/:id[/approve\|/reject]` | Admin key. Approvals are audited with `api_key_role: admin`. Approve/reject body `{ "note"? }`. Optional header `x-claix-approver`. |
 | `GET` | `/rollback/:id` | Runtime or admin key. Safe metadata and inverse SQL when the archive is intact. No connection secrets. |
-| `POST` | `/rollback/:id/verify` | Runtime or admin key. Live READ ONLY verify: `ready_to_revert`, `drifted`, `write_not_applied`, `not_applied`, `applied`. |
-| `POST` | `/rollback/:id/apply` | Runtime or admin key. Requires `allow_apply: true`. Verifies, then applies. |
+| `POST` | `/rollback/:id/verify` | Runtime or admin key. Live READ ONLY verify: `ready_to_revert`, `drifted`, `write_not_applied`, `not_applied`, `applied`. Optional `{ "allow_lossy": true }`. |
+| `POST` | `/rollback/:id/apply` | Runtime or admin key. Requires `allow_apply: true`. Verifies, then applies. Optional `{ "allow_lossy": true }`. Tenant/actor headers may narrow the artifact. |
 | `GET` | `/rollback/task/:taskId` | Runtime or admin key. Task manifest. `?sql=1` adds the combined reverse script. |
-| `POST` | `/rollback/task/:taskId/verify` | Runtime or admin key. READ ONLY chained verify. |
-| `POST` | `/rollback/task/:taskId/apply` | Runtime or admin key. Requires `allow_apply: true`. Optional `{ "allow_partial": true }`. |
-| `GET` `PUT` `DELETE` | `/routes`, `/routes/:name`, `/guards`, `/guards/:name` | Admin key. YAML is validated like `claix validate`, written atomically, then reloaded. |
-| `POST` | `/guards/author` | Admin key. Needs a model key. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
-| `POST` | `/data-map` | Admin key. Needs a model key |
+| `POST` | `/rollback/task/:taskId/verify` | Runtime or admin key. READ ONLY chained verify. Optional `{ "allow_partial": true, "allow_lossy": true }`. |
+| `POST` | `/rollback/task/:taskId/apply` | Runtime or admin key. Requires `allow_apply: true`. Optional `{ "allow_partial": true, "allow_lossy": true }`. |
+| `GET` | `/routes`, `/routes/:name`, `/guards`, `/guards/:name` | Admin key. List or show the YAML. |
+| `POST` `PUT` | `/routes/:name`, `/guards/:name` | Admin key. Body `{ "yaml": "…" }`, `{ "document": … }`, or the document fields. Validated like `claix validate`, written atomically, then reloaded. A live-schema failure restores the previous file. |
+| `DELETE` | `/routes/:name`, `/guards/:name` | Admin key. Deletes the file and reloads. |
+| `POST` | `/guards/author` | Admin key. Needs a model key. `{ prompt, operation }` for a new guard, or `{ guard, prompt }` to edit. Optional `name`, `needs_approval`, `language`, `save`. Editing a guard keeps `enabled`, `rollback*`, `execute_on_allow`, `tables` and the file it came from. |
+| `POST` | `/data-map` | Admin key. Needs a model key. Optional `{ tables, language, save }`. Default `save` is true. Writes `data-map.yaml`. At most 40 tables. |
 
-A runtime key on an admin route gets `403 admin_key_required`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`). `claix mcp` is runtime unless started with `--admin`.
+A runtime key on an admin route gets `403 admin_key_required`. Without an admin key those routes answer `403 admin_disabled`. Request bodies are read as a stream and cut at the route limit (413 `body_too_large`). `claix mcp` is runtime unless started with `--admin`. HTTP keys arrive as `x-api-key` or `Authorization: Bearer`. `GET /health` needs no key. `GET /status` accepts either key and never prints secrets.
 
 Tag `vX.Y.Z` to publish `ghcr.io/claix-dev/claix-core` and `@claix-dev/core`. Current release: `0.4.3` (`npx @claix-dev/core@0.4.3`, `ghcr.io/claix-dev/claix-core:0.4.3`).
 

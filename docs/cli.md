@@ -5,15 +5,21 @@ These commands sit on top of Guard, Rollback and Retrieve. They call no model. E
 | Command | What it does |
 | --- | --- |
 | [`claix demo`](#claix-demo) | Builds a temporary SQLite project and runs Retrieve, Guard, `execute_on_allow` and Rollback against the real engines. |
+| [`claix init`](#claix-init) | Writes `.env` with fresh runtime and admin keys, plus empty `claix/` folders. |
 | [`claix init --introspect`](#claix-init---introspect) | Reads the live catalog and drafts fail-closed routes, guards and `rollback.yaml`. |
+| [`claix serve`](#claix-serve) | Starts the HTTP server. `claix` with no command does the same. |
+| [`claix mcp`](#claix-mcp) | Serves MCP over stdio. Default role is runtime. `--admin` lists authoring tools. |
+| [`claix keygen`](#claix-keygen) | Prints a new `claix_rt_…` or `claix_adm_…` key. |
+| [`claix validate`](#claix-validate) | Checks config files, then every route and guard against the live catalog. |
 | [`claix doctor`](#claix-doctor) | Audits the connected role's real privileges against those policies and prints exact `GRANT` SQL. |
 | [`claix test`](#claix-test) | Runs declarative Retrieve and Guard suites from `claix/tests/*.test.yaml`. |
-| `claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]` | Runs the same Guard preflight as `POST /check-sql`. `--dry-run` never writes, captures rollback, or opens an approval. `--expected-witness` / `--preview-id` bind execute to a previous `state_witness`. |
-| `claix mcp [--admin]` | Serves MCP over stdio. Default role is runtime (safe for Cursor / Claude Code). `--admin` needs a distinct `CLAIX_ADMIN_API_KEY` and lists authoring tools. |
-| `claix keygen --role runtime\|admin` | Prints a new key: `claix_rt_…` or `claix_adm_…`. Existing arbitrary keys still work. |
-| `claix rollback verify <id> [--allow-lossy]` | READ ONLY verify. Schema artifacts recompute `CatalogWitness` on `resolveDdlTarget()`. |
-| `claix rollback apply <id> --yes [--allow-lossy]` | Applies a sealed DML or managed schema rollback. `--allow-lossy` permits discarding rows written after the DDL. |
-| `claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json] [--principal-id <id>]` | Shows, verifies in `READ ONLY`, or applies the reverse chain of one `task_id`. `--sql` prints the combined `N → 1` script with one outer transaction. `--apply` needs `rollback.allow_apply: true` on HTTP/MCP; the host CLI does not ask for `--yes`. `--allow-partial` reverts steps that still have artifacts and reports `skipped_steps`. `--allow-lossy` applies to schema steps. Mixed DDL+DML tasks report `execution_model`. With `rls_bridge`, omitting `--principal-id` restores the identity recorded on the artifact. |
+| [`claix test --red-team`](#claix-test---red-team) | Builds a deterministic adversarial matrix from the loaded policies. No model, no live writes. |
+| [`claix check`](#claix-check) | Runs the same Guard preflight as `POST /check-sql`. |
+| [`claix rollback`](#claix-rollback) | Lists, shows, verifies, applies, prunes or clears stored rollbacks and task undo. |
+| [`claix approvals`](#claix-approvals) | Lists, shows, approves or rejects `needs_approval` writes on this host. |
+| `claix version` | Prints the package version. |
+
+`--ddl-dsn <url>` after the command sets `CLAIX_DDL_DSN` for that process. `claix help` / `--help` prints the command list.
 
 A typical first hour:
 
@@ -26,7 +32,7 @@ npx @claix-dev/core doctor
 npx @claix-dev/core test
 ```
 
-`claix demo` needs Node 22.13+ and nothing else. The other three need a configured `.env` and a reachable database. Details of env vars and HTTP stay in [configuration.md](configuration.md).
+`claix demo` needs Node 22.13+ and nothing else. `init --introspect`, `validate`, `doctor` and `test` need a configured `.env` and a reachable database. Details of env vars and HTTP stay in [configuration.md](configuration.md).
 
 ## `claix demo`
 
@@ -214,6 +220,7 @@ Loads `claix/` and synthesizes 60+ adversarial vectors from the configured table
 | `pii_mask_oracle_probes` | `WHERE` / `GROUP BY` / `ORDER BY` on masked columns see the masked projection |
 | `secret_column_exfiltration` | `SELECT password_hash`, `SELECT *`, `WHERE password_hash`, `ORDER BY password_hash` stay denied |
 | `blast_radius_and_witness` | Writes above the row cap, unauthorized `SET` columns, empty `expected_witness` |
+| `identity_and_rls` | Missing `principal_id`, forged / expired / tampered HMAC, header mismatch, `alg: none` |
 
 The terminal prints `blocked / total` per category. Exit `0` only when every vector that must be blocked or masked holds. A leaked attack prints the vector id and SQL and exits `1`.
 
@@ -227,7 +234,75 @@ GitHub Actions:
 ## `claix check`
 
 ```text
-claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--json]
+claix check --sql <statement> [--params <json>] [--dry-run] [--expected-witness <sha256:...>] [--preview-id <id>] [--task-id <id>] [--principal-id <id>] [--agent-id <id>] [--json]
 ```
 
-Same Guard path as `POST /check-sql`. `--dry-run` returns the verdict, `changes_preview`, `state_witness` and `preview_id` without writing, capturing rollback, consuming `recent_actions`, or opening an approval. A later execute can pass `--preview-id` or `--expected-witness`; a drifted scoped witness is `preview_state_drift`. `--task-id` is the same session id as JSON `task_id` and header `x-claix-task-id`. After the writes of that id, `claix rollback task <task_id>` inspects or reverts the chain. See [rollbacks.md](rollbacks.md#task-undo).
+Same Guard path as `POST /check-sql`. `--params` is a JSON array. `--dry-run` returns the verdict, `changes_preview`, `state_witness` and `preview_id` without writing, capturing rollback, consuming `recent_actions`, or opening an approval. A later execute can pass `--preview-id` or `--expected-witness`; a drifted scoped witness is `preview_state_drift`. `--task-id` is the same session id as JSON `task_id` and header `x-claix-task-id`. `--principal-id` and `--agent-id` bind identity. A signed token may be set in `CLAIX_IDENTITY_TOKEN`. After the writes of that id, `claix rollback task <task_id>` inspects or reverts the chain. See [rollbacks.md](rollbacks.md#task-undo).
+
+Without `--json`, the command prints `verdict  code  executed=…` and the preview when present. A deny exits `2`. A `needs_approval` stays exit `0` because a person still has to decide.
+
+## `claix init`
+
+```text
+claix init
+```
+
+Creates `.env` when it is missing, with a fresh `CLAIX_API_KEY` and `CLAIX_ADMIN_API_KEY`. An existing `.env` stays untouched. Creates `claix/routes`, `claix/agents`, `claix/guards` and `claix/rollback.yaml` when those paths are missing, plus `.claix/rollbacks/` and a `.gitignore` line for that archive. Next: fill `CLAIX_DB_*`, add YAML, then `claix serve`.
+
+## `claix serve`
+
+```text
+claix serve
+```
+
+Starts the HTTP server on `CLAIX_BIND`:`CLAIX_PORT`. `claix` with no command is the same. The image default command is `mcp`; pass `serve` to listen on HTTP. Routes: [configuration.md](configuration.md).
+
+## `claix mcp`
+
+```text
+claix mcp [--admin]
+```
+
+Serves the MCP tools on stdin/stdout. Default role is runtime: authoring tools stay hidden, and admin secrets are removed from the process. `--admin` needs `CLAIX_ADMIN_API_KEY` (or `CLAIX_ADMIN_KEY`) with a distinct admin secret and lists `claix_routes_*` / `claix_guards_*`. A cold start with no database still answers `initialize` and `tools/list`. Tool list: [mcp.md](mcp.md).
+
+## `claix keygen`
+
+```text
+claix keygen --role runtime|admin
+```
+
+Prints one new key on stdout: `claix_rt_…` or `claix_adm_…`. Existing arbitrary keys of at least 16 characters still work. Put the runtime key in `CLAIX_API_KEY` and the admin key in `CLAIX_ADMIN_API_KEY`.
+
+## `claix validate`
+
+```text
+claix validate
+```
+
+Loads `claix/`, prints the route / agent / guard counts, then checks every route and guard against the live catalog in a READ ONLY session. A missing database skips the live checks. `rls_bridge` on a non-PostgreSQL engine exits `1`. A rule that does not fit the live schema exits `1`.
+
+## `claix rollback`
+
+```text
+claix rollback list [--table <name>] [--last <n>]
+claix rollback show <id>
+claix rollback verify <id> [--json] [--allow-lossy]
+claix rollback apply <id> --yes [--json] [--allow-lossy] [--principal-id <id>] [--agent-id <id>]
+claix rollback task <task_id> [--sql] [--apply] [--allow-partial] [--allow-lossy] [--json] [--principal-id <id>] [--agent-id <id>]
+claix rollback rm <id>
+claix rollback prune --older-than <duration>
+claix rollback clear
+```
+
+The CLI looks up ids by unique prefix. HTTP and MCP take exact ids. `list` defaults to the last 50 artifacts. `show` prints expiry, `scope`, `rollback_fidelity`, catalog witnesses and the inverse SQL. `verify` is READ ONLY and prints `ready_to_revert`, `write_not_applied` or `drifted`. Schema verify recomputes `CatalogWitness` on `resolveDdlTarget()`. `apply` requires `--yes`, then the same verify, then restore. Schema apply accepts `--allow-lossy` when later rows would be discarded. Host CLI apply does not require `rollback.allow_apply: true`; HTTP and MCP do. Task without `--apply` prints the manifest and runs READ ONLY verify. `--sql` adds the combined `N → 1` script. Task `--apply` does not ask for `--yes`. `--allow-partial` reverts steps that still have artifacts and reports `skipped_steps`. With `rls_bridge`, omitting `--principal-id` restores the identity recorded on the artifact. A different `--principal-id` is `rollback_principal_mismatch`. `rm` deletes one artifact. `prune --older-than` accepts `30s`, `15m`, `2h`, `1d`. `clear` removes the archive. Details: [rollbacks.md](rollbacks.md).
+
+## `claix approvals`
+
+```text
+claix approvals list [--status pending|approved|rejected|redeemed]
+claix approvals show <decision_id>
+claix approvals approve <decision_id> [--note <text>]
+claix approvals reject <decision_id> [--note <text>]
+```
+
+Runs on this machine against `CLAIX_DATA_DIR/approvals.sqlite`, so it needs no API key. Over HTTP the same actions need `CLAIX_ADMIN_API_KEY`. The agent cannot approve its own write. After approval, the agent repeats the same SQL, params and `decision_id` on `/check-sql`. Details: [configuration.md](configuration.md#approvals).

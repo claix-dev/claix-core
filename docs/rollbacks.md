@@ -4,6 +4,33 @@ Guard can capture inverse SQL when a covering rule sets `rollback: true`. Apply 
 
 Rollback reverts SQL state and verifies sibling tables through `invariants` (for example `refunds` or `outbox`). External HTTP side effects such as sent emails or direct third-party API calls that never land in SQL stay outside any database layer.
 
+## Capture
+
+A covering guard with `rollback: true` captures inverse SQL on allow, including after a `needs_approval` redeem. Check-only allow reads the rows in the READ ONLY preflight. Managed `execute_on_allow` re-reads inside the write transaction, persists the `.sql.gz` and `index.sqlite` row, then runs the CAS DML. A disk failure rolls the SQL transaction back. Managed DDL synthesizes the inverse, seals `CatalogWitness`, persists the artifact, then runs on `resolveDdlTarget()`. MySQL and MariaDB DDL use a write-ahead pending artifact because those engines implicit-commit DDL. A failed MySQL/MariaDB DDL marks that artifact `not_applied`.
+
+The check response `rollback` object is `ready` or `plan_disabled`, with `id`, `path`, `rows`, `stored` and `pushed`. Schema artifacts also store `scope: "schema"` and `rollback_fidelity`. Defaults, webhook modes and `allow_apply` live in [configuration.md](configuration.md#rollback-archive-claixrollbackyaml).
+
+## DML verify and apply
+
+```http
+GET /rollback/<id>
+POST /rollback/<id>/verify
+POST /rollback/<id>/apply
+```
+
+```bash
+claix rollback list
+claix rollback show <id>
+claix rollback verify <id>
+claix rollback apply <id> --yes
+```
+
+`GET /rollback/:id` returns safe metadata and the inverse SQL when the archive is intact. `verify` re-reads the captured rows in a READ ONLY session and reports `ready_to_revert`, `write_not_applied` or `drifted`. HTTP and MCP `apply` require `rollback.allow_apply: true`. Host CLI apply needs `--yes` and does not require that flag. Apply claims the `decision_id` as `applying`, verifies again, then restores. A crash leaves that claim recoverable after 60 seconds. A failed apply does not set `applied_at`. A second apply is `rollback_already_applied`.
+
+Apply needs a verified pre-image: `rollback_preimage_unverified` unless Core itself ran the write (`execute_on_allow`) and stored the proof. MySQL and MariaDB DML apply execute the stored CAS DML; they do not create the procedure kept in the `.sql.gz` for manual review, and they do not need `CREATE ROUTINE` or `ALTER ROUTINE`.
+
+MCP: `claix_verify_rollback` `{ "id": "<id>" }` and `claix_apply_rollback` `{ "id": "<id>" }`. HTTP and MCP accept a runtime or admin key.
+
 ## Task undo
 
 Session-level undo groups the writes of one agent task and restores them together.
