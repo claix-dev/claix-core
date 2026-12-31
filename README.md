@@ -13,7 +13,7 @@ Connect Cursor, Claude Code, Codex, or production agents to **PostgreSQL, MySQL,
   <a href="https://github.com/claix-dev/claix-core/pkgs/container/claix-core"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED?style=for-the-badge&logo=docker&logoColor=white"></a>
 </p>
 
-[Website](https://www.claix.dev/) · [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [TypeScript SDK](https://github.com/claix-dev/claix-typescript) · [Python SDK](https://github.com/claix-dev/claix-python) · [CLI Docs](docs/cli.md) · [Why not DIY](docs/why-not-diy.md) · [Benchmarks](#performance)
+[Website](https://www.claix.dev/) · [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [TypeScript SDK](https://github.com/claix-dev/claix-typescript) · [Python SDK](https://github.com/claix-dev/claix-python) · [CLI Docs](docs/cli.md) · [Why Claix](docs/why-claix.md) · [Benchmarks](#performance)
 
 Application backends can call the same Core over HTTP with the official SDKs. The [TypeScript SDK](https://github.com/claix-dev/claix-typescript) (`npm install claix-ai`, import `{ Claix }` or `{ ClaixClient }`, Node 18+) and the [Python SDK](https://github.com/claix-dev/claix-python) (`pip install claix-ai`, import from `claix`, Python 3.10+, with `ClaixClient` and `AsyncClaixClient`) both cover Retrieve, Guard check/preview/execute, approvals, and CAS rollback `get` / `verify` / `apply` against self-hosted Claix Core or Claix Cloud.
 
@@ -39,7 +39,7 @@ Teams connecting AI agents to live SQL databases usually get stuck between two p
 
 **Claix puts one deterministic SQL firewall between your agents and your database**—governed by Git-tracked YAML (in self-hosted Core) or a visual control plane (in [Claix Cloud](https://www.claix.dev)).
 
-Thinking "Why not just use a READ-ONLY role, Postgres RLS, Neon branches, or 50 custom backend tools?" → Read the full engineering breakdown: [10 Common AI-Database Patterns & Where They Break in Production](docs/why-not-diy.md)
+Thinking "Why not just use a READ-ONLY role, Postgres RLS, Neon branches, or 50 custom backend tools?" → Read the full engineering breakdown: [10 Common AI-Database Patterns & Where They Break in Production](docs/why-claix.md)
 
 ---
 
@@ -362,7 +362,7 @@ services:
 * [Configuration](docs/configuration.md) — Env vars, HTTP headers, identity lineage, Supabase/Postgres RLS bridge, OTLP, webhooks
 * [Operator CLI](docs/cli.md) — `demo`, `init --introspect`, `doctor --audit`, `test --red-team`, `mcp`, `keygen`, `rollback`, `approvals`
 * [MCP tools](docs/mcp.md) — runtime tools, admin authoring tools, stdio vs HTTP
-* [Why not DIY](docs/why-not-diy.md) — 10 common AI-database patterns and where they break in production
+* [Why Claix](docs/why-claix.md) — 10 common AI-database patterns and where they break in production
 * [TypeScript SDK](https://github.com/claix-dev/claix-typescript) — official `claix-ai` client for Core and Cloud
 * [Python SDK](https://github.com/claix-dev/claix-python) — official `claix-ai` client for Core and Cloud
 * [Benchmarks](bench/README.md) — PostgreSQL 17 latency breakdown across 1,000 iterations
