@@ -8,23 +8,32 @@ npx @claix-dev/core demo
 
 Node 22.13+. No Docker and no model key. The sandbox runs Retrieve, Guard, `execute_on_allow` and Rollback on SQLite.
 
-## Architecture in 15 seconds
+## How Claix Works (in 30 seconds)
 
-The agent talks to Claix. Claix talks to your database.
+Your AI agent talks to **Claix** (via MCP, HTTP, or CLI). Claix enforces your Git-tracked YAML rules before anything touches **PostgreSQL, MySQL, MariaDB, SQL Server, or SQLite**—with zero LLMs in the critical path.
 
-1. **Retrieve** — `POST /retrieve/{agent}` runs scoped reads. Column `masks` (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite PII in the derived-table SQL, so an outer `WHERE` / `LIKE` cannot probe the raw value.
-2. **Guard** — `POST /check-sql` parses the statement with the database AST, rebuilds the rows it would touch, and allows only YAML permissions in Git. Default is Read-Only Advisory (`execute_on_allow: false`). Managed CAS Execution (`execute_on_allow: true` on DML) rechecks in `READ COMMITTED` and pins the write to `(primary key + scoped witness)`. Managed DDL (`execute_on_allow: true` on `create` / `alter` / `drop` / `truncate` / `rls_policy` / `routine` / `grant_revoke`) runs on `resolveDdlTarget()` after a READ ONLY catalog preflight and seals a `CatalogWitness`. Allow and `needs_approval` return `state_witness` and a redacted `changes_preview`. `dry_run: true` and MCP `claix_preview_write` run that preflight with no write; a later execute can send `preview_id` or `expected_witness`.
-3. **Rollback** — opt-in reverse SQL captured from the same write transaction that runs `execute_on_allow`, keyed by the same `decision_id` / `log_id` as `traces.jsonl`. The `.sql.gz` is persisted before the CAS DML. Managed DDL stores `scope: "schema"`, a `CatalogWitness`, and `rollback_fidelity` (`full` or `schema_only`). Schema verify/apply run on `resolveDdlTarget()` (`CLAIX_DDL_DSN` when set). A shared `task_id` records each executed write so `claix rollback task <task_id>` can verify or revert a DML, DDL, or mixed chain `N → 1`. `allow_lossy` is required to discard rows written after the DDL. `max_age` expires the artifact. `max_capture_bytes` caps each statement. Cross-table `invariants` re-check inside the apply `BEGIN`. Inbound `CASCADE` and matching triggers stay blocked per operation unless the guard sets `rollback_scope: rows_only`.
+### 1. Retrieve — Typed, Multi-Tenant Reads With Zero PII Leaks
+Give agents live database context without handing over raw `SELECT *` access or exposing your full schema.
+* **Out-of-band multi-tenancy:** Tenant identity is injected by your backend/headers—never trusted from LLM tool arguments—and baked into derived-table subqueries so even a prompt-injected `WHERE 1=1` stays locked inside that customer's rows.
+* **Typed, predictable responses:** Enforces explicit column allowlists and structured, typed output shapes that plug cleanly into agent tools and SDKs without brittle DTO wrappers.
+* **SQL-level PII masking:** Column masks (`email`, `last4`, `phone`, `prefix`, `redact`) rewrite sensitive values *inside* the inner subquery before outer filters run—so raw PII never enters LLM prompts and cannot be probed via `WHERE` / `LIKE` side-channels.
 
-`claix doctor` audits the database role against those policies. Latency on PostgreSQL 17 is in [Performance](#performance).
+### 2. Guard — Deterministic Preflights Before Any Write or Migration Runs
+Database roles authorize *verbs* (`GRANT UPDATE`); Claix Guard authorizes **actual blast radius** on live data before commit.
+* **Live preflight & preview (`POST /check-sql` / `claix_preview_write`):** Parses the SQL dialect AST, simulates the exact rows or catalog objects affected in `READ ONLY` mode, and returns a redacted `changes_preview` + cryptographic `state_witness` (`dry_run: true` runs this check with zero writes).
+* **Flexible execution modes:** Run in **Read-Only Advisory** mode by default (`execute_on_allow: false`, where your app executes the approved query), or turn on **Managed Execution** (`execute_on_allow: true`) so Claix runs the write for you:
+  * **Concurrency-pinned DML:** Re-verifies state in `READ COMMITTED` and pins mutations to `(primary key + scoped witness)` so concurrent row swaps cannot slip past row-count caps.
+  * **Lock-safe Managed DDL:** Governs `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RLS policies`, `routines`, and `GRANT/REVOKE` with catalog preflights, `lock_timeout` protection, and optional least-privilege connection separation (`CLAIX_DDL_DSN`).
+* **Tiered autonomy:** Auto-allow routine low-row edits, pause high-impact changes as `needs_approval` for human sign-off, and block unexpected cascades or disallowed tables—while logging every decision by agent, `decision_id`, and `task_id`.
 
-## 0.4.3
+### 3. Rollback — 1-Click `Ctrl+Z` for Rows, Schema Migrations, and Multi-Step Tasks
+Restore the 8 rows or migration an agent messed up in seconds—without running a full Point-in-Time Recovery (PITR) that wipes newer customer traffic.
+* **Surgical, conflict-safe Row Undo:** Captures compressed `.sql.gz` reverse statements inside the exact same write transaction and verifies live row state (Compare-And-Swap) before reverting—refusing to overwrite rows a human edited afterward.
+* **Deterministic Schema Undo (across all 5 SQL engines):** Snapshots live catalog metadata (`CatalogWitness`) before DDL executes—no LLM guessing reverse migrations. Clearly distinguishes `full` vs. `schema_only` fidelity and blocks dropping newly populated tables unless you explicitly confirm `allow_lossy`.
+* **Full-session Task Undo (`task_id`):** Group multi-step agent workflows (DML, DDL, or mixed) under one `task_id` and verify or unwind the entire chain in reverse order (`N → 1`) with `claix rollback task <task_id>`.
+* **Safe against hidden side effects:** Automatically blocks writes on tables with inbound `CASCADE` foreign keys or mutating triggers unless explicitly opted into `rollback_scope: rows_only`, enforces `max_age` / `max_capture_bytes`, and re-checks cross-table `invariants` inside the rollback transaction.
 
-0.4.3 is the release that restores managed schema changes and mixed DDL+DML tasks, and that splits agent runtime keys from admin authoring keys.
-
-- **Schema rollback.** Managed DDL captures a `CatalogWitness` and inverse SQL. Apply restores structure, and rows when they were captured (`rollback_fidelity: full` or `schema_only`). SQLite `DROP COLUMN` rebuilds the table so child `CASCADE` rows, indexes and triggers survive.
-- **Mixed task undo.** A `task_id` that mixes DDL and DML verifies and applies `N → 1`. PostgreSQL injects FORCE RLS GUCs without `SET LOCAL ROLE`. `allow_partial` refuses to undo an earlier schema step when a later gap is on the same object.
-- **Runtime vs admin keys.** `CLAIX_API_KEY` is always runtime. `CLAIX_ADMIN_API_KEY` authors routes and guards, manages approvals, and may also operate runtime. `claix mcp` starts as runtime; `claix mcp --admin` lists authoring tools. A runtime key cannot self-approve or rewrite a guard after a `deny`.
+> **Built-in Role Audit & Speed:** Run `claix doctor` to audit your live database user privileges against your YAML policies. Sub-millisecond evaluation overhead—see [Performance benchmarks on PostgreSQL 17](#performance).
 
 
 
