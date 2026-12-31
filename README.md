@@ -11,11 +11,11 @@ Connect Cursor, Claude Code, Codex, or production agents to **PostgreSQL, MySQL,
   <a href="https://www.npmjs.com/package/@claix-dev/core"><img alt="npm provenance" src="https://img.shields.io/badge/npm-provenance-16a34a?style=for-the-badge&logo=npm&logoColor=white"></a>
   <a href="https://www.npmjs.com/package/@claix-dev/core"><img alt="npm" src="https://img.shields.io/npm/v/@claix-dev/core?style=for-the-badge&logo=npm&logoColor=white&label=npm&color=CB3837"></a>
   <a href="https://github.com/claix-dev/claix-core/pkgs/container/claix-core"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-claix--dev%2Fclaix--core-2496ED?style=for-the-badge&logo=docker&logoColor=white"></a>
+  <a href="https://github.com/claix-dev/claix-typescript"><img alt="TypeScript SDK" src="https://img.shields.io/badge/TypeScript-SDK-3178C6?style=for-the-badge&logo=typescript&logoColor=white"></a>
+  <a href="https://github.com/claix-dev/claix-python"><img alt="Python SDK" src="https://img.shields.io/badge/Python-SDK-3776AB?style=for-the-badge&logo=python&logoColor=white"></a>
 </p>
 
-[Website](https://www.claix.dev/) · [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [TypeScript SDK](https://github.com/claix-dev/claix-typescript) · [Python SDK](https://github.com/claix-dev/claix-python) · [CLI Docs](docs/cli.md) · [Why Claix](why-claix.md) · [Benchmarks](#performance)
-
-Application backends can call the same Core over HTTP with the official SDKs. The [TypeScript SDK](https://github.com/claix-dev/claix-typescript) (`npm install claix-ai`, import `{ Claix }` or `{ ClaixClient }`, Node 18+) and the [Python SDK](https://github.com/claix-dev/claix-python) (`pip install claix-ai`, import from `claix`, Python 3.10+, with `ClaixClient` and `AsyncClaixClient`) both cover Retrieve, Guard check/preview/execute, approvals, and CAS rollback `get` / `verify` / `apply` against self-hosted Claix Core or Claix Cloud.
+[Website](https://www.claix.dev/) · [Guard](https://www.claix.dev/guard) · [Rollback](https://www.claix.dev/rollback) · [CLI Docs](docs/cli.md) · [Why Claix](why-claix.md) · [Benchmarks](#performance)
 
 ```sh
 # Try Retrieve, Guard, Managed Writes, and 1-Click Undo locally in 20 seconds (Node 22.13+, no Docker, no LLM key)
