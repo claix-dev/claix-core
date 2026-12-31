@@ -81,4 +81,4 @@ npx @claix-dev/core doctor --audit --dsn "$DATABASE_URL" --emit-sql --out-sql gr
 npx @claix-dev/core test --red-team
 ```
 
-Latency figures above are from the README Performance table: PostgreSQL 17.12, 10,000 indexed `orders` rows, 1,000 iterations. Full methodology: [bench/README.md](../bench/README.md).
+Latency figures above are from the README Performance table: PostgreSQL 17.12, 10,000 indexed `orders` rows, 1,000 iterations. Full methodology: [bench/README.md](bench/README.md).
