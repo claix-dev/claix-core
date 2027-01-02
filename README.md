@@ -1,6 +1,6 @@
 # Claix Core
 
-**The self-hosted SQL firewall for AI agents — with 1-click Row, Schema & Task Undo.**
+**The self-hosted deterministic layer between AI agents and SQL databases for controlled, autonomous production operations. — with 1-click Row, Schema & Task Undo.**
 
 Connect Cursor, Claude Code, Codex, or production agents to **PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite** with typed multi-tenant reads (**Retrieve**), live blast-radius preflights (**Guard**), and Compare-And-Swap recovery (**Rollback**). Zero LLMs in the critical path.
 
